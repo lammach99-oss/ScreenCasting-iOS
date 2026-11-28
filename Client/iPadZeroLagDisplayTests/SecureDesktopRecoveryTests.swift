@@ -4,6 +4,75 @@ import UIKit
 @testable import iPadCasting
 
 final class SecureDesktopRecoveryTests: XCTestCase {
+    func testPanelKeyboardRequestWaitsForActiveModeWithinGeneration() {
+        var request = PanelKeyboardRequest()
+        request.enqueue(generation: 4)
+        XCTAssertFalse(request.consume(active: false, generation: 4))
+        XCTAssertTrue(request.consume(active: true, generation: 4))
+        XCTAssertFalse(request.consume(active: true, generation: 4))
+        request.enqueue(generation: 4)
+        XCTAssertFalse(request.consume(active: true, generation: 5))
+        request.enqueue(generation: 5)
+        request.cancel()
+        XCTAssertFalse(request.consume(active: true, generation: 5))
+    }
+
+    func testBarAvoidsDockedAndFloatingFramesWithoutDoubleInset() {
+        let bounds = CGRect(x: 0, y: 0, width: 800, height: 900)
+        let docked = CGRect(x: 0, y: 600, width: 800, height: 300)
+        XCTAssertEqual(SessionKeyboardSpace.measure(bounds: bounds, keyboard: docked),
+                       SessionKeyboardSpace(bottom: 300, available: 600))
+        XCTAssertEqual(SessionKeyboardSpace.measure(bounds: CGRect(x: 0, y: 0, width: 800, height: 600),
+                                                     keyboard: docked), SessionKeyboardSpace())
+        XCTAssertEqual(SessionKeyboardSpace.measure(bounds: bounds, keyboard: nil), SessionKeyboardSpace())
+        let floating = CGRect(x: 420, y: 120, width: 320, height: 220)
+        XCTAssertEqual(SessionKeyboardSpace.measure(bounds: bounds, keyboard: floating),
+                       SessionKeyboardSpace(bottom: 0, available: 560))
+    }
+
+    @MainActor func testSoftwareShortcutScansAndModifierLifetime() {
+        let session = IPadInputSession.preview()
+        var events: [IPadInputEvent] = []
+        session.configure(identity: "test", point: true, type: true, direct: false,
+                          zoom: false, reason: nil) { events.append($0) }
+        var committed = ""
+        func insert(_ text: String) {
+            session.routeSoftwareText(text, commit: { committed += $0 }, rejected: { XCTFail("Unexpected rejection") })
+        }
+        let context = RemoteInputContextCommand(state: 1, desktop: 1, token: 7, desktopEpoch: 8,
+                                                left: 0, top: 0, width: 320, height: 240)
+        let route = IPadInputRoute(generation: 1, revision: 1, remote: true, features: 1,
+                                   context: context, ticket: nil, pointerV2: false)
+        func scans() -> [UInt16] {
+            events.compactMap {
+                guard let packet = route.encode($0), packet.type == .remoteScanKey else { return nil }
+                return RemoteScanKeyCommand.decode(packet.payload)?.scan
+            }
+        }
+        session.setModifier(.control, .oneShot)
+        insert("C")
+        XCTAssertEqual(scans(), [0x1d, 0x2e, 0x2e, 0x1d])
+        XCTAssertEqual(events, [.key(0xe0,0), .key(6,0), .key(6,1), .key(0xe0,1)])
+        XCTAssertEqual(session.modifierState(.control), .off)
+        insert("Ti\u{1ebf}ng \u{1f642}")
+        XCTAssertEqual(committed, "Ti\u{1ebf}ng \u{1f642}")
+        events.removeAll()
+        session.setModifier(.win, .locked)
+        insert("r")
+        insert("R")
+        XCTAssertEqual(events, [.key(0x100,0), .key(0x15,0), .key(0x15,1), .key(0x15,0), .key(0x15,1)])
+        XCTAssertEqual(scans(), [0x5b, 0x13, 0x13, 0x13, 0x13])
+        XCTAssertEqual(session.modifierState(.win), .locked)
+        session.setModifier(.win, .off)
+        events.removeAll()
+        session.setModifier(.alt, .oneShot)
+        session.tapKey(hidUsage: SessionSpecialKey.standard.first { $0.title == "Tab" }!.usage)
+        XCTAssertEqual(events, [.key(0xe2,0), .key(0x2b,0), .key(0x2b,1), .key(0xe2,1)])
+        XCTAssertEqual(scans(), [0x38, 0x0f, 0x0f, 0x38])
+        XCTAssertFalse(SoftwareKeyboardAccessory.modifiers(secure: true).contains(.win))
+        XCTAssertTrue(SoftwareKeyboardAccessory.modifiers(secure: false).contains(.win))
+    }
+
     func testSecureSoftwareScanMapping() {
         var events: [RemoteScanKeyCommand] = []
         let dropped = SecureSoftwareKeyboard.emit("aZ0!_? \u{8}\r\t\n", token: 7) { events.append($0) }

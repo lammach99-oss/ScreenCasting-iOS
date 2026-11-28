@@ -2186,29 +2186,53 @@ final class RemoteSoftwareKeyboardTextView: UITextView, UITextViewDelegate, UISc
     private var normalCapitalization: UITextAutocapitalizationType = .sentences
     override var hasText: Bool { secureEntry && deliveryEnabled || super.hasText }
 
+    private weak var accessorySession: IPadInputSession?
+    private var accessoryHost: UIHostingController<SoftwareKeyboardAccessory>?
+
+    func bindAccessory(to session: IPadInputSession?) {
+        guard session !== accessorySession else { return }
+        accessorySession = session
+        refreshAccessory()
+        if isFirstResponder { reloadInputViews() }
+    }
+
+    private func refreshAccessory() {
+        if let session = accessorySession {
+            let host = UIHostingController(rootView: SoftwareKeyboardAccessory(session: session, secure: secureEntry))
+            host.view.backgroundColor = .systemBackground
+            host.view.frame = CGRect(x: 0, y: 0, width: 320, height: secureEntry ? 90 : 44)
+            host.view.autoresizingMask = [.flexibleWidth]
+            accessoryHost = host
+            inputAccessoryView = host.view
+        } else {
+            accessoryHost = nil
+            let label = UILabel(frame: CGRect(x: 0, y: 0, width: 320, height: 44))
+            label.font = .preferredFont(forTextStyle: .footnote)
+            label.textColor = .secondaryLabel
+            label.backgroundColor = .systemBackground
+            label.textAlignment = .center
+            label.numberOfLines = 2
+            label.text = SoftwareKeyboardAccessory.layoutNotice
+            inputAccessoryView = secureEntry ? label : nil
+        }
+    }
+
     var secureEntry = false {
         didSet {
             guard oldValue != secureEntry else { return }
             discardBuffer()
             if secureEntry { normalCapitalization = autocapitalizationType }
             autocapitalizationType = secureEntry ? .none : normalCapitalization
-            if secureEntry {
-                let label = UILabel(frame: CGRect(x: 0, y: 0, width: 320, height: 44))
-                label.font = .preferredFont(forTextStyle: .footnote)
-                label.textColor = .secondaryLabel
-                label.backgroundColor = .systemBackground
-                label.textAlignment = .center
-                label.numberOfLines = 2
-                label.text = "Types with a US keyboard layout. Check Caps Lock on the PC."
-                inputAccessoryView = label
-            } else {
-                inputAccessoryView = nil
-            }
+            refreshAccessory()
             isSecureTextEntry = secureEntry
             reloadInputViews()
         }
     }
-    func clearCommittedHistory() { discardBuffer() }
+    private var clearAfterEmission = false
+    func clearCommittedHistory() {
+        if consuming { clearAfterEmission = true }
+        else { discardBuffer() }
+    }
     private var consuming = false
     private var committedShadow = SoftwareKeyboardCommittedShadow()
     override init(frame: CGRect, textContainer: NSTextContainer?) {
@@ -2263,7 +2287,10 @@ final class RemoteSoftwareKeyboardTextView: UITextView, UITextViewDelegate, UISc
         consuming = true
         defer {
             consuming = false
-            if !deliveryEnabled { discardBuffer() }
+            if !deliveryEnabled || clearAfterEmission {
+                clearAfterEmission = false
+                discardBuffer()
+            }
         }
         for emission in delta {
             guard deliveryEnabled else { return }

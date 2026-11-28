@@ -1,5 +1,33 @@
 import Foundation
 
+enum DashboardTab {
+    case secondDisplay, remoteControl
+
+    init(remoteControl: Bool) {
+        self = remoteControl ? .remoteControl : .secondDisplay
+    }
+
+    var remoteControlMode: Bool { self == .remoteControl }
+    var port: UInt16 { remoteControlMode ? NetworkManager.remoteControlPort : 27015 }
+
+    func recent(in entries: [RecentRemoteHost]) -> [RecentRemoteHost] {
+        entries.filter { $0.remoteControl == remoteControlMode }
+    }
+
+    func showsReconnect(_ target: WifiReconnectTarget?, available: Bool) -> Bool {
+        guard available else { return false }
+        // An available legacy host without a structured record always reconnects on 27015.
+        guard let target else { return self == .secondDisplay }
+        switch target.kind {
+        case .hostPort:
+            return target.port == port || (self == .secondDisplay && target.port == 42042)
+        case .service:
+            return self == .secondDisplay && (target.serviceType == "_screencasting._tcp" ||
+                target.serviceType == "_screencasting._tcp.")
+        }
+    }
+}
+
 struct PhoneConnectScreenModel {
     enum Section: String, CaseIterable {
         case recent = "Recent remote hosts"

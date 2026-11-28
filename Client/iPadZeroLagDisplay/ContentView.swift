@@ -533,7 +533,12 @@ struct RemoteAddressField: View {
             if newState == .awaitingPIN, enteredPIN.count == 4 {
                 networkManager.sendAuthPIN(enteredPIN)
             }
-            if newState == .streaming { enteredPIN = "" }
+            if newState == .streaming {
+                enteredPIN = ""
+                if networkManager.role == .primary {
+                    remoteControlMode = networkManager.isRemoteControlSession
+                }
+            }
             updateWifiBrowsing(for: newState)
         }
         .onChange(of: discoveryManager.discoveredHosts) { _, hosts in
@@ -615,7 +620,8 @@ struct RemoteAddressField: View {
         RemoteHostAddress.parseManual(hostIP, port: manualHostPort)?.host
     }
 
-    private var manualHostPort: UInt16 { remoteControlMode ? NetworkManager.remoteControlPort : 27015 }
+    private var dashboardTab: DashboardTab { DashboardTab(remoteControl: remoteControlMode) }
+    private var manualHostPort: UInt16 { dashboardTab.port }
 
     private func updateDisplayOrientation(for size: CGSize) {
         rootSurfaceSize = size
@@ -999,14 +1005,14 @@ struct RemoteAddressField: View {
             let live = owner.focus.map { coordinator in
                 PresenceTracking.liveAddresses(coordinator.manager(.one)).union(PresenceTracking.liveAddresses(coordinator.manager(.two)))
             } ?? PresenceTracking.liveAddresses(owner.networkManager)
-            if !owner.recentRemoteHosts.isEmpty {
+            let entries = owner.dashboardTab.recent(in: owner.recentRemoteHosts)
+            if !entries.isEmpty {
                 Text("Recent").font(.footnote).foregroundStyle(Color.inkSecondary)
                 VStack(spacing: 0) {
-                    ForEach(Array(owner.recentRemoteHosts.enumerated()), id: \.element.id) { index, entry in
+                    ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
                         Button {
                             owner.usbChosen = false
                             owner.enteredPIN = ""
-                            owner.remoteControlMode = entry.remoteControl
                             owner.hostIP = entry.host
                             owner.lastHostLabel = entry.host
                             owner.lastWifiHostLabel = entry.host
@@ -1045,12 +1051,12 @@ struct RemoteAddressField: View {
                             }
                             .disabled(owner.isConnectBusy)
                         }
-                        if index < owner.recentRemoteHosts.count - 1 {
+                        if index < entries.count - 1 {
                             Rectangle().fill(Color.inkHairline).frame(height: 0.5)
                         }
                     }
                 }
-                .modifier(PresenceTracking(monitor: presence, hosts: owner.recentRemoteHosts.compactMap(\.presenceAddress),
+                .modifier(PresenceTracking(monitor: presence, hosts: entries.compactMap(\.presenceAddress),
                                            excluded: live, enabled: owner.showIPEntry && !owner.isConnectBusy))
                 .background(Color.inkSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
@@ -1232,27 +1238,41 @@ struct RemoteAddressField: View {
                             }
                             Button("Settings") { owner.isSettingsPresented = true }
                         } else {
+                            Picker("Connection mode", selection: owner.$remoteControlMode) {
+                                Text("Second display").tag(false)
+                                Text("Remote control").tag(true)
+                            }
+                            .pickerStyle(.segmented)
+                            .controlSize(.large)
+                            .frame(minHeight: 44)
                             owner.statusLine
                             Text(ConnectScreenStatus.connectionRecommendation(owner.networkManager.connectionSwitchState))
                                 .font(.footnote).foregroundStyle(Color.inkSecondary)
                                 .accessibilityIdentifier("connectionRecommendation")
-                            // Hidden, not faded, while a connect or USB wait runs: a faded card read as broken.
-                            if owner.networkManager.connectionSwitchState.offersReconnect {
-                                Button("Reconnect over Wi-Fi") {
-                                    owner.usbChosen = false; owner.enteredPIN = ""
-                                    owner.networkManager.reconnectConnectionOverWifi()
+                            if owner.dashboardTab.showsReconnect(WifiReconnectTargetStore.load(),
+                                                                 available: owner.networkManager.hasReconnectTarget) {
+                                if owner.networkManager.connectionSwitchState.offersReconnect {
+                                    Button("Reconnect over Wi-Fi") {
+                                        owner.usbChosen = false; owner.enteredPIN = ""
+                                        owner.networkManager.reconnectConnectionOverWifi()
+                                    }
+                                    .buttonStyle(.bordered).controlSize(.large).tint(Color.inkAccent)
+                                    .frame(minHeight: 44)
+                                } else if !owner.isConnectBusy { owner.reconnectButton }
+                                if !owner.isConnectBusy {
+                                    Button("Forget last PC", role: .destructive) { owner.networkManager.forgetTrustedHost() }
+                                        .buttonStyle(.bordered).frame(minHeight: 44)
+                                        .accessibilityHint("Removes this PC's saved trust so you can pair again")
                                 }
-                                .buttonStyle(.bordered).controlSize(.large).tint(Color.inkAccent)
-                                .frame(minHeight: 44)
-                                .disabled(!owner.networkManager.hasReconnectTarget)
-                            } else if owner.networkManager.hasReconnectTarget && !owner.isConnectBusy { owner.reconnectButton }
-                            if owner.networkManager.hasReconnectTarget && !owner.isConnectBusy {
-                                Button("Forget last PC", role: .destructive) { owner.networkManager.forgetTrustedHost() }
-                                    .buttonStyle(.bordered).frame(minHeight: 44)
-                                    .accessibilityHint("Removes this PC's saved trust so you can pair again")
                             }
-                            owner.discoveredPCs
-                            SecurityScreenPreference().disabled(owner.isConnectBusy)
+                            if owner.dashboardTab == .secondDisplay {
+                                owner.discoveredPCs
+                                owner.usbCard
+                            }
+                            owner.ipEntry
+                            if owner.dashboardTab == .remoteControl {
+                                SecurityScreenPreference().disabled(owner.isConnectBusy)
+                            }
                             Toggle("Allow clipboard sync in casting and Remote sessions", isOn: Binding(
                                 get: { owner.networkManager.remoteClipboardEnabled },
                                 set: { owner.networkManager.setRemoteClipboardEnabled($0) }))
@@ -1261,8 +1281,6 @@ struct RemoteAddressField: View {
                                 .frame(minHeight: 44)
                                 .disabled(owner.isConnectBusy)
                                 .accessibilityHint("Applies to paired PCs that support clipboard sync.")
-                            owner.usbCard
-                            owner.ipEntry
                         }
                     }
                     .frame(maxWidth: 520, alignment: .leading)
@@ -1407,13 +1425,11 @@ struct RemoteAddressField: View {
                         .tint(Color.inkAccent)
                         .disabled(owner.normalizedManualHost == nil || owner.isConnectBusy)
                     }
-                    // Remote host service (SPEC-host-runtime): the PC's real screen, also at the
-                    // sign-in screen, instead of the casting display.
-                    Toggle("Control the whole PC", isOn: owner.$remoteControlMode)
-                        .font(.subheadline)
-                        .tint(Color.inkAccent)
-                        .frame(minHeight: 44)
-                        .accessibilityHint("Connects to the remote control service on port 27020")
+                    if owner.dashboardTab == .secondDisplay {
+                        Text("Not on the same Wi-Fi? Enter the PC's Tailscale address.")
+                            .font(.caption)
+                            .foregroundStyle(Color.inkSecondary)
+                    }
                     if !owner.hostIP.isEmpty && owner.normalizedManualHost == nil {
                         Text("Enter an IPv4 or IPv6 address, or a PC name. If you include an IPv6 port, use brackets and port \(owner.manualHostPort).")
                             .font(.caption)

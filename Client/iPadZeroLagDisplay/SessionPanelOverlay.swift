@@ -148,6 +148,7 @@ struct SessionConnectionPresentation {
     @State private var restartTicket: SlotTicket?
     @State private var moreInputExpanded = false
     @State private var inputBarVisible = false
+    @State private var expandKeyboardKeys = false
     @State private var rememberedPhysical = ConfirmedPhysicalScreen()
     @State private var requestedScreen: UInt64?
     @State private var pillHeight: CGFloat = 44
@@ -275,6 +276,10 @@ struct SessionConnectionPresentation {
         OverlaySurface(owner: self)
         .environment(\.colorScheme, .dark)
         .tint(Color(ink: SessionInk.accent))
+        .onReceive(NotificationCenter.default.publisher(for: .showSessionSpecialKeys, object: inputSession)) { _ in
+            expandKeyboardKeys = true
+            inputBarVisible = true
+        }
         .onPreferenceChange(SessionPillHeightKey.self) { height in
             pillHeight = height
             onPillHeightChange(height)
@@ -577,6 +582,7 @@ struct SessionConnectionPresentation {
     // Concrete boundaries stop Swift metadata from expanding the entire panel at first open.
     // The owner retains all state/focus locations; child views do not re-own that state.
     @MainActor private struct OverlaySurface: View {
+        @State private var keyboardSpace = SessionKeyboardSpace()
         let owner: SessionPanelOverlay
         var body: some View {
             GeometryReader { proxy in
@@ -619,13 +625,16 @@ struct SessionConnectionPresentation {
                     VStack(spacing: 8) {
                         SessionDraggingChip()
                         if owner.inputBarVisible && !owner.isOpen {
-                            SessionInputBar(onClose: { owner.inputBarVisible = false })
-                                .frame(maxHeight: max(44, proxy.size.height * 0.45))
+                            SessionInputBar(onClose: { owner.inputBarVisible = false },
+                                            specialKeysExpanded: owner.expandKeyboardKeys,
+                                            secure: owner.networkManager.isRemoteControlSession && owner.networkManager.secureSoftwareRoute != .committed)
+                                .frame(maxHeight: min(proxy.size.height * 0.45, max(0, keyboardSpace.available - 24)))
                         }
                     }
                     .frame(maxWidth: min(620, max(0, proxy.size.width - 24)))
-                    .padding(.bottom, max(12, proxy.safeAreaInsets.bottom))
+                    .padding(.bottom, max(12, proxy.safeAreaInsets.bottom, owner.inputBarVisible ? keyboardSpace.bottom + 4 : 0))
                 }
+                .background(SessionKeyboardFrameReader(space: $keyboardSpace).allowsHitTesting(false))
             }
         }
     }
@@ -935,10 +944,14 @@ struct SessionConnectionPresentation {
             VStack(alignment: .leading, spacing: 8) {
                 owner.sectionTitle("Tools")
                 SessionActionLayout(accessibility: owner.typeSize.isAccessibilitySize) {
-                    if owner.inputPresentation.showsKeyboard {
+                    if owner.networkManager.captureInputBlocked {
+                        Text("Keyboard unavailable while PC input is paused.")
+                            .font(.footnote).foregroundStyle(Color(ink: SessionInk.warning))
+                    } else if owner.inputPresentation.showsKeyboard {
                         owner.actionButton("Keyboard", icon: "keyboard", compact: true) {
                             guard owner.inputSession.canType, !owner.networkManager.captureInputBlocked else { return }
                             owner.close()
+                            owner.expandKeyboardKeys = false
                             owner.inputBarVisible = true
                             owner.inputSession.showSoftwareKeyboard()
                         }
@@ -1634,6 +1647,8 @@ enum PhonePanelSection: String, CaseIterable {
     @State private var keys = false
     @State private var frameGeneration: UInt64?
     @State private var keyboardAfterPanel = false
+    @State private var keyboardSpace = SessionKeyboardSpace()
+    @State private var expandKeyboardKeys = false
     @State private var command: PCAction?
 
     private enum PCAction: String { case lock = "Lock PC", restart = "Restart PC" }
@@ -1674,7 +1689,9 @@ enum PhonePanelSection: String, CaseIterable {
                 .allowsHitTesting(foreground && !panel && (inputReady || viewport.isZoomMode))
             VStack(spacing: 4) {
                 if keys {
-                    SessionInputBar(onClose: { keys = false; input.releaseAll() })
+                    SessionInputBar(onClose: { keys = false; input.releaseAll() },
+                                    specialKeysExpanded: expandKeyboardKeys, secure: network.secureSoftwareRoute != .committed)
+                        .frame(maxHeight: keyboardSpace.available.isFinite ? max(0, keyboardSpace.available - 56) : nil)
                         .environmentObject(input)
                 }
                 HStack {
@@ -1689,11 +1706,17 @@ enum PhonePanelSection: String, CaseIterable {
                 .padding(.horizontal, 8)
                 .background(Color(ink: SessionInk.raised), in: Capsule())
             }
-            .padding(.bottom, 4)
+            .padding(.bottom, (keys ? keyboardSpace.bottom : 0) + 4)
+        }
+        .background(SessionKeyboardFrameReader(space: $keyboardSpace).allowsHitTesting(false))
+        .onReceive(NotificationCenter.default.publisher(for: .showSessionSpecialKeys, object: input)) { _ in
+            expandKeyboardKeys = true
+            keys = true
         }
         .preferredColorScheme(.dark)
         .sheet(isPresented: $panel, onDismiss: {
             if keyboardAfterPanel && foreground {
+                expandKeyboardKeys = false
                 keys = true
                 input.bind(network, active: inputReady)
                 input.showSoftwareKeyboard()

@@ -441,6 +441,7 @@ public final class ConnectedPresentationContainer: UIView {
    private var softwareKeyboardHideInProgress = false
    private var softwareKeyboardRecoveryAttemptedForHide = false
    private var softwareKeyboardRecoveryGeneration: UInt64?
+    private var panelKeyboardRequest = PanelKeyboardRequest()
    private var keyboardGeneration: UInt64?
    private var lastKeyboardAuthorityDiagnostic: String?
     private var lastSoftwareResponderResult: Bool?
@@ -608,7 +609,10 @@ public final class ConnectedPresentationContainer: UIView {
         clientCursor.configure(ownership: ownership, generation: generation)
     }
 
+    func cancelPanelKeyboardRequest() { panelKeyboardRequest.cancel() }
+
     func retireRemoteKeyboard() {
+        panelKeyboardRequest.cancel()
         keyboardActive = false
         softwareRequested = false
         applyRemoteKeyboardMode(.none)
@@ -629,6 +633,9 @@ public final class ConnectedPresentationContainer: UIView {
         if !active { softwareRequested = false }
         hardwareMonitor.refresh()
         updateKeyboardAuthority()
+        if panelKeyboardRequest.consume(active: keyboardMode != .none, generation: generation) {
+            showSoftwareKeyboardFromInputBar()
+        }
     }
     func hardwarePresenceChanged(_ present: Bool) {
         if !present {
@@ -683,7 +690,11 @@ public final class ConnectedPresentationContainer: UIView {
         toggleSoftwareKeyboard(source: KeyboardTapSource(touchType: event?.allTouches?.first?.type))
     }
     func showSoftwareKeyboardFromInputBar() {
-        if !softwareRequested { toggleSoftwareKeyboard(source: .panel) }
+        if keyboardMode == .none, let keyboardGeneration {
+            panelKeyboardRequest.enqueue(generation: keyboardGeneration)
+        } else if !softwareRequested || softwareKeyboardWithheld {
+            toggleSoftwareKeyboard(source: .panel)
+        }
     }
     private func toggleSoftwareKeyboard(source: KeyboardTapSource) {
         lastKeyboardTapSource = source
@@ -803,6 +814,7 @@ public final class ConnectedPresentationContainer: UIView {
     private func handleKeyboardNotification(_ note: Notification) {
         defer { recordKeyboardAuthority(reason: note.name.rawValue) }
         if note.name == UIApplication.willResignActiveNotification {
+            panelKeyboardRequest.cancel()
             retireRemotePointerInputs()
             touchView.inputSession?.releaseAll()
             touchView.remoteSessionInput?.suspend(reason: 0)
@@ -871,6 +883,19 @@ public final class ConnectedPresentationContainer: UIView {
         keyboardObservers.forEach(NotificationCenter.default.removeObserver)
     }
 
+}
+
+struct PanelKeyboardRequest {
+    private var generation: UInt64?
+
+    mutating func enqueue(generation: UInt64) { self.generation = generation }
+    mutating func cancel() { generation = nil }
+    mutating func consume(active: Bool, generation: UInt64) -> Bool {
+        guard self.generation == generation else { cancel(); return false }
+        guard active else { return false }
+        cancel()
+        return true
+    }
 }
 
 public struct ConnectedPresentationSurface: UIViewRepresentable {
@@ -1124,7 +1149,14 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
                         networkManager?.sendSecureSoftwareText($0, context: inputContext, generation: inputGeneration) { notice in
                             container?.showKeyboardHint(notice)
                         }
-                    }, commit: { networkManager?.sendTextCommit($0) })
+                    }, commit: { text in
+                        let commit: (String) -> Void = { networkManager?.sendTextCommit($0) }
+                        if let session = container?.touchView.inputSession {
+                            session.routeSoftwareText(text, commit: commit, rejected: {
+                                container?.showKeyboardHint("Shortcut requires a US keyboard character.")
+                            })
+                        } else { commit(text) }
+                    })
                 }
             }
             else if let ticket {
@@ -1135,7 +1167,7 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
             } else if legacy && networkManager?.legacyInputIsCurrent(revision: binding) == true { textInput?(text) }
         }
         touchView.diagnosticSink = { [weak networkManager] line in networkManager?.recordDiagnosticLine(line) }
-        container.configureRemoteKeyboard(active: remoteKeyboardActive && !networkManager.captureInputBlocked, generation: networkManager.remoteKeyboardGeneration)
+
         container.configureClientCursor(ownership: networkManager.cursorOwnershipState,
             generation: networkManager.remoteKeyboardGeneration, active: remoteKeyboardActive)
         let directInput = onDirectTouchContact
@@ -1182,6 +1214,11 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
             touchView.updatePencilIndicator()
             container.softwareTextView.keySourceRoutingEnabled = true
         }
+        container.softwareTextView.bindAccessory(to: softwareRoute == .blocked && networkManager.isRemoteControlSession ? nil : touchView.inputSession)
+        if !inputAllowed || networkManager.captureInputBlocked || !(sessionInputActive ?? remoteKeyboardActive) {
+            container.cancelPanelKeyboardRequest()
+        }
+        container.configureRemoteKeyboard(active: remoteKeyboardActive && !networkManager.captureInputBlocked, generation: networkManager.remoteKeyboardGeneration)
         let metalView = container.metalView
         // ConnectedPresentationContainer owns drawable sizing from its shared
         // bounds so the Metal surface and the touch surface cannot diverge.

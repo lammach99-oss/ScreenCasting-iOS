@@ -32,6 +32,119 @@ extension RemoteMouseControls {
     }
 }
 
+/// Insets are relative to the actual overlay. A phone already resized by SwiftUI
+/// therefore sees zero overlap. A floating keyboard leaves usable space below it.
+struct SessionKeyboardSpace: Equatable {
+    var bottom: CGFloat = 0
+    var available: CGFloat = .infinity
+
+    static func measure(bounds: CGRect, keyboard: CGRect?) -> Self {
+        guard let keyboard else { return Self() }
+        let overlap = bounds.intersection(keyboard)
+        guard !overlap.isNull, overlap.width > 0, overlap.height > 0 else { return Self() }
+        let below = bounds.maxY - overlap.maxY
+        let above = overlap.minY - bounds.minY
+        if below > above { return Self(bottom: 0, available: below) }
+        return Self(bottom: bounds.maxY - overlap.minY, available: above)
+    }
+}
+
+struct SessionKeyboardFrameReader: UIViewRepresentable {
+    @Binding var space: SessionKeyboardSpace
+
+    final class Probe: UIView {
+        var changed: ((SessionKeyboardSpace) -> Void)?
+        private var screenFrame: CGRect?
+        private weak var keyboardScreen: UIScreen?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            for name in [UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardWillHideNotification] {
+                NotificationCenter.default.addObserver(self, selector: #selector(keyboardChanged(_:)),
+                                                       name: name, object: nil)
+            }
+        }
+        required init?(coder: NSCoder) { nil }
+
+        @objc private func keyboardChanged(_ note: Notification) {
+            keyboardScreen = note.object as? UIScreen
+            screenFrame = note.name == UIResponder.keyboardWillHideNotification ? nil :
+                note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+            setNeedsLayout()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard let window else { return }
+            let local = screenFrame.flatMap { frame -> CGRect? in
+                guard keyboardScreen == nil || keyboardScreen === window.screen else { return nil }
+                return convert(window.convert(frame, from: window.screen.coordinateSpace), from: window)
+            }
+            let next = SessionKeyboardSpace.measure(bounds: bounds, keyboard: local)
+            DispatchQueue.main.async { [weak self] in self?.changed?(next) }
+        }
+    }
+    func makeUIView(context: Context) -> Probe { Probe(frame: .zero) }
+    func updateUIView(_ view: Probe, context: Context) {
+        view.changed = { if space != $0 { space = $0 } }
+    }
+}
+
+extension Notification.Name {
+    static let showSessionSpecialKeys = Notification.Name("showSessionSpecialKeys")
+}
+
+@MainActor struct SoftwareKeyboardAccessory: View {
+    @ObservedObject var session: IPadInputSession
+    let secure: Bool
+    static let layoutNotice = "Types with a US keyboard layout. Check Caps Lock on the PC."
+
+    static func modifiers(secure: Bool) -> [IPadModifier] { secure ? [] : [.control, .alt, .win] }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if secure { Text(Self.layoutNotice).font(.footnote).multilineTextAlignment(.center) }
+            ScrollView(.horizontal) {
+                HStack(spacing: 2) {
+                    keys(["Esc", "Tab"])
+                    ForEach(Self.modifiers(secure: secure), id: \.self) { modifier in
+                        let state = session.modifierState(modifier)
+                        Button {
+                            session.clearTextHistory?()
+                            session.setModifier(modifier, session.modifierState(modifier) == .off ? .oneShot : .off)
+                        } label: {
+                            Text(SessionModifierButton.title(for: modifier))
+                                .fontWeight(state == .off ? .regular : .bold)
+                                .frame(minWidth: 44, minHeight: 44)
+                                .background(state == .off ? Color.clear : Color.accentColor.opacity(0.25),
+                                            in: RoundedRectangle(cornerRadius: 6))
+                        }
+                        .accessibilityValue(SessionModifierButton.value(for: state))
+                        .accessibilityAddTraits(state == .off ? [] : .isSelected)
+                    }
+                    keys(["Left", "Up", "Down", "Right"])
+                    Button {
+                        NotificationCenter.default.post(name: .showSessionSpecialKeys, object: session)
+                    } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
+                    .accessibilityLabel("More special keys")
+                }
+                .font(.subheadline.weight(.semibold))
+                .buttonStyle(.plain)
+                .disabled(!session.canType)
+            }
+        }
+    }
+
+    private func keys(_ titles: [String]) -> some View {
+        ForEach(SessionSpecialKey.standard.filter { titles.contains($0.title) }) { key in
+            Button { session.tapKey(hidUsage: key.usage) } label: {
+                Text(key.title).frame(minWidth: 44, minHeight: 44)
+            }
+            .accessibilityLabel(key.label)
+        }
+    }
+}
+
 /// Shared by Extend, controlled Mirror and whole-PC remote. Input policy stays in the session.
 @MainActor struct SessionInputBar: View {
     @EnvironmentObject private var inputSession: IPadInputSession
@@ -40,9 +153,11 @@ extension RemoteMouseControls {
     @State private var shortcutsExpanded = false
     private let expandSpecialKeys: Bool
 
-    init(onClose: @escaping () -> Void, expandedSections: Bool = false) {
+    let secure: Bool
+    init(onClose: @escaping () -> Void, expandedSections: Bool = false, specialKeysExpanded: Bool = false, secure: Bool = false) {
+        self.secure = secure
         self.onClose = onClose
-        self.expandSpecialKeys = expandedSections
+        self.expandSpecialKeys = expandedSections || specialKeysExpanded
         _shortcutsExpanded = State(initialValue: expandedSections)
     }
 
@@ -82,7 +197,7 @@ extension RemoteMouseControls {
             VStack(alignment: .leading, spacing: 8) {
                 ModifierSection(owner: owner)
                 RemoteSpecialKeyBar(expanded: owner.expandSpecialKeys, functionsExpanded: owner.expandSpecialKeys)
-                WindowsShortcuts(owner: owner)
+                if !owner.secure { WindowsShortcuts(owner: owner) }
                 Text("Command = Ctrl. Hardware keyboard uses the PC input method; the on-screen keyboard uses the iPad input method.")
                     .font(.footnote).foregroundStyle(Color(uiColor: SessionInk.secondary))
                     .fixedSize(horizontal: false, vertical: true)
@@ -106,7 +221,7 @@ extension RemoteMouseControls {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: owner.typeSize.isAccessibilitySize ? 160 : 88), spacing: 8)], spacing: 8) {
-                    ForEach(Array(IPadModifier.allCases.enumerated()), id: \.offset) { entry in
+                    ForEach(Array((owner.secure ? [] : IPadModifier.allCases).enumerated()), id: \.offset) { entry in
                         SessionModifierButton(session: owner.inputSession, modifier: entry.element)
                     }
                 }
@@ -172,16 +287,19 @@ extension RemoteMouseControls {
     func activate() {
         let next = Self.nextState(after: session.modifierState(modifier))
         guard session.canType || next == .off else { return }
+        session.clearTextHistory?()
         session.setModifier(modifier, next)
     }
 
     func useOnce() {
         guard session.canType else { return }
+        session.clearTextHistory?()
         session.setModifier(modifier, .oneShot)
     }
 
     func lock() {
         guard session.canType else { return }
+        session.clearTextHistory?()
         session.setModifier(modifier, .locked)
     }
 

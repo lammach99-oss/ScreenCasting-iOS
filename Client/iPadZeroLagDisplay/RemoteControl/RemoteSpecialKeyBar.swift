@@ -56,6 +56,9 @@ struct SessionSpecialKey: Identifiable {
         } label: {
             Text("Special keys").font(.subheadline.weight(.semibold)).frame(minHeight: 44)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .showSessionSpecialKeys, object: inputSession)) { _ in
+            expanded = true
+        }
         .foregroundStyle(Color(uiColor: SessionInk.text))
     }
 

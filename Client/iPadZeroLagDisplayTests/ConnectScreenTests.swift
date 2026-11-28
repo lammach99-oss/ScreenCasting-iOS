@@ -88,6 +88,40 @@ final class DiscoveryLifecycleTests: XCTestCase {
 
 /// The connect screen's one status line: plain words, one tone, at most one action.
 final class ConnectScreenTests: XCTestCase {
+    func testDashboardRestoresOldModeAndUsesSuccessfulSessionMode() {
+        XCTAssertEqual(DashboardTab(remoteControl: false), .secondDisplay)
+        XCTAssertEqual(DashboardTab(remoteControl: true), .remoteControl)
+        XCTAssertFalse(DashboardTab.secondDisplay.remoteControlMode)
+        XCTAssertTrue(DashboardTab.remoteControl.remoteControlMode)
+        XCTAssertEqual(DashboardTab.secondDisplay.port, 27015)
+        XCTAssertEqual(DashboardTab.remoteControl.port, 27020)
+    }
+
+    func testDashboardFiltersRecentRowsWithoutReordering() {
+        let rows = [false, true, false].enumerated().map { index, remote in
+            RecentRemoteHost(host: "192.0.2.\(index + 1)", remoteControl: remote, lastUsed: Date())
+        }
+        XCTAssertEqual(DashboardTab.secondDisplay.recent(in: rows), [rows[0], rows[2]])
+        XCTAssertEqual(DashboardTab.remoteControl.recent(in: rows), [rows[1]])
+    }
+
+    func testDashboardReconnectRequiresMatchingSavedEndpoint() {
+        let casting: [WifiReconnectTarget?] = [nil, .hostPort(host: "192.0.2.1", port: 27015),
+            .service(name: "Test", type: "_screencasting._tcp", domain: "local."),
+            .hostPort(host: "192.0.2.1", port: 42042)]
+        for target in casting {
+            XCTAssertTrue(DashboardTab.secondDisplay.showsReconnect(target, available: true))
+            XCTAssertFalse(DashboardTab.remoteControl.showsReconnect(target, available: true))
+        }
+        let remote = WifiReconnectTarget.hostPort(host: "192.0.2.1", port: 27020)
+        XCTAssertTrue(DashboardTab.remoteControl.showsReconnect(remote, available: true))
+        XCTAssertFalse(DashboardTab.secondDisplay.showsReconnect(remote, available: true))
+        for tab in [DashboardTab.secondDisplay, .remoteControl] {
+            XCTAssertFalse(tab.showsReconnect(nil, available: false))
+            XCTAssertFalse(tab.showsReconnect(.hostPort(host: "192.0.2.1", port: 1), available: true))
+        }
+    }
+
     func testPhoneConnectPresentationFiltersHistoryAndPreviewsOnlyAdmittedTargets() throws {
         let host = "192.0.2.2"
         let remote = RecentRemoteHost(host: host, remoteControl: true, lastUsed: Date())

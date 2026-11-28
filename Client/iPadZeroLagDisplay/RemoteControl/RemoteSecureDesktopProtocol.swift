@@ -151,6 +151,15 @@ enum SecureSoftwareKeyboard {
         return result
     }()
 
+    // Resolve printable US keys through the same Set 1 table used by secure typing.
+    static func shortcutKey(_ character: Character) -> (usage: UInt16, shift: Bool)? {
+        guard let key = keys[character], let usage = (0x04...0x38).first(where: {
+            RemoteHardwareKeyboard.key(forUsage: $0) == RemotePhysicalKey(scan: key.scan)
+        }) else { return nil }
+        // Autocapitalization on the software keyboard must not turn Ctrl+C into Ctrl+Shift+C.
+        return (UInt16(usage), key.shifted && !character.isLetter)
+    }
+
     static func emit(_ text: String, token: UInt64, rejected: (String) -> Void = { _ in },
                      send: (RemoteScanKeyCommand) -> Void) -> Int {
         let mapped = text.compactMap { $0.isASCII ? keys[$0] : nil }

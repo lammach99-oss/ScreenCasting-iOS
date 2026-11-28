@@ -2,6 +2,22 @@ import UIKit
 import GameController
 
 extension IPadInputSession {
+    func routeSoftwareText(_ text: String, commit: (String) -> Void, rejected: () -> Void) {
+        guard canType else { return }
+        var remaining = text[...]
+        while let character = remaining.first {
+            guard [IPadModifier.control, .alt, .win].contains(where: { modifierState($0) != .off }) else {
+                commit(String(remaining))
+                return
+            }
+            clearTextHistory?()
+            guard let key = SecureSoftwareKeyboard.shortcutKey(character) else { rejected(); return }
+            if key.shift && modifierState(.shift) == .off { setModifier(.shift, .oneShot) }
+            engine.tapKey(key.usage)
+            remaining.removeFirst()
+        }
+    }
+
     /// Snapshot every routing authority when installing the sink. A terminal is never
     /// rebound to the next source, Mirror ticket, remote token, epoch, or generation.
     func bind(_ network: NetworkManager, active: Bool) {
