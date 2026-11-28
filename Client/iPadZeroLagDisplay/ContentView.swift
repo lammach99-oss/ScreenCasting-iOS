@@ -507,14 +507,7 @@ struct RemoteAddressField: View {
     // MARK: - Body
 
     public var body: some View {
-        ZStack {
-
-            // LAYER 1: Background Content
-            backgroundLayer
-
-            // LAYER 2: Foreground UI
-            foregroundLayer
-        }
+        SessionLayers(owner: self)
         .environmentObject(inputSession)
         .ignoresSafeArea()
         .statusBarHidden(true)
@@ -587,6 +580,16 @@ struct RemoteAddressField: View {
         }
         .sheet(isPresented: $isTransferPresented) {
             TransferCenterSheet(networkManager: networkManager)
+        }
+    }
+
+    @MainActor private struct SessionLayers: View {
+        let owner: SessionScreen
+        var body: some View {
+            ZStack {
+                owner.backgroundLayer
+                owner.foregroundLayer
+            }
         }
     }
 
@@ -1213,6 +1216,19 @@ struct RemoteAddressField: View {
         }
     }
 
+    @MainActor private struct ConnectionModePicker: View {
+        @Binding var remoteControlMode: Bool
+        var body: some View {
+            Picker("Connection mode", selection: $remoteControlMode) {
+                Text("Second display").tag(false)
+                Text("Remote control").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .controlSize(.large)
+            .frame(minHeight: 44)
+        }
+    }
+
     @MainActor private struct DisconnectedDashboard: View {
         let owner: SessionScreen
         var body: some View {
@@ -1238,13 +1254,7 @@ struct RemoteAddressField: View {
                             }
                             Button("Settings") { owner.isSettingsPresented = true }
                         } else {
-                            Picker("Connection mode", selection: owner.$remoteControlMode) {
-                                Text("Second display").tag(false)
-                                Text("Remote control").tag(true)
-                            }
-                            .pickerStyle(.segmented)
-                            .controlSize(.large)
-                            .frame(minHeight: 44)
+                            ConnectionModePicker(remoteControlMode: owner.$remoteControlMode)
                             owner.statusLine
                             Text(ConnectScreenStatus.connectionRecommendation(owner.networkManager.connectionSwitchState))
                                 .font(.footnote).foregroundStyle(Color.inkSecondary)

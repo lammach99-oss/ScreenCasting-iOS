@@ -28,12 +28,13 @@ struct SessionSpecialKey: Identifiable {
 
 /// Reuses the panel's key styling; all keyboard ownership belongs to IPadInputSession.
 @MainActor struct RemoteSpecialKeyBar: View {
-    @EnvironmentObject private var inputSession: IPadInputSession
+    private let specialKeysRequest: Int
     @Environment(\.dynamicTypeSize) private var typeSize
     @State private var expanded = false
     @State private var functionsExpanded = false
 
-    init(expanded: Bool = false, functionsExpanded: Bool = false) {
+    init(expanded: Bool = false, functionsExpanded: Bool = false, specialKeysRequest: Int = 0) {
+        self.specialKeysRequest = specialKeysRequest
         _expanded = State(initialValue: expanded)
         _functionsExpanded = State(initialValue: functionsExpanded)
     }
@@ -56,8 +57,8 @@ struct SessionSpecialKey: Identifiable {
         } label: {
             Text("Special keys").font(.subheadline.weight(.semibold)).frame(minHeight: 44)
         }
-        .onReceive(NotificationCenter.default.publisher(for: .showSessionSpecialKeys, object: inputSession)) { _ in
-            expanded = true
+        .onChange(of: specialKeysRequest) { _, request in
+            if request > 0 { expanded = true }
         }
         .foregroundStyle(Color(uiColor: SessionInk.text))
     }

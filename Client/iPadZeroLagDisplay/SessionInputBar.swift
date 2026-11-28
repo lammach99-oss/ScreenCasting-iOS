@@ -32,71 +32,10 @@ extension RemoteMouseControls {
     }
 }
 
-/// Insets are relative to the actual overlay. A phone already resized by SwiftUI
-/// therefore sees zero overlap. A floating keyboard leaves usable space below it.
-struct SessionKeyboardSpace: Equatable {
-    var bottom: CGFloat = 0
-    var available: CGFloat = .infinity
-
-    static func measure(bounds: CGRect, keyboard: CGRect?) -> Self {
-        guard let keyboard else { return Self() }
-        let overlap = bounds.intersection(keyboard)
-        guard !overlap.isNull, overlap.width > 0, overlap.height > 0 else { return Self() }
-        let below = bounds.maxY - overlap.maxY
-        let above = overlap.minY - bounds.minY
-        if below > above { return Self(bottom: 0, available: below) }
-        return Self(bottom: bounds.maxY - overlap.minY, available: above)
-    }
-}
-
-struct SessionKeyboardFrameReader: UIViewRepresentable {
-    @Binding var space: SessionKeyboardSpace
-
-    final class Probe: UIView {
-        var changed: ((SessionKeyboardSpace) -> Void)?
-        private var screenFrame: CGRect?
-        private weak var keyboardScreen: UIScreen?
-
-        override init(frame: CGRect) {
-            super.init(frame: frame)
-            for name in [UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardWillHideNotification] {
-                NotificationCenter.default.addObserver(self, selector: #selector(keyboardChanged(_:)),
-                                                       name: name, object: nil)
-            }
-        }
-        required init?(coder: NSCoder) { nil }
-
-        @objc private func keyboardChanged(_ note: Notification) {
-            keyboardScreen = note.object as? UIScreen
-            screenFrame = note.name == UIResponder.keyboardWillHideNotification ? nil :
-                note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
-            setNeedsLayout()
-        }
-
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            guard let window else { return }
-            let local = screenFrame.flatMap { frame -> CGRect? in
-                guard keyboardScreen == nil || keyboardScreen === window.screen else { return nil }
-                return convert(window.convert(frame, from: window.screen.coordinateSpace), from: window)
-            }
-            let next = SessionKeyboardSpace.measure(bounds: bounds, keyboard: local)
-            DispatchQueue.main.async { [weak self] in self?.changed?(next) }
-        }
-    }
-    func makeUIView(context: Context) -> Probe { Probe(frame: .zero) }
-    func updateUIView(_ view: Probe, context: Context) {
-        view.changed = { if space != $0 { space = $0 } }
-    }
-}
-
-extension Notification.Name {
-    static let showSessionSpecialKeys = Notification.Name("showSessionSpecialKeys")
-}
-
 @MainActor struct SoftwareKeyboardAccessory: View {
     @ObservedObject var session: IPadInputSession
     let secure: Bool
+    let onMore: () -> Void
     static let layoutNotice = "Types with a US keyboard layout. Check Caps Lock on the PC."
 
     static func modifiers(secure: Bool) -> [IPadModifier] { secure ? [] : [.control, .alt, .win] }
@@ -123,9 +62,7 @@ extension Notification.Name {
                         .accessibilityAddTraits(state == .off ? [] : .isSelected)
                     }
                     keys(["Left", "Up", "Down", "Right"])
-                    Button {
-                        NotificationCenter.default.post(name: .showSessionSpecialKeys, object: session)
-                    } label: { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
+                    Button(action: onMore) { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
                     .accessibilityLabel("More special keys")
                 }
                 .font(.subheadline.weight(.semibold))
@@ -152,12 +89,14 @@ extension Notification.Name {
     let onClose: () -> Void
     @State private var shortcutsExpanded = false
     private let expandSpecialKeys: Bool
+    private let specialKeysRequest: Int
 
     let secure: Bool
-    init(onClose: @escaping () -> Void, expandedSections: Bool = false, specialKeysExpanded: Bool = false, secure: Bool = false) {
+    init(onClose: @escaping () -> Void, expandedSections: Bool = false, specialKeysRequest: Int = 0, secure: Bool = false) {
         self.secure = secure
         self.onClose = onClose
-        self.expandSpecialKeys = expandedSections || specialKeysExpanded
+        self.specialKeysRequest = specialKeysRequest
+        self.expandSpecialKeys = expandedSections || specialKeysRequest > 0
         _shortcutsExpanded = State(initialValue: expandedSections)
     }
 
@@ -196,7 +135,8 @@ extension Notification.Name {
         var body: some View {
             VStack(alignment: .leading, spacing: 8) {
                 ModifierSection(owner: owner)
-                RemoteSpecialKeyBar(expanded: owner.expandSpecialKeys, functionsExpanded: owner.expandSpecialKeys)
+                RemoteSpecialKeyBar(expanded: owner.expandSpecialKeys, functionsExpanded: owner.expandSpecialKeys,
+                                    specialKeysRequest: owner.specialKeysRequest)
                 if !owner.secure { WindowsShortcuts(owner: owner) }
                 Text("Command = Ctrl. Hardware keyboard uses the PC input method; the on-screen keyboard uses the iPad input method.")
                     .font(.footnote).foregroundStyle(Color(uiColor: SessionInk.secondary))

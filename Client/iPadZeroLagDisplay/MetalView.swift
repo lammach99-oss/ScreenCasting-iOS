@@ -814,8 +814,8 @@ public final class ConnectedPresentationContainer: UIView {
     private func handleKeyboardNotification(_ note: Notification) {
         defer { recordKeyboardAuthority(reason: note.name.rawValue) }
         if note.name == UIApplication.willResignActiveNotification {
-            panelKeyboardRequest.cancel()
             retireRemotePointerInputs()
+            panelKeyboardRequest.cancel()
             touchView.inputSession?.releaseAll()
             touchView.remoteSessionInput?.suspend(reason: 0)
             touchView.discardRemoteTouches()

@@ -2198,7 +2198,9 @@ final class RemoteSoftwareKeyboardTextView: UITextView, UITextViewDelegate, UISc
 
     private func refreshAccessory() {
         if let session = accessorySession {
-            let host = UIHostingController(rootView: SoftwareKeyboardAccessory(session: session, secure: secureEntry))
+            let host = UIHostingController(rootView: SoftwareKeyboardAccessory(session: session, secure: secureEntry) {
+                NotificationCenter.default.post(name: .showSessionSpecialKeys, object: session)
+            })
             host.view.backgroundColor = .systemBackground
             host.view.frame = CGRect(x: 0, y: 0, width: 320, height: secureEntry ? 90 : 44)
             host.view.autoresizingMask = [.flexibleWidth]

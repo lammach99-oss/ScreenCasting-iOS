@@ -1,6 +1,68 @@
 import SwiftUI
 import UIKit
 
+/// Insets are relative to the actual overlay. A phone already resized by SwiftUI
+/// therefore sees zero overlap. A floating keyboard leaves usable space below it.
+struct SessionKeyboardSpace: Equatable {
+    var bottom: CGFloat = 0
+    var available: CGFloat = .infinity
+
+    static func measure(bounds: CGRect, keyboard: CGRect?) -> Self {
+        guard let keyboard else { return Self() }
+        let overlap = bounds.intersection(keyboard)
+        guard !overlap.isNull, overlap.width > 0, overlap.height > 0 else { return Self() }
+        let below = bounds.maxY - overlap.maxY
+        let above = overlap.minY - bounds.minY
+        if below > above { return Self(bottom: 0, available: below) }
+        return Self(bottom: bounds.maxY - overlap.minY, available: above)
+    }
+}
+
+struct SessionKeyboardFrameReader: UIViewRepresentable {
+    @Binding var space: SessionKeyboardSpace
+
+    final class Probe: UIView {
+        var changed: ((SessionKeyboardSpace) -> Void)?
+        private var screenFrame: CGRect?
+        private weak var keyboardScreen: UIScreen?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            for name in [UIResponder.keyboardWillChangeFrameNotification, UIResponder.keyboardWillHideNotification] {
+                NotificationCenter.default.addObserver(self, selector: #selector(keyboardChanged(_:)),
+                                                       name: name, object: nil)
+            }
+        }
+        required init?(coder: NSCoder) { nil }
+
+        @objc private func keyboardChanged(_ note: Notification) {
+            keyboardScreen = note.object as? UIScreen
+            screenFrame = note.name == UIResponder.keyboardWillHideNotification ? nil :
+                note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect
+            setNeedsLayout()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard let window else { return }
+            let local = screenFrame.flatMap { frame -> CGRect? in
+                guard keyboardScreen == nil || keyboardScreen === window.screen else { return nil }
+                return convert(window.convert(frame, from: window.screen.coordinateSpace), from: window)
+            }
+            let next = SessionKeyboardSpace.measure(bounds: bounds, keyboard: local)
+            DispatchQueue.main.async { [weak self] in self?.changed?(next) }
+        }
+    }
+    func makeUIView(context: Context) -> Probe { Probe(frame: .zero) }
+    func updateUIView(_ view: Probe, context: Context) {
+        view.changed = { if space != $0 { space = $0 } }
+    }
+}
+
+extension Notification.Name {
+    static let showSessionSpecialKeys = Notification.Name("showSessionSpecialKeys")
+}
+
 /// Midnight ink: blue-black surfaces, one signal-blue accent for main actions, and one colour per meaning
 /// (control on, problem, disconnect).
 enum SessionInk {
@@ -148,7 +210,7 @@ struct SessionConnectionPresentation {
     @State private var restartTicket: SlotTicket?
     @State private var moreInputExpanded = false
     @State private var inputBarVisible = false
-    @State private var expandKeyboardKeys = false
+    @State private var specialKeysRequest = 0
     @State private var rememberedPhysical = ConfirmedPhysicalScreen()
     @State private var requestedScreen: UInt64?
     @State private var pillHeight: CGFloat = 44
@@ -277,7 +339,7 @@ struct SessionConnectionPresentation {
         .environment(\.colorScheme, .dark)
         .tint(Color(ink: SessionInk.accent))
         .onReceive(NotificationCenter.default.publisher(for: .showSessionSpecialKeys, object: inputSession)) { _ in
-            expandKeyboardKeys = true
+            specialKeysRequest += 1
             inputBarVisible = true
         }
         .onPreferenceChange(SessionPillHeightKey.self) { height in
@@ -626,7 +688,7 @@ struct SessionConnectionPresentation {
                         SessionDraggingChip()
                         if owner.inputBarVisible && !owner.isOpen {
                             SessionInputBar(onClose: { owner.inputBarVisible = false },
-                                            specialKeysExpanded: owner.expandKeyboardKeys,
+                                            specialKeysRequest: owner.specialKeysRequest,
                                             secure: owner.networkManager.isRemoteControlSession && owner.networkManager.secureSoftwareRoute != .committed)
                                 .frame(maxHeight: min(proxy.size.height * 0.45, max(0, keyboardSpace.available - 24)))
                         }
@@ -951,7 +1013,7 @@ struct SessionConnectionPresentation {
                         owner.actionButton("Keyboard", icon: "keyboard", compact: true) {
                             guard owner.inputSession.canType, !owner.networkManager.captureInputBlocked else { return }
                             owner.close()
-                            owner.expandKeyboardKeys = false
+                            owner.specialKeysRequest = 0
                             owner.inputBarVisible = true
                             owner.inputSession.showSoftwareKeyboard()
                         }
@@ -1648,7 +1710,7 @@ enum PhonePanelSection: String, CaseIterable {
     @State private var frameGeneration: UInt64?
     @State private var keyboardAfterPanel = false
     @State private var keyboardSpace = SessionKeyboardSpace()
-    @State private var expandKeyboardKeys = false
+    @State private var specialKeysRequest = 0
     @State private var command: PCAction?
 
     private enum PCAction: String { case lock = "Lock PC", restart = "Restart PC" }
@@ -1690,7 +1752,7 @@ enum PhonePanelSection: String, CaseIterable {
             VStack(spacing: 4) {
                 if keys {
                     SessionInputBar(onClose: { keys = false; input.releaseAll() },
-                                    specialKeysExpanded: expandKeyboardKeys, secure: network.secureSoftwareRoute != .committed)
+                                    specialKeysRequest: specialKeysRequest, secure: network.secureSoftwareRoute != .committed)
                         .frame(maxHeight: keyboardSpace.available.isFinite ? max(0, keyboardSpace.available - 56) : nil)
                         .environmentObject(input)
                 }
@@ -1710,13 +1772,13 @@ enum PhonePanelSection: String, CaseIterable {
         }
         .background(SessionKeyboardFrameReader(space: $keyboardSpace).allowsHitTesting(false))
         .onReceive(NotificationCenter.default.publisher(for: .showSessionSpecialKeys, object: input)) { _ in
-            expandKeyboardKeys = true
+            specialKeysRequest += 1
             keys = true
         }
         .preferredColorScheme(.dark)
         .sheet(isPresented: $panel, onDismiss: {
             if keyboardAfterPanel && foreground {
-                expandKeyboardKeys = false
+                specialKeysRequest = 0
                 keys = true
                 input.bind(network, active: inputReady)
                 input.showSoftwareKeyboard()
