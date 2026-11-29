@@ -1292,6 +1292,7 @@ struct RemoteAddressField: View {
                                 }
                             }
                             if owner.dashboardTab == .secondDisplay {
+                                TailnetCastingPCs(owner: owner)
                                 owner.discoveredPCs
                                 owner.usbCard
                             }
@@ -1371,6 +1372,36 @@ struct RemoteAddressField: View {
                             .tint(Color.inkAccent)
                         }
                     }
+        }
+    }
+
+    @MainActor private struct TailnetCastingPCs: View {
+        let owner: SessionScreen
+        @StateObject private var presence = HostPresenceMonitor()
+        @State private var paired: [String] = []
+
+        var body: some View {
+            let addresses = TailnetCastingDirectory.rows(recent: owner.recentRemoteHosts, paired: paired)
+            VStack(alignment: .leading, spacing: 8) {
+                if !addresses.isEmpty {
+                    Text("PCs on your tailnet").font(.footnote).foregroundStyle(Color.inkSecondary)
+                    ForEach(addresses, id: \.self) { address in
+                        PresenceButton(title: address.host, state: presence.states[address] ?? .checking) {
+                            owner.usbChosen = false
+                            owner.enteredPIN = ""
+                            owner.hostIP = address.host
+                            owner.lastHostLabel = address.host
+                            owner.lastWifiHostLabel = address.host
+                            owner.recentRemoteHosts = RecentRemoteHostStore.record(host: address.host, remoteControl: false)
+                            owner.networkManager.connect(to: address.host, port: 27015)
+                        }
+                        .frame(minHeight: 44)
+                        .disabled(owner.isConnectBusy)
+                    }
+                }
+            }
+            .onAppear { paired = TailnetCastingDirectory.pairedHosts() }
+            .modifier(PresenceTracking(monitor: presence, hosts: addresses, enabled: !owner.isConnectBusy))
         }
     }
 

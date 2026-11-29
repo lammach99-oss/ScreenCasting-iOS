@@ -4,6 +4,22 @@ import Network
 @testable import iPadCasting
 
 final class RemoteHostDirectoryTests: XCTestCase {
+    func testTailnetCastingRowsMergePairedAndRecentAddresses() {
+        let v4 = "100.64.0.0"
+        let v6 = "fd7a:115c:a1e0::1"
+        let recent = [RecentRemoteHost(host: v4, remoteControl: false, lastUsed: Date()),
+                      RecentRemoteHost(host: v4, remoteControl: true, lastUsed: Date()),
+                      RecentRemoteHost(host: "192.0.2.1", remoteControl: true, lastUsed: Date())]
+        XCTAssertEqual(TailnetCastingDirectory.rows(recent: recent, paired: [v4, v6]).map(\.host), [v4, v6])
+    }
+
+    func testOnlyTailnetCastingExhaustsRetryBudget() {
+        XCTAssertFalse(TailnetCastingDirectory.exhausted(host: "100.64.0.0", port: 27015, attempts: 6))
+        XCTAssertTrue(TailnetCastingDirectory.exhausted(host: "100.64.0.0", port: 27015, attempts: 7))
+        XCTAssertFalse(TailnetCastingDirectory.exhausted(host: "100.64.0.0", port: 27020, attempts: 7))
+        XCTAssertFalse(TailnetCastingDirectory.exhausted(host: "192.0.2.1", port: 27015, attempts: 7))
+    }
+
     func testDeviceCapabilitiesByIdiom() {
         let rows: [(UIUserInterfaceIdiom, ClientDeviceCapabilities.Family, [Bool])] = [
             (.phone, .phone, [false, false, false, false, false, true]),

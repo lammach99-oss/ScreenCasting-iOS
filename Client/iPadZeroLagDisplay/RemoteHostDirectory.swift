@@ -180,6 +180,29 @@ struct RecentRemoteHost: Codable, Equatable, Identifiable {
     var id: String { "\(host)|\(remoteControl)" }
 }
 
+enum TailnetCastingDirectory {
+    static func rows(recent: [RecentRemoteHost], paired: [String]) -> [RemoteHostAddress] {
+        var seen = Set<RemoteHostAddress>()
+        return (recent.map(\.host) + paired).compactMap(RemoteHostAddress.parse).filter {
+            $0.isTailnet && seen.insert($0).inserted
+        }
+    }
+
+    static func pairedHosts() -> [String] {
+        let directory = TrustedHostFingerprintStore()
+        let pair = RemotePairStore(directory: directory).load()
+        return [pair.first, pair.second].compactMap { $0 }.flatMap { peer in
+            directory.targets(for: peer.fingerprint)
+                .filter { $0.port == NetworkManager.remoteControlPort }.compactMap(\.host)
+        }
+    }
+
+    static func exhausted(host: String?, port: UInt16?, attempts: Int) -> Bool {
+        // Seven retries span 18.25 seconds, including the host USB retention window.
+        attempts >= 7 && port == 27015 && host.flatMap(RemoteHostAddress.parse)?.isTailnet == true
+    }
+}
+
 enum RecentRemoteHostStore {
     static let limit = 5
     private static let key = "ScreenCasting.client.recentRemoteHosts.v1"

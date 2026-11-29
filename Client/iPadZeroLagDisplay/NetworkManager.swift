@@ -4505,6 +4505,15 @@ public class NetworkManager: ObservableObject {
             return
         }
         reconnectWorkItem?.cancel()
+        if let target = savedWifiReconnectTarget,
+           TailnetCastingDirectory.exhausted(host: target.host, port: target.port, attempts: reconnectAttempt) {
+            reconnectEnabled = false
+            reconnectAttempt = 0
+            reconnectWorkItem = nil
+            publishAutoReconnectAttempt(0)
+            setState(.disconnected(reason: "Casting unavailable. Open ScreenCasting on the PC and allow casting."))
+            return
+        }
         let delay = TrustedReconnectPolicy.delay(forAttempt: reconnectAttempt)
         reconnectAttempt += 1
         publishAutoReconnectAttempt(reconnectAttempt)
