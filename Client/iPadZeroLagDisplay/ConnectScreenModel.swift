@@ -64,7 +64,8 @@ struct PhoneConnectScreenModel {
 public struct ConnectScreenStatus: Equatable {
     public static func connectionRecommendation(_ state: ConnectionSwitchState) -> String { state.recommendationText }
     public enum Tone: Equatable { case neutral, busy, warning, danger, ready }
-    public enum Action: Equatable { case none, cancel, stop, retry, restartUSB }
+    static let hostEndedMessage = "The PC user ended the session."
+    public enum Action: Equatable { case none, cancel, stop, retry, restartUSB, connect }
     public let text: String
     /// The underlying reason, shown smaller under a failure or a reconnect.
     public let detail: String?
@@ -103,6 +104,9 @@ public struct ConnectScreenStatus: Equatable {
         case .streaming:
             return Self(text: "Connected to \(pc)", detail: nil, tone: .ready, action: .none)
         case .disconnected(let reason):
+            if reason == hostEndedMessage {
+                return Self(text: reason, detail: nil, tone: .neutral, action: canRetry ? .connect : .none)
+            }
             let detail = reason.isEmpty ? nil : reason
             if reconnecting { return Self(text: reconnectText, detail: detail, tone: .warning, action: .stop) }
             if reason.isEmpty { return searching(found: discoveredCount) }

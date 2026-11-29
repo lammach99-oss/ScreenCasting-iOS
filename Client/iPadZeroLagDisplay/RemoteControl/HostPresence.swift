@@ -74,6 +74,12 @@ enum HostPresence: Equatable {
         drain()
     }
 
+    func probeNow(_ host: RemoteHostAddress) {
+        guard refresh != nil, states[host] != nil, inFlight[host] == nil, !pending.contains(host) else { return }
+        pending.append(host)
+        drain()
+    }
+
     func markSeen(_ host: RemoteHostAddress) {
         guard refresh != nil, states[host] != nil else { return }
         pending.removeAll { $0 == host }

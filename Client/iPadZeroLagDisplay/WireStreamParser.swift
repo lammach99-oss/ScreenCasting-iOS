@@ -351,6 +351,9 @@ final class WireStreamParser {
         switch type {
         case .remoteFeaturesRequest, .remoteFeaturesResult, .remoteScanKey, .remoteInputReset: fixedLength = 16
         case .remoteInputContext: fixedLength = 36
+        case .wakeInfo: fixedLength = RemoteWakeInfo.size
+        case .wakeRequest: fixedLength = 23
+        case .wakeReply: fixedLength = 2
         case .remotePointer: fixedLength = 24
         case .remoteCommittedText:
             guard (20...4115).contains(payloadLength) else {

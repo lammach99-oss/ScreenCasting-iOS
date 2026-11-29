@@ -757,6 +757,7 @@ public class NetworkManager: ObservableObject {
     private var committedConnectionRoute: ConnectionRoute = .unknown
     private var connectionAdvertisement: UInt16 = 0
     private var pairedControlGeneration: UInt64?
+    private var wakeInfoGeneration: UInt64?
     private var trustedProofGeneration: UInt64?
     private var connectionProof: ConnectionProofContext?
     private var connectionUSBProbe: NWConnection?
@@ -3540,6 +3541,7 @@ public class NetworkManager: ObservableObject {
         let credentialRemoved = trustedCredentialStore.delete(fingerprint: fingerprint)
         var outcome: TrustedHostForgetOutcome
         if credentialRemoved {
+            RemoteWakeStore().forget(fingerprint)
             usbTLSAdvertisedHosts.remove(fingerprint)
             if ownsSavedTarget { clearSavedReconnectTarget() }
             if ownsSelectedEndpoint {
@@ -5971,7 +5973,12 @@ public class NetworkManager: ObservableObject {
         guard capabilities.allowsCasting || !message.header.type.requiresCastingClient else { return }
         let header = message.header
         let payload = message.payload
-        if remoteSecureDesktop.expectsIDR, header.type != .video {
+        if header.type == .protocolError, header.flags == 0, remoteInputConnection,
+           wireAuthenticatedGeneration == generation, payload == Data("EndedByHost".utf8) {
+            finishHostEndedSession()
+            return
+        }
+        if remoteSecureDesktop.expectsIDR, header.type != .video, header.type != .wakeInfo {
             handleStreamError("Missing secure desktop first picture."); return
         }
 
@@ -6018,6 +6025,10 @@ public class NetworkManager: ObservableObject {
             }
             let accepted = payload[0] != 0
             let reason = String(data: payload.dropFirst(), encoding: .utf8) ?? ""
+            if !accepted, remoteInputConnection, reason == "EndedByHost" {
+                finishHostEndedSession()
+                return
+            }
             if accepted {
                 if transportState == .submittingPIN { setState(.connecting) }
                 // Casting can authenticate and deliver a baseline on every failed cutover retry.
@@ -6415,6 +6426,7 @@ public class NetworkManager: ObservableObject {
                 if let request = remoteFeatures.pong(flags: header.flags, now: ProcessInfo.processInfo.systemUptime,
                                                      requestRemoteFiles: capabilities.allowsFileTransfer, requestSecureDesktop: remoteSecureDesktopEnabled,
                                                      requestRemoteAudio: audioPreferred,
+                                                     requestWake: pairedControlGeneration == generation,
                                                       requestClipboard: clipboardProbe && wantsRemoteClipboard) {
                     remoteAudioRequested = audioPreferred
                     sendWireMessage(type: .remoteFeaturesRequest, payload: request, sequence: 0)
@@ -6723,6 +6735,16 @@ public class NetworkManager: ObservableObject {
             remoteMonitorAdmission = nil
             publishRemoteInputOnQueue()
             requestRemoteCatalogueOnQueue()
+        case .wakeInfo:
+            guard remoteInputConnection, pairedControlGeneration == generation, wakeInfoGeneration != generation,
+                  remoteFeatures.accepted & RemoteWakeInfo.feature != 0, header.flags == 0,
+                  let pin = verifiedHostFingerprint, trustedHostCleanup[pin] == nil,
+                  let credential = trustedCredentialStore.load(fingerprint: pin),
+                  credential.sessionID == trustedCredential?.sessionID else { return }
+            wakeInfoGeneration = generation
+            RemoteWakeStore().save(payload, for: credential)
+        case .wakeRequest, .wakeReply:
+            return
         case .remoteInputContext:
             let previousDesktopEpoch = remoteFeatures.context?.desktopEpoch
             guard remoteInputConnection, remoteFeatures.receiveContext(flags: header.flags, payload: payload) else {
@@ -7772,6 +7794,17 @@ public class NetworkManager: ObservableObject {
         } else {
             replacement?.candidate.cancel()
         }
+    }
+
+    private func finishHostEndedSession() {
+        if role == .primary { RecentWifiResumeStore.clear(defaults: streamSettingsDefaults) }
+        reconnectAttempt = 0
+        publishAutoReconnectAttempt(0)
+        reconnectEnabled = false
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        teardownCurrentSession()
+        setState(.disconnected(reason: ConnectScreenStatus.hostEndedMessage))
     }
 
     private func teardownCurrentSession() {

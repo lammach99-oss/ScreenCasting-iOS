@@ -1013,46 +1013,15 @@ struct RemoteAddressField: View {
                 Text("Recent").font(.footnote).foregroundStyle(Color.inkSecondary)
                 VStack(spacing: 0) {
                     ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
-                        Button {
-                            owner.usbChosen = false
-                            owner.enteredPIN = ""
-                            owner.hostIP = entry.host
-                            owner.lastHostLabel = entry.host
-                            owner.lastWifiHostLabel = entry.host
-                            owner.recentRemoteHosts = RecentRemoteHostStore.record(host: entry.host, remoteControl: entry.remoteControl)
-                            owner.networkManager.connect(to: entry.host, port: entry.port)
-                        } label: {
-                            owner.rowLayout {
-                                Image(systemName: "desktopcomputer").font(.title3).foregroundStyle(Color.inkAccent)
-                                    .accessibilityHidden(true)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(entry.host).font(.subheadline.weight(.semibold))
-                                        .lineLimit(owner.typeSize.isAccessibilitySize ? nil : 2)
-                                    Text(entry.remoteControl ? "Whole PC" : "Casting display")
-                                        .font(.caption).foregroundStyle(Color.inkSecondary)
-                                }
-                                if !owner.typeSize.isAccessibilitySize { Spacer(minLength: 8) }
-                                if let host = entry.presenceAddress {
-                                    if live.contains(host) { Text("Connected").font(.caption) }
-                                    else { HostPresenceBadge(state: presence.states[host] ?? .checking) }
-                                }
-                                Image(systemName: "chevron.right").foregroundStyle(Color.inkSecondary).accessibilityHidden(true)
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, owner.typeSize.isAccessibilitySize ? 10 : 0)
-                            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityElement(children: .combine)
-                        .disabled(owner.isConnectBusy)
-                        .accessibilityHint("Connects to this PC using the saved mode")
-                        .contextMenu {
-                            Button("Forget", role: .destructive) {
-                                owner.networkManager.forgetTrustedHost(host: entry.host, port: entry.port)
-                                owner.recentRemoteHosts = RecentRemoteHostStore.remove(host: entry.host, remoteControl: entry.remoteControl)
-                            }
-                            .disabled(owner.isConnectBusy)
+                        if let address = entry.presenceAddress, !live.contains(address),
+                           presence.states[address] == .offline, let wake = RemoteWakeTarget(address) {
+                            RemoteWakeRow(name: entry.host, address: address, target: wake.info, targetFingerprint: wake.credential.fingerprint,
+                                          candidates: entries.compactMap(\.presenceAddress), connected: live, presence: presence)
+                                .padding(.horizontal, 14)
+                                .disabled(owner.isConnectBusy)
+                                .contextMenu { forgetButton(entry) }
+                        } else {
+                            recentConnect(entry, connected: live)
                         }
                         if index < entries.count - 1 {
                             Rectangle().fill(Color.inkHairline).frame(height: 0.5)
@@ -1063,6 +1032,53 @@ struct RemoteAddressField: View {
                                            excluded: live, enabled: owner.showIPEntry && !owner.isConnectBusy))
                 .background(Color.inkSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
+        }
+
+        private func recentConnect(_ entry: RecentRemoteHost, connected live: Set<RemoteHostAddress>) -> some View {
+            Button {
+                owner.usbChosen = false
+                owner.enteredPIN = ""
+                owner.hostIP = entry.host
+                owner.lastHostLabel = entry.host
+                owner.lastWifiHostLabel = entry.host
+                owner.recentRemoteHosts = RecentRemoteHostStore.record(host: entry.host, remoteControl: entry.remoteControl)
+                owner.networkManager.connect(to: entry.host, port: entry.port)
+            } label: {
+                owner.rowLayout {
+                    Image(systemName: "desktopcomputer").font(.title3).foregroundStyle(Color.inkAccent)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(entry.host).font(.subheadline.weight(.semibold))
+                            .lineLimit(owner.typeSize.isAccessibilitySize ? nil : 2)
+                        Text(entry.remoteControl ? "Whole PC" : "Casting display")
+                            .font(.caption).foregroundStyle(Color.inkSecondary)
+                    }
+                    if !owner.typeSize.isAccessibilitySize { Spacer(minLength: 8) }
+                    if let host = entry.presenceAddress {
+                        if live.contains(host) { Text("Connected").font(.caption) }
+                        else { HostPresenceBadge(state: presence.states[host] ?? .checking) }
+                    }
+                    Image(systemName: "chevron.right").foregroundStyle(Color.inkSecondary).accessibilityHidden(true)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, owner.typeSize.isAccessibilitySize ? 10 : 0)
+                .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .combine)
+            .disabled(owner.isConnectBusy)
+            .accessibilityHint(entry.presenceAddress.map { !live.contains($0) && presence.states[$0] == .offline } == true
+                ? "Connect once to enable wake." : "Connects to this PC using the saved mode")
+            .contextMenu { forgetButton(entry) }
+        }
+
+        private func forgetButton(_ entry: RecentRemoteHost) -> some View {
+            Button("Forget", role: .destructive) {
+                owner.networkManager.forgetTrustedHost(host: entry.host, port: entry.port)
+                owner.recentRemoteHosts = RecentRemoteHostStore.remove(host: entry.host, remoteControl: entry.remoteControl)
+            }
+            .disabled(owner.isConnectBusy)
         }
     }
     // Nominal view types bound metadata expansion across independently rendered sections.
@@ -1334,10 +1350,10 @@ struct RemoteAddressField: View {
                         if !owner.typeSize.isAccessibilitySize { Spacer(minLength: 8) }
                         // A USB wait is stopped from the USB-C card, so the status line does not repeat its Stop.
                         if status.action != .none && !(status.action == .stop && owner.networkManager.connectionState == .listening) {
-                            Button(status.action == .retry ? "Retry" : status.action == .restartUSB ? "Start again"
+                            Button(status.action == .connect ? "Connect" : status.action == .retry ? "Retry" : status.action == .restartUSB ? "Start again"
                                    : status.action == .stop ? "Stop" : "Cancel") {
                                 switch status.action {
-                                case .retry:
+                                case .connect, .retry:
                                     owner.usbChosen = false
                                     owner.enteredPIN = ""
                                     owner.networkManager.reconnectLastPC()
@@ -1533,7 +1549,11 @@ struct SecureDesktopCover: View {
                 discovery.stopBrowsing()
             } else if canChooseHost {
                 pin = ""
-                selection = nil
+                if state == .disconnected(reason: ConnectScreenStatus.hostEndedMessage) {
+                    if selection == nil, let recent = history.first(where: { $0.remoteControl && $0.host == destination }) { selection = .recent(recent) }
+                } else {
+                    selection = nil
+                }
                 if phase == .active { discovery.startBrowsing() }
             }
         }
@@ -1559,8 +1579,8 @@ struct SecureDesktopCover: View {
                 if let model = PhoneConnectScreenModel(capabilities: network.capabilities, history: history) {
                     Group {
                         SecurityScreenPreference()
-                        if network.hasReconnectTarget {
-                            Button("Reconnect last PC") {
+                        if network.hasReconnectTarget && (selection == nil || network.connectionState != .disconnected(reason: ConnectScreenStatus.hostEndedMessage)) {
+                            Button(network.connectionState == .disconnected(reason: ConnectScreenStatus.hostEndedMessage) ? "Connect" : "Reconnect last PC") {
                                 destination = "Last paired PC"
                                 selection = nil
                                 network.reconnectLastPC()
@@ -1572,7 +1592,15 @@ struct SecureDesktopCover: View {
                                 case .recent:
                                     if model.recentHosts.isEmpty { Text("No recent remote hosts.") }
                                     ForEach(model.recentHosts) { host in
-                                        PresenceButton(title: host.host, state: host.presenceAddress.flatMap { presence.states[$0] } ?? .checking) { selection = .recent(host) }
+                                        let state = host.presenceAddress.flatMap { presence.states[$0] } ?? .checking
+                                        if let address = host.presenceAddress, state == .offline, let wake = RemoteWakeTarget(address) {
+                                            RemoteWakeRow(name: host.host, address: address, target: wake.info, targetFingerprint: wake.credential.fingerprint,
+                                                          candidates: model.recentHosts.compactMap(\.presenceAddress),
+                                                          connected: [], presence: presence)
+                                        } else {
+                                            PresenceButton(title: host.host, state: state) { selection = .recent(host) }
+                                                .accessibilityHint(state == .offline ? "Connect once to enable wake." : "")
+                                        }
                                     }
                                 case .manual:
                                     RemoteAddressField(address: $address)

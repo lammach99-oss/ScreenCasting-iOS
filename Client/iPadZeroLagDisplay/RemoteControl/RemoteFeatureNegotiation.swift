@@ -125,7 +125,7 @@ struct RemoteFeatureNegotiation {
     static let remoteSecureDesktopFeature: UInt64 = 0x400
     static let remoteSasAvailabilityFeature: UInt64 = 0x800
     static let phaseAFeatures = remoteFileFeature | remoteAudioFeature | remoteSecureDesktopFeature | remoteSasAvailabilityFeature
-    static let knownFeatures: UInt64 = 0x1f | remoteVideoStandby | phaseAFeatures | RemoteClipboardProtocol.features
+    static let knownFeatures: UInt64 = 0x1f | remoteVideoStandby | RemoteWakeInfo.feature | phaseAFeatures | RemoteClipboardProtocol.features
     private var requestedFeatures: UInt64
     // Input-only callers retain their mask; remote sessions explicitly request 0x1f.
     init(requestedFeatures: UInt64 = 3) {
@@ -180,12 +180,13 @@ struct RemoteFeatureNegotiation {
         return true
     }
     mutating func pong(flags: UInt16, now: TimeInterval, requestRemoteFiles: Bool = false,
-                       requestSecureDesktop: Bool = false, requestRemoteAudio: Bool = false, requestClipboard: Bool = false) -> Data? {
+                       requestSecureDesktop: Bool = false, requestRemoteAudio: Bool = false, requestWake: Bool = false, requestClipboard: Bool = false) -> Data? {
         guard phase == .pong else { return nil }
         guard now < deadline, flags & Self.supportedFlag != 0 else { phase = .legacy; return nil }
         if requestRemoteFiles, requestedFeatures & 3 == 3 { requestedFeatures |= Self.remoteFileFeature }
         if requestSecureDesktop { requestedFeatures |= Self.remoteSecureDesktopFeature | Self.remoteSasAvailabilityFeature }
         if requestRemoteAudio { requestedFeatures |= Self.remoteAudioFeature }
+        if requestWake { requestedFeatures |= RemoteWakeInfo.feature }
         if requestClipboard, flags & RemoteClipboardProtocol.marker == RemoteClipboardProtocol.marker, requestedFeatures & 3 == 3 {
             requestedFeatures |= RemoteClipboardProtocol.features
         }
