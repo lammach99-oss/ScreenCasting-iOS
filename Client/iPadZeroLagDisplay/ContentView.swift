@@ -1610,21 +1610,7 @@ struct SecureDesktopCover: View {
                                         selection = .manual(.init(host: address, port: NetworkManager.remoteControlPort))
                                     }.disabled(address.isEmpty)
                                 case .discovered:
-                                    switch discovery.status {
-                                    case .denied:
-                                        Text("Allow access in Settings > Privacy & Security > Local Network, or use Manual address.")
-                                    case .failed:
-                                        Text("Discovery is unavailable. Use Manual address.")
-                                    case .empty:
-                                        Text("No PCs found. Use Manual address to enter an IP address or Tailscale DNS name.")
-                                    case .browsing:
-                                        if discovery.remoteRows.isEmpty {
-                                            Text("Searching for PCs...")
-                                        }
-                                        ForEach(discovery.remoteRows) { row in
-                                            PresenceButton(title: row.displayName, state: .online) { selection = row.intent }
-                                        }
-                                    }
+                                    DiscoveredPCRows(discovery: discovery) { selection = $0 }
                                 }
                             }
                         }
@@ -1722,6 +1708,30 @@ private extension RemoteAdmissionRejection {
         case .staleResume: return "The saved pairing has changed. Select the PC again."
         case .unsupportedFamily, .castingMode, .usbTransport, .pairSelection:
             return "Select a network PC that offers Remote control."
+        }
+    }
+}
+
+/// Discovered PCs on the local network (Remote tab), kept out of the connect screen builder.
+private struct DiscoveredPCRows: View {
+    @ObservedObject var discovery: DiscoveryManager
+    let select: (RemoteIntent) -> Void
+
+    var body: some View {
+        switch discovery.status {
+        case .denied:
+            Text("Allow access in Settings > Privacy & Security > Local Network, or use Manual address.")
+        case .failed:
+            Text("Discovery is unavailable. Use Manual address.")
+        case .empty:
+            Text("No PCs found. Use Manual address to enter an IP address or Tailscale DNS name.")
+        case .browsing:
+            if discovery.remoteRows.isEmpty {
+                Text("Searching for PCs...")
+            }
+            ForEach(discovery.remoteRows) { row in
+                PresenceButton(title: row.displayName, state: .online) { select(row.intent) }
+            }
         }
     }
 }
