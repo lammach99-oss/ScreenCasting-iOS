@@ -14,6 +14,12 @@ enum DashboardTab {
         entries.filter { $0.remoteControl == remoteControlMode }
     }
 
+    func status(state: ConnectionState, pcName: String?, discoveredCount: Int, reconnectAttempt: Int,
+                usb: Bool, savedTarget: WifiReconnectTarget?, available: Bool, tailnetTarget: Bool) -> ConnectScreenStatus {
+        .make(state: state, pcName: pcName, discoveredCount: discoveredCount, reconnectAttempt: reconnectAttempt,
+              usb: usb, canRetry: showsReconnect(savedTarget, available: available), tailnetTarget: tailnetTarget)
+    }
+
     func showsReconnect(_ target: WifiReconnectTarget?, available: Bool) -> Bool {
         guard available else { return false }
         // An available legacy host without a structured record always reconnects on 27015.

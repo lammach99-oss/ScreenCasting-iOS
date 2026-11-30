@@ -105,6 +105,21 @@ final class ConnectScreenTests: XCTestCase {
         XCTAssertEqual(DashboardTab.remoteControl.recent(in: rows), [rows[1]])
     }
 
+    func testStatusActionCannotRetryPreviousMode() {
+        for tab in [DashboardTab.secondDisplay, .remoteControl] {
+            for saved in [DashboardTab.secondDisplay, .remoteControl] {
+                let target = WifiReconnectTarget.hostPort(host: "example.invalid", port: saved.port)
+                for reason in [ConnectScreenStatus.hostEndedMessage, "Connection lost"] {
+                    let status = tab.status(state: .disconnected(reason: reason), pcName: nil,
+                                            discoveredCount: 0, reconnectAttempt: 0, usb: false,
+                                            savedTarget: target, available: true, tailnetTarget: true)
+                    if tab != saved { XCTAssertEqual(status.action, .none) }
+                    else { XCTAssertEqual(status.action, reason == ConnectScreenStatus.hostEndedMessage ? .connect : .retry) }
+                }
+            }
+        }
+    }
+
     func testDashboardReconnectRequiresMatchingSavedEndpoint() {
         let casting: [WifiReconnectTarget?] = [nil, .hostPort(host: "192.0.2.1", port: 27015),
             .service(name: "Test", type: "_screencasting._tcp", domain: "local."),

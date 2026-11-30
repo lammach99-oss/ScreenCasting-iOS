@@ -754,13 +754,11 @@ struct RemoteAddressField: View {
     private var connectStatus: ConnectScreenStatus {
         if let operation = ConnectScreenStatus.connectionChange(networkManager.connectionSwitchState) { return operation }
         let hostLabel = lastHostLabel.isEmpty ? lastWifiHostLabel : lastHostLabel
-        return .make(state: networkManager.connectionState,
-                     pcName: hostLabel,
-                     discoveredCount: discoveryManager.discoveredHosts.count,
-                     reconnectAttempt: networkManager.autoReconnectAttempt,
-                     usb: usbChosen,
-                     canRetry: networkManager.hasReconnectTarget,
-                     tailnetTarget: RemoteHostAddress.parse(hostLabel)?.isTailnet ?? false)
+        return dashboardTab.status(state: networkManager.connectionState, pcName: hostLabel,
+                                   discoveredCount: discoveryManager.discoveredHosts.count,
+                                   reconnectAttempt: networkManager.autoReconnectAttempt, usb: usbChosen,
+                                   savedTarget: WifiReconnectTargetStore.load(), available: networkManager.hasReconnectTarget,
+                                   tailnetTarget: RemoteHostAddress.parse(hostLabel)?.isTailnet ?? false)
     }
 
     private func setWifiBrowsing(_ on: Bool) {
