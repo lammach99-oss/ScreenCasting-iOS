@@ -2150,7 +2150,7 @@ enum PhonePanelSection: String, CaseIterable {
             secureAllowed: secureAllowed, sas: network.remoteSecureDesktopCanSas)
     }
 
-    private var sessionSurface: some View {
+    @ViewBuilder private var sessionSurface: some View {
         let generation = configuration.generation
         ZStack(alignment: .bottom) {
             Color.black.ignoresSafeArea()
