@@ -2150,7 +2150,7 @@ enum PhonePanelSection: String, CaseIterable {
             secureAllowed: secureAllowed, sas: network.remoteSecureDesktopCanSas)
     }
 
-    var body: some View {
+    private var sessionSurface: some View {
         let generation = configuration.generation
         ZStack(alignment: .bottom) {
             Color.black.ignoresSafeArea()
@@ -2191,59 +2191,63 @@ enum PhonePanelSection: String, CaseIterable {
                     .padding(.bottom, keyboardSpace.bottom)
             }
         }
-        .background(SessionKeyboardFrameReader(space: $keyboardSpace).allowsHitTesting(false))
-        .onReceive(NotificationCenter.default.publisher(for: .showSessionSpecialKeys, object: input)) { _ in
-            guard inputReady else { return }
-            specialKeysRequest += 1
-            keys = true
-        }
-        .sheet(isPresented: $panel, onDismiss: performPanelAction) {
-            sessionPanel.presentationDetents([.medium, .large], selection: $sheetDetent).modifier(PhonePrivacyCover())
-                .simultaneousGesture(DragGesture(minimumDistance: 0).updating($sheetTouching) { _, down, _ in
-                    down = true
-                })
-        }
-        .onChange(of: sheetDetent) { _, _ in bubble.wake() }
-        .onChange(of: sheetTouching) { _, down in bubble.setContact(.sheet, down: down) }
-        .onChange(of: panel) { _, _ in bubble.sheetChanged() }
-        .onChange(of: PhoneBubbleState.Attention(paused: paused,
-            poor: SettingsCopy.latency(network.lastFrameReceiveDurationMs).level == .slow,
-            reconnecting: network.autoReconnectAttempt > 0)) { old, new in
-            bubble.attentionChanged(from: old, to: new)
-        }
-        .sheet(isPresented: $guide) {
-            PhoneGestureGuide {
-                guide = false
-            } neverAgain: {
-                hideGuide = true
-                guide = false
-            }.presentationDetents([.large]).modifier(PhonePrivacyCover())
-        }
-        .onChange(of: inputReady, initial: true) { _, ready in
-            if ready && !offeredGuide && !hideGuide {
-                offeredGuide = true
-                guide = true
+    }
+
+    var body: some View {
+        sessionSurface
+            .background(SessionKeyboardFrameReader(space: $keyboardSpace).allowsHitTesting(false))
+            .onReceive(NotificationCenter.default.publisher(for: .showSessionSpecialKeys, object: input)) { _ in
+                guard inputReady else { return }
+                specialKeysRequest += 1
+                keys = true
             }
-        }
-        .onChange(of: configuration, initial: true) { old, new in
-            if new.requiresRetirement(comparedTo: old) { input.releaseAll() }
-            remote.bind(network)
-            remote.configure(new)
-        }
-        .onChange(of: foreground) { _, active in
-            if !active {
-                frameGeneration = nil
-                afterPanel = nil
-                guide = false
-                actionRevision = nil
-                panel = false
-                keys = false
-                command = nil
-                input.releaseAll()
-                remote.suspend(reason: 0)
+            .sheet(isPresented: $panel, onDismiss: performPanelAction) {
+                sessionPanel.presentationDetents([.medium, .large], selection: $sheetDetent).modifier(PhonePrivacyCover())
+                    .simultaneousGesture(DragGesture(minimumDistance: 0).updating($sheetTouching) { _, down, _ in
+                        down = true
+                    })
             }
-        }
-        .onDisappear { input.releaseAll(); remote.suspend(reason: 2) }
+            .onChange(of: sheetDetent) { _, _ in bubble.wake() }
+            .onChange(of: sheetTouching) { _, down in bubble.setContact(.sheet, down: down) }
+            .onChange(of: panel) { _, _ in bubble.sheetChanged() }
+            .onChange(of: PhoneBubbleState.Attention(paused: paused,
+                poor: SettingsCopy.latency(network.lastFrameReceiveDurationMs).level == .slow,
+                reconnecting: network.autoReconnectAttempt > 0)) { old, new in
+                bubble.attentionChanged(from: old, to: new)
+            }
+            .sheet(isPresented: $guide) {
+                PhoneGestureGuide {
+                    guide = false
+                } neverAgain: {
+                    hideGuide = true
+                    guide = false
+                }.presentationDetents([.large]).modifier(PhonePrivacyCover())
+            }
+            .onChange(of: inputReady, initial: true) { _, ready in
+                if ready && !offeredGuide && !hideGuide {
+                    offeredGuide = true
+                    guide = true
+                }
+            }
+            .onChange(of: configuration, initial: true) { old, new in
+                if new.requiresRetirement(comparedTo: old) { input.releaseAll() }
+                remote.bind(network)
+                remote.configure(new)
+            }
+            .onChange(of: foreground) { _, active in
+                if !active {
+                    frameGeneration = nil
+                    afterPanel = nil
+                    guide = false
+                    actionRevision = nil
+                    panel = false
+                    keys = false
+                    command = nil
+                    input.releaseAll()
+                    remote.suspend(reason: 0)
+                }
+            }
+            .onDisappear { input.releaseAll(); remote.suspend(reason: 2) }
     }
 
     private func openPanel() {
@@ -2309,6 +2313,60 @@ enum PhonePanelSection: String, CaseIterable {
         }
     }
 
+    @ViewBuilder private func panelSection(_ section: PhonePanelSection) -> some View {
+        switch section {
+        case .input:
+            Section(section.rawValue) {
+                Button { request(.keyboard) } label: { Label("Keyboard", systemImage: "keyboard") }
+                    .disabled(!actions.keyboard)
+                Button { request(.rightClick) } label: { Label("Right click", systemImage: "computermouse") }
+                    .disabled(!actions.pointer)
+                Button("Middle click") { request(.middleClick) }
+                    .disabled(!actions.pointer || network.remoteInputFeatures & 2 == 0)
+                Button(viewport.isZoomMode || viewport.scale > 1 ? "Fit desktop" : "Zoom desktop") {
+                    if viewport.isZoomMode || viewport.scale > 1 { viewport.fit() }
+                    else { input.releaseAll(); viewport.isZoomMode = true }
+                    panel = false
+                }
+                if viewport.isZoomMode {
+                    Button("Use trackpad at this zoom") { viewport.isZoomMode = false; panel = false }
+                }
+                NavigationLink("Help with trackpad gestures") { PhoneGestureInstructions() }
+            }
+        case .monitors:
+            NavigationLink("PC monitors") { List { monitorSection }.navigationTitle("PC monitors") }
+        case .clipboard:
+            Section(section.rawValue) {
+                NavigationLink {
+                    List {
+                        SessionPanelOverlay.RemoteClipboardSection(manager: network, pasteboard: network.remoteClipboardPasteboard)
+                    }.navigationTitle("Clipboard")
+                } label: {
+                    PhoneClipboardStatus(pasteboard: network.remoteClipboardPasteboard, enabled: network.remoteClipboardEnabled)
+                }.disabled(!network.remoteClipboardPasteboard.supported)
+            }
+        case .audio:
+            if let status = network.remoteAudioStatus {
+                Section(section.rawValue) {
+                    Toggle("Play PC audio", isOn: Binding(get: { network.remoteAudioPreferred },
+                                                        set: { network.setRemoteAudioPreferred($0) }))
+                    Text(status)
+                }
+            }
+        case .actions:
+            Section(section.rawValue) {
+                SecureControlToggle(network: network)
+                if actions.secureAttention {
+                    Button("Ctrl+Alt+Del") { network.sendRemoteCommand(.secureAttention) }.disabled(paused)
+                }
+                Button("Lock PC") { command = .lock }.disabled(paused)
+                Button("Restart PC") { command = .restart }.disabled(paused)
+                NavigationLink("Settings") { SettingsView(networkManager: network) }
+                Button("Disconnect", role: .destructive) { command = .disconnect }
+            }
+        }
+    }
+
     private var sessionPanel: some View {
         NavigationStack {
             List {
@@ -2318,57 +2376,7 @@ enum PhonePanelSection: String, CaseIterable {
                     if paused { Text("Control paused by the PC").accessibilityValue("View only") }
                 }
                 ForEach(PhonePanelSection.allCases, id: \.self) { section in
-                    switch section {
-                    case .input:
-                        Section(section.rawValue) {
-                            Button { request(.keyboard) } label: { Label("Keyboard", systemImage: "keyboard") }
-                                .disabled(!actions.keyboard)
-                            Button { request(.rightClick) } label: { Label("Right click", systemImage: "computermouse") }
-                                .disabled(!actions.pointer)
-                            Button("Middle click") { request(.middleClick) }
-                                .disabled(!actions.pointer || network.remoteInputFeatures & 2 == 0)
-                            Button(viewport.isZoomMode || viewport.scale > 1 ? "Fit desktop" : "Zoom desktop") {
-                                if viewport.isZoomMode || viewport.scale > 1 { viewport.fit() }
-                                else { input.releaseAll(); viewport.isZoomMode = true }
-                                panel = false
-                            }
-                            if viewport.isZoomMode {
-                                Button("Use trackpad at this zoom") { viewport.isZoomMode = false; panel = false }
-                            }
-                            NavigationLink("Help with trackpad gestures") { PhoneGestureInstructions() }
-                        }
-                    case .monitors:
-                        NavigationLink("PC monitors") { List { monitorSection }.navigationTitle("PC monitors") }
-                    case .clipboard:
-                        Section(section.rawValue) {
-                            NavigationLink {
-                                List {
-                                    SessionPanelOverlay.RemoteClipboardSection(manager: network, pasteboard: network.remoteClipboardPasteboard)
-                                }.navigationTitle("Clipboard")
-                            } label: {
-                                PhoneClipboardStatus(pasteboard: network.remoteClipboardPasteboard, enabled: network.remoteClipboardEnabled)
-                            }.disabled(!network.remoteClipboardPasteboard.supported)
-                        }
-                    case .audio:
-                        if let status = network.remoteAudioStatus {
-                            Section(section.rawValue) {
-                                Toggle("Play PC audio", isOn: Binding(get: { network.remoteAudioPreferred },
-                                                                    set: { network.setRemoteAudioPreferred($0) }))
-                                Text(status)
-                            }
-                        }
-                    case .actions:
-                        Section(section.rawValue) {
-                            SecureControlToggle(network: network)
-                            if actions.secureAttention {
-                                Button("Ctrl+Alt+Del") { network.sendRemoteCommand(.secureAttention) }.disabled(paused)
-                            }
-                            Button("Lock PC") { command = .lock }.disabled(paused)
-                            Button("Restart PC") { command = .restart }.disabled(paused)
-                            NavigationLink("Settings") { SettingsView(networkManager: network) }
-                            Button("Disconnect", role: .destructive) { command = .disconnect }
-                        }
-                    }
+                    panelSection(section)
                 }
             }
             .environment(\.defaultMinListRowHeight, 44)
