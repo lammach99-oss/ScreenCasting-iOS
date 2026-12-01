@@ -484,7 +484,7 @@ final class TransportTelemetryTests: XCTestCase {
             isIDR: true,
             generation: 4,
             transportKind: StreamingTransportKind.wifi.rawValue)
-        telemetry.recordDropped(sequence: 12, generation: 4, observedAt: 101)
+        telemetry.recordDropped(sequence: 12, reason: AccessUnitDropReason.waitingForIDR.rawValue, generation: 4, observedAt: 101)
         telemetry.recordRenderDrop(sequence: 12, generation: 4)
         let finished = expectation(description: "dropped frame export finished")
         telemetry.stopLogging { finished.fulfill() }
@@ -511,6 +511,18 @@ final class TransportTelemetryTests: XCTestCase {
             SequenceLatencyReporter.csvHeader.firstIndex(
                 of: "dropped_local_ms"))
         XCTAssertEqual(fields[droppedIndex], "101000.000")
+        XCTAssertEqual(SequenceLatencyReporter.csvHeader.last, "drop_reason")
+        XCTAssertEqual(fields.last, "4")
+    }
+
+    func testPhoneFeedbackRequestsKeyframeOnlyForBrokenChain() {
+        let telemetry = TransportTelemetry()
+        telemetry.recordRenderDrop(sequence: 1, generation: 1)
+        let observed = telemetry.makeFeedback().5
+        XCTAssertEqual(observed, 1)
+        XCTAssertEqual(TransportTelemetry.feedbackAccessUnitLoss(observed, phoneRemote: true, recovery: false), 0)
+        XCTAssertEqual(TransportTelemetry.feedbackAccessUnitLoss(0, phoneRemote: true, recovery: true), 1)
+        XCTAssertEqual(TransportTelemetry.feedbackAccessUnitLoss(observed, phoneRemote: false, recovery: false), 1)
     }
 
     func testMailboxAgeAndDropsAreReportedOncePerFeedback() {

@@ -4,7 +4,7 @@ import XCTest
 final class SettingsViewTests: XCTestCase {
     func testPhoneSettingsOnlyOfferRemotePreferences() {
         XCTAssertEqual(PhoneSettingsSection.allCases.map(\.rawValue),
-                       ["Quality", "Clipboard", "Trusted PCs", "Diagnostics"])
+                       ["Connection", "Clipboard", "Trusted PCs", "Advanced"])
     }
 
     func testTroubleshootingPCSettingsValue() {

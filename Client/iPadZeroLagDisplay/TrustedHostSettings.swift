@@ -546,15 +546,19 @@ enum ClientStreamSettingsStore {
         defaults.set(load(defaults: defaults).bitrateMbps, forKey: migratedRemoteBitrateKey)
     }
 
-    static func initializeCastingBitrateForNewPairing(hostID: Data, remote: Bool = false, defaults: UserDefaults) {
+    private static let phoneRemoteDefaultMbps = 12.0
+
+    static func initializeCastingBitrateForNewPairing(hostID: Data, remote: Bool = false, phone: Bool = false, defaults: UserDefaults) {
         let key = hostSettingKey("manualBitrateMbps", hostID: hostID, remote: remote)
         guard defaults.object(forKey: key) == nil else { return }
-        defaults.set(load(defaults: defaults).bitrateMbps, forKey: key)
+        let target = phone && remote ? phoneRemoteDefaultMbps : load(defaults: defaults).bitrateMbps
+        defaults.set(target, forKey: key)
     }
 
     static func load(
         hostID: Data? = nil,
         remote: Bool = false,
+        phone: Bool = false,
         defaults: UserDefaults = .standard
     ) -> ClientStreamSettingsPreference {
         let defaultBitrate = (defaults.object(forKey: bitrateKey) as? NSNumber)?.doubleValue
@@ -562,9 +566,9 @@ enum ClientStreamSettingsStore {
         let bitrate: Double
         if let hostID {
             let key = hostSettingKey("manualBitrateMbps", hostID: hostID, remote: remote)
+            let migrated = (defaults.object(forKey: remote ? migratedRemoteBitrateKey : migratedCastingBitrateKey) as? NSNumber)?.doubleValue
             bitrate = (defaults.object(forKey: key) as? NSNumber)?.doubleValue
-                ?? (defaults.object(forKey: remote ? migratedRemoteBitrateKey : migratedCastingBitrateKey) as? NSNumber)?.doubleValue
-                ?? defaultBitrate
+                ?? (phone && remote ? phoneRemoteDefaultMbps : migrated ?? defaultBitrate)
         } else {
             bitrate = defaultBitrate
         }

@@ -48,8 +48,10 @@ extension IPadInputSession {
         let route = IPadInputRoute(generation: generation,revision: revision,remote: remote,
             features: features,context: context,ticket: ticket,pointerV2: pointerV2)
         engine.precisePencilAvailable = remote ? features & 2 != 0 && ready : pointerV2
+        onPhonePointerEvent = { [weak network] in network?.recordPhonePointerEvent() }
         configure(identity: identity, point: point, type: type, direct: direct, zoom: zoom,
-                  reason: !available ? "Input is temporarily unavailable" : (!remote && !pointerV2 ? "Trackpad and enhanced pointer actions require an updated PC host" : nil)) { [weak self, weak network] event in
+                  reason: !available ? "Input is temporarily unavailable" : (!remote && !pointerV2 ? "Trackpad and enhanced pointer actions require an updated PC host" : nil),
+                  batchPhoneInput: remote && network.capabilities.family == .phone) { [weak self, weak network] event in
             guard let self, let network, network.acceptsFocusInput(focusTicket), network.remoteKeyboardGeneration == generation else { return }
             guard let packet = route.encode(event) else {
                 if (remote && features & 2 == 0) || (!remote && !pointerV2) {

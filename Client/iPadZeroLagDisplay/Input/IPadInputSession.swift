@@ -9,6 +9,37 @@ enum IPadDragState { case idle, armed, latched }
 enum IPadPointerButton { case left, right, middle }
 enum IPadNudgeDirection { case up, down, left, right }
 
+/// Movement shares a 60 Hz tick with gesture recognition. A terminal event
+/// flushes movement first, including modifiers, button releases and wheels.
+struct PhonePointerBatch {
+    private var pending: IPadInputEvent?
+
+    var hasPending: Bool { pending != nil }
+
+    mutating func take() -> IPadInputEvent? {
+        defer { pending = nil }
+        return pending
+    }
+
+    mutating func offer(_ event: IPadInputEvent) -> [IPadInputEvent] {
+        guard case let .pointer(kind, 0, x, y) = event, kind <= 1 else {
+            if let move = take() { return [move, event] }
+            return [event]
+        }
+        if case let .pointer(oldKind, _, dx, dy)? = pending, oldKind == kind {
+            if kind == 0 { pending = event; return [] }
+            let a = Int64(dx) + Int64(x), b = Int64(dy) + Int64(y)
+            if (-32767...32767).contains(a), (-32767...32767).contains(b) {
+                pending = .pointer(1, 0, Int32(a), Int32(b))
+                return []
+            }
+        }
+        let previous = pending
+        pending = event
+        return previous.map { [$0] } ?? []
+    }
+}
+
 /// One scene owns one session. The transport closure is replaced only AFTER retirement.
 @MainActor final class IPadInputSession: ObservableObject {
     @Published private(set) var canPoint: Bool = false
@@ -33,6 +64,9 @@ enum IPadNudgeDirection { case up, down, left, right }
     private var identity: String?
     private var modifiers: [IPadModifier: IPadModifierState] = [:]
     private var sink: ((IPadInputEvent) -> Void)?
+    private var phoneMoves = PhonePointerBatch()
+    private var batchesPhoneInput = false
+    var onPhonePointerEvent: (() -> Void)?
     private var tickTimer: Timer?
     static let touchModeKey = "ScreenCasting.client.input.touchMode.v2"
     static let inertiaKey = "ScreenCasting.client.input.scrollInertia.v1"
@@ -49,7 +83,16 @@ enum IPadNudgeDirection { case up, down, left, right }
         reverseScrollEnabled = defaults.bool(forKey: Self.reverseKey)
         engine = IPadInputEngine(clock: clock)
         engine.mode = touchMode; engine.inertiaEnabled = scrollInertiaEnabled; engine.reverseScroll = reverseScrollEnabled
-        engine.emit = { [weak self] event in self?.sink?(event) }
+        engine.emit = { [weak self] event in
+            guard let self else { return }
+            guard self.batchesPhoneInput else { self.sink?(event); return }
+            switch event {
+            case .pointer, .button: self.onPhonePointerEvent?()
+            default: break
+            }
+            for ready in self.phoneMoves.offer(event) { self.sink?(ready) }
+            if self.phoneMoves.hasPending { self.startTickingIfNeeded() }
+        }
         engine.consumedModifier = { [weak self] m in
             self?.objectWillChange.send(); self?.modifiers[m] = .off
         }
@@ -62,7 +105,7 @@ enum IPadNudgeDirection { case up, down, left, right }
 
     /// Tests drive engine.tick directly. Production uses a single main-run-loop ticker.
     func configure(identity: String, point: Bool, type: Bool, direct: Bool, zoom: Bool,
-                   reason: String?, sink: @escaping (IPadInputEvent) -> Void) {
+                   reason: String?, batchPhoneInput: Bool = false, sink: @escaping (IPadInputEvent) -> Void) {
         let replacingScope = self.identity != identity
         if replacingScope || (canPoint && !point) || (canType && !type) {
             releaseAll()
@@ -71,6 +114,7 @@ enum IPadNudgeDirection { case up, down, left, right }
             accessibleLegacyPoint = CGPoint(x: 0.5,y: 0.5)
             if accessibleTarget != accessibleLegacyPoint { accessibleTarget = accessibleLegacyPoint }
         }
+        batchesPhoneInput = batchPhoneInput
         self.identity = identity; self.sink = sink
         if canPoint != point { canPoint = point }
         if canType != type { canType = type }
@@ -79,14 +123,21 @@ enum IPadNudgeDirection { case up, down, left, right }
         if unavailableReason != nextReason { unavailableReason = nextReason }
         engine.enabled = point && (touchMode == .direct || trackpadAvailable); engine.directAvailable = direct; engine.zoomAvailable = zoom
         engine.typeEnabled = type
-        if automaticallyTicks && (point || type), tickTimer == nil {
-            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
-                MainActor.assumeIsolated {
-                    guard let self else { timer.invalidate(); return }; self.engine.tick()
-                }
+        if point || type { startTickingIfNeeded() }
+        else { tickTimer?.invalidate(); tickTimer = nil }
+    }
+
+    private func startTickingIfNeeded() {
+        guard automaticallyTicks, tickTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else { timer.invalidate(); return }
+                self.engine.tick()
+                if let move = self.phoneMoves.take() { self.sink?(move) }
             }
-            RunLoop.main.add(timer,forMode: .common); tickTimer = timer
-        } else if !point && !type { tickTimer?.invalidate(); tickTimer = nil }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        tickTimer = timer
     }
 
     func modifierState(_ modifier: IPadModifier) -> IPadModifierState { modifiers[modifier] ?? .off }
@@ -142,6 +193,7 @@ enum IPadNudgeDirection { case up, down, left, right }
     }
 
     func releaseAll() {
+        _ = phoneMoves.take()
         tickTimer?.invalidate(); tickTimer = nil
         clearTextHistory?(); retireQueuedInput?(); engine.retire()
         objectWillChange.send(); modifiers.removeAll(); dragState = .idle

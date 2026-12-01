@@ -283,12 +283,50 @@ struct GestureToastView: View {
     }
 }
 
+struct PhoneGestureInstructions: View {
+    var body: some View {
+        List {
+            Section {
+                ForEach(PhoneGestureHelp.items, id: \.gesture) { item in
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.gesture)
+                            Text(item.result).font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    } icon: { Image(systemName: item.symbol) }
+                    .accessibilityElement(children: .combine)
+                }
+            } footer: {
+                Text("Move the pointer from anywhere on the desktop. Open Session controls for middle click or the keyboard.")
+            }
+        }
+        .navigationTitle("Trackpad gestures").navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct PhoneGestureGuide: View {
+    let done: () -> Void
+    let neverAgain: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            PhoneGestureInstructions()
+                .safeAreaInset(edge: .bottom) {
+                    VStack {
+                        Button("Got it", action: done).buttonStyle(.borderedProminent)
+                        Button("Don't show again", action: neverAgain).frame(minHeight: 44)
+                    }.padding(8).frame(maxWidth: .infinity).background(.regularMaterial)
+                }
+        }
+    }
+}
+
 enum PhoneGestureHelp {
     static let items = [
         GestureGuideItem(symbol: "hand.draw", gesture: "One-finger move", result: "Move the PC pointer"),
         GestureGuideItem(symbol: "hand.tap", gesture: "Tap", result: "Left click"),
         GestureGuideItem(symbol: "hand.tap", gesture: "Two-finger tap", result: "Right click"),
-        GestureGuideItem(symbol: "arrow.up.arrow.down", gesture: "Two-finger slide", result: "Scroll"),
-        GestureGuideItem(symbol: "hand.pinch", gesture: "Zoom mode", result: "Pinch to zoom and drag to pan. Fit restores the full desktop.")
+        GestureGuideItem(symbol: "arrow.up.arrow.down", gesture: "Two-finger drag", result: "Scroll"),
+        GestureGuideItem(symbol: "hand.draw", gesture: "Long press, then drag", result: "Drag an item until you lift")
     ]
 }

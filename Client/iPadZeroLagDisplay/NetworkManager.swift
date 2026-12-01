@@ -855,9 +855,16 @@ public class NetworkManager: ObservableObject {
                 completion(.posix(.ENOTCONN))
                 return
             }
+            let pointerWrite = self.capabilities.family == .phone && self.remoteInputConnection
+                && data.count >= WireProtocol.headerSize && data.loadLittleEndian(UInt32.self, at: 0) == WireProtocol.magic
+                && (data[5] == WireMessageType.remotePointer.rawValue || data[5] == WireMessageType.pointerInput.rawValue)
+            let writeGeneration = self.connectionGeneration
             connection.send(
                 content: data,
                 completion: .contentProcessed { [weak self] error in
+                    if pointerWrite, error == nil, let self, self.connectionGeneration == writeGeneration {
+                        self.transportTelemetry.recordPhonePointer(sent: true)
+                    }
                     if let diagnostic, let self {
                         self.recordUsbTouchSendDiagnostic(
                             error == nil
@@ -1257,10 +1264,11 @@ public class NetworkManager: ObservableObject {
                 }
             }
         }
-        decoder.onFrameDropped = { [weak self] sequence, generation in
+        decoder.onPhoneDecodeWait = { [weak self] ms in self?.transportTelemetry.recordPhoneDecodeWait(ms) }
+        decoder.onDropReason = { [weak self] sequence, generation, reason in
             guard let self else { return }
             self.transportTelemetry.recordDropped(
-                sequence: sequence,
+                sequence: sequence, reason: reason.rawValue,
                 generation: self.telemetryGeneration(forDecoder: generation))
             self.networkQueue.async { [weak self] in
                 self?.connectionVideoDroppedOnQueue(sequence: sequence, decoder: generation)
@@ -4600,7 +4608,7 @@ public class NetworkManager: ObservableObject {
         trustedCredential = credential
         if isNewPairing {
             ClientStreamSettingsStore.initializeCastingBitrateForNewPairing(hostID: credential.hostID,
-                                                                            remote: remoteInputConnection, defaults: streamSettingsDefaults)
+                remote: remoteInputConnection, phone: capabilities.family == .phone, defaults: streamSettingsDefaults)
         }
         if activeTransportKind == .wifi {
             pairedControlGeneration = connectionGeneration
@@ -4963,6 +4971,7 @@ public class NetworkManager: ObservableObject {
             remoteFileIO?.checkRemoteDeadline(now: now, paused: remoteFilePacing.rate(now: now, unsettled: remoteFileMediaBlocked) == 0)
             controlChannelWriter.drain()
         }
+        let phoneRemote = remoteInputConnection && capabilities.family == .phone
         var payload = Data(count: 16)
         payload.withUnsafeMutableBytes { bytes in
             bytes.storeBytes(of: feedback.0.littleEndian, toByteOffset: 0, as: UInt32.self)
@@ -4972,7 +4981,8 @@ public class NetworkManager: ObservableObject {
             let dropped = needsIDR ? max(feedback.3, 1) : feedback.3
             bytes.storeBytes(of: dropped.littleEndian, toByteOffset: 10, as: UInt16.self)
             bytes.storeBytes(of: feedback.4.littleEndian, toByteOffset: 12, as: UInt16.self)
-            let droppedAccessUnits = reportDecodeLoss ? max(feedback.5, 1) : feedback.5
+            let droppedAccessUnits = TransportTelemetry.feedbackAccessUnitLoss(feedback.5, phoneRemote: phoneRemote,
+                recovery: reportDecodeLoss || (phoneRemote && needsIDR))
             bytes.storeBytes(of: droppedAccessUnits.littleEndian, toByteOffset: 14, as: UInt16.self)
         }
         let stages = transportTelemetry.frameStageP95Ms()
@@ -4982,7 +4992,7 @@ public class NetworkManager: ObservableObject {
             payload: payload,
             sequence: feedback.0,
             flags: feedbackFlags,
-            coalesceFeedback: !(reportDecodeLoss && activeTransportKind == .usb) && !(reportDecodeLoss && focusTransport != nil))
+            coalesceFeedback: !(reportDecodeLoss && (phoneRemote || activeTransportKind == .usb)) && !(reportDecodeLoss && focusTransport != nil))
         // The legacy 8-byte stage packet remains valid for older hosts and carries
         // receive p95, which intentionally has no slot in v1 VideoFeedback.
         sendLegacyFrameStagePacket(
@@ -6928,7 +6938,8 @@ public class NetworkManager: ObservableObject {
             isIDR: (header.flags & WireProtocol.videoFlagIDR) != 0,
             isLengthPrefixed:
                 (header.flags & WireProtocol.videoFlagLengthPrefixed) != 0,
-            receivedAt: receivedAt)
+            receivedAt: receivedAt,
+            phoneCodec: remoteInputConnection && capabilities.family == .phone ? activeVideoCodec : nil)
     }
 
     private var activeTransportKind: ActiveTransportKind {
@@ -10341,7 +10352,8 @@ public class NetworkManager: ObservableObject {
             (wifiAuthentication.stage == .paired || wifiAuthentication.stage == .trusted)
     }
     private func loadCastingStreamSettingsOnQueue(hostID: Data?, remote: Bool = false) {
-        let desired = ClientStreamSettingsStore.load(hostID: hostID, remote: remote, defaults: streamSettingsDefaults)
+        let desired = ClientStreamSettingsStore.load(hostID: hostID, remote: remote,
+            phone: capabilities.family == .phone, defaults: streamSettingsDefaults)
         clientSettingsState.setDesired(desired)
         let generation = connectionGeneration
         DispatchQueue.main.async { [weak self] in
@@ -10877,8 +10889,13 @@ public class NetworkManager: ObservableObject {
             generation: telemetryGeneration(forDecoder: generation))
     }
 
+    func recordPhonePointerEvent() {
+        transportTelemetry.recordPhonePointer(sent: false)
+    }
+
     func recordDiagnosticLine(_ line: String) {
-        transportTelemetry.recordDiagnosticLine(line)
+        let cadence = capabilities.family == .phone && line.hasPrefix("[IPAD][RENDER_CADENCE]")
+        transportTelemetry.recordDiagnosticLine(cadence ? line + transportTelemetry.phoneCadenceSuffix() : line)
     }
 
 }

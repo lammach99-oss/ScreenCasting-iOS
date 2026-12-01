@@ -35,18 +35,11 @@ enum DashboardTab {
 }
 
 struct PhoneConnectScreenModel {
-    enum Section: String, CaseIterable {
-        case recent = "Recent remote hosts"
-        case manual = "Manual address"
-        case discovered = "Discovered remote hosts"
-    }
-
     struct Preview {
         let destination: String
         let purpose = "Remote control"
     }
 
-    let sections = Section.allCases
     let recentHosts: [RecentRemoteHost]
     private let capabilities: ClientDeviceCapabilities
 
@@ -59,10 +52,73 @@ struct PhoneConnectScreenModel {
         }
     }
 
+    func cards(discovered: [DiscoveryManager.RemoteRow], names: [String: String]) -> [PhonePCCard] {
+        var cards: [PhonePCCard] = []
+        var included = Set<String>()
+        let online = discovered.compactMap { row -> PhonePCCard? in
+            guard let host = preview(row.intent)?.destination else { return nil }
+            return PhonePCCard(host: host, title: PhonePCCard.name(host: host, advertised: row.displayName),
+                               intent: row.intent, seen: true)
+        }
+        for recent in recentHosts {
+            guard let host = preview(.recent(recent))?.destination, included.insert(host).inserted else { continue }
+            cards.append(online.first(where: { $0.host == host }) ??
+                PhonePCCard(host: host, title: PhonePCCard.name(host: host, advertised: names[host]),
+                            intent: .recent(recent), seen: false))
+        }
+        for card in online where included.insert(card.host).inserted { cards.append(card) }
+        return cards
+    }
+
     func preview(_ intent: RemoteIntent, current: RemoteIntent.ResumeContext? = nil) -> Preview? {
         guard case .success(let address) = RemoteSessionPolicy.admit(intent, for: capabilities, current: current)
         else { return nil }
         return Preview(destination: address.host)
+    }
+}
+
+enum PhonePCPreferences {
+    static var names: [String: String] {
+        get { UserDefaults.standard.dictionary(forKey: "ScreenCasting.phone.pcNames") as? [String: String] ?? [:] }
+        set { UserDefaults.standard.set(newValue, forKey: "ScreenCasting.phone.pcNames") }
+    }
+
+    // Read only the display address. NetworkManager owns resume admission and credentials.
+    static var resumeHost: String? {
+        let record = UserDefaults.standard.dictionary(forKey: "ScreenCasting.phone.remoteResume.v1")
+        return (record?["host"] as? String).flatMap { RemoteHostAddress.parse($0)?.host }
+    }
+}
+
+struct PhonePCCard: Identifiable {
+    let host: String
+    let title: String
+    let intent: RemoteIntent
+    let seen: Bool
+    var id: String { host }
+
+    static func name(host: String, advertised: String?) -> String {
+        if let label = advertised?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
+            let kind = RemoteHostAddress.parse(label)?.kind
+            if kind != .ipv4 && kind != .ipv6 { return label }
+        }
+        if let parsed = RemoteHostAddress.parse(host), parsed.kind == .dnsName,
+           let first = parsed.host.split(separator: ".").first { return String(first) }
+        return "Saved PC"
+    }
+}
+
+enum PhonePresence: String {
+    case checking = "Checking", unknown = "Unknown", online = "Online", offline = "Offline"
+
+    static let timeout: TimeInterval = 4
+
+    init(_ value: HostPresence, checkingSeconds: TimeInterval) {
+        switch value {
+        case .online: self = .online
+        case .offline: self = .offline
+        case .checking: self = checkingSeconds >= Self.timeout ? .unknown : .checking
+        }
     }
 }
 

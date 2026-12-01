@@ -3,6 +3,26 @@ import UIKit
 @testable import iPadCasting
 
 final class AdaptiveMediaProtocolTests: XCTestCase {
+    func testPhoneRemoteBitrateUsesPhoneDefaultUntilManualOverride() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let host = Data(repeating: 1, count: 16)
+        ClientStreamSettingsStore.save(.normalized(bitrateMbps: 31, audioEnabled: false), defaults: defaults)
+        ClientStreamSettingsStore.migrateRemoteBitrate(defaults: defaults)
+        func target() -> Double {
+            ClientStreamSettingsStore.load(hostID: host, remote: true, phone: true, defaults: defaults).bitrateMbps
+        }
+        XCTAssertEqual(target(), 12)
+        XCTAssertEqual(ClientStreamSettingsStore.load(hostID: host, remote: true, defaults: defaults).bitrateMbps, 31)
+        ClientStreamSettingsStore.initializeCastingBitrateForNewPairing(hostID: host, remote: true,
+                                                                       phone: true, defaults: defaults)
+        XCTAssertEqual(target(), 12)
+        ClientStreamSettingsStore.save(.normalized(bitrateMbps: 24, audioEnabled: false),
+                                       hostID: host, remote: true, defaults: defaults)
+        XCTAssertEqual(target(), 24)
+    }
+
     func testCastingQualityPreferenceRoundTripsPerPairedHost() throws {
         let suite = "CastingQuality." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

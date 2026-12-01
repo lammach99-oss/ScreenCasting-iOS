@@ -1538,8 +1538,12 @@ struct SecureDesktopCover: View {
     @StateObject private var discovery: DiscoveryManager
     @Environment(\.scenePhase) private var phase
     @State private var history = RecentRemoteHostStore.load()
-    @State private var address = ""
+    @State private var addingPC = false
+    @State private var pendingManual: RemoteIntent?
+    @State private var manualDraft = ""
     @State private var destination = ""
+    @State private var displayName = "My PC"
+    @State private var names = PhonePCPreferences.names
     @State private var selection: RemoteIntent?
     @State private var pin = ""
     @State private var settings = false
@@ -1553,7 +1557,7 @@ struct SecureDesktopCover: View {
     var body: some View {
         ZStack {
             if network.connectionState == .streaming {
-                PhoneSessionView(network: network, host: destination, foreground: confirmedActive && phase == .active)
+                PhoneSessionView(network: network, host: displayName, foreground: confirmedActive && phase == .active)
                     .id(network.remoteKeyboardGeneration)
             } else {
                 connectScreen
@@ -1563,8 +1567,10 @@ struct SecureDesktopCover: View {
                 Color.black.ignoresSafeArea().accessibilityLabel("Session hidden")
             }
         }
-        .preferredColorScheme(.dark)
-        .sheet(isPresented: $settings, onDismiss: { history = RecentRemoteHostStore.load() }) {
+        .sheet(isPresented: $settings, onDismiss: {
+            history = RecentRemoteHostStore.load()
+            names = PhonePCPreferences.names
+        }) {
             SettingsView(networkManager: network).modifier(PhonePrivacyCover())
         }
         .onAppear { lifecycle(phase) }
@@ -1574,15 +1580,14 @@ struct SecureDesktopCover: View {
                 pin = ""
                 if let selection, let preview = PhoneConnectScreenModel(capabilities: network.capabilities, history: history)?.preview(selection) {
                     history = RecentRemoteHostStore.record(host: preview.destination, remoteControl: true)
+                    names[preview.destination] = displayName
+                    let saved = Set(history.filter(\.remoteControl).map(\.host))
+                    names = names.filter { saved.contains($0.key) }
+                    PhonePCPreferences.names = names
                 }
                 discovery.stopBrowsing()
             } else if canChooseHost {
                 pin = ""
-                if state == .disconnected(reason: ConnectScreenStatus.hostEndedMessage) {
-                    if selection == nil, let recent = history.first(where: { $0.remoteControl && $0.host == destination }) { selection = .recent(recent) }
-                } else {
-                    selection = nil
-                }
                 if phase == .active { discovery.startBrowsing() }
             }
         }
@@ -1602,75 +1607,136 @@ struct SecureDesktopCover: View {
         }
     }
 
+    // The network manager still validates the fingerprint and generation when resuming.
+    private var resumeHost: String? {
+        guard network.hasReconnectTarget else { return nil }
+        return PhonePCPreferences.resumeHost
+    }
+
+    private func dial(_ intent: RemoteIntent, name: String, model: PhoneConnectScreenModel) {
+        guard canChooseHost else { return }
+        let selection: RemoteIntent
+        if case .discovered = intent {
+            let host = model.preview(intent)?.destination
+            guard let live = discovery.discoveredRemoteIntents.first(where: { model.preview($0)?.destination == host }) else { return }
+            selection = live
+        } else { selection = intent }
+        if let host = model.connect(selection, using: network.connect(remote:)) {
+            self.selection = selection
+            destination = host
+            displayName = name
+        }
+    }
+
+    private func resume(_ title: String) {
+        guard canChooseHost, network.hasReconnectTarget else { return }
+        selection = nil
+        destination = resumeHost ?? ""
+        displayName = title
+        network.reconnectLastPC()
+    }
+
     private var connectScreen: some View {
         NavigationStack {
             Form {
                 if let model = PhoneConnectScreenModel(capabilities: network.capabilities, history: history) {
-                    Group {
-                        SecurityScreenPreference()
-                        if network.hasReconnectTarget && (selection == nil || network.connectionState != .disconnected(reason: ConnectScreenStatus.hostEndedMessage)) {
-                            Button(network.connectionState == .disconnected(reason: ConnectScreenStatus.hostEndedMessage) ? "Connect" : "Reconnect last PC") {
-                                destination = "Last paired PC"
-                                selection = nil
-                                network.reconnectLastPC()
-                            }
-                        }
-                        ForEach(model.sections, id: \.self) { section in
-                            Section(section.rawValue) {
-                                switch section {
-                                case .recent:
-                                    if model.recentHosts.isEmpty { Text("No recent remote hosts.") }
-                                    ForEach(model.recentHosts) { host in
-                                        let state = host.presenceAddress.flatMap { presence.states[$0] } ?? .checking
-                                        if let address = host.presenceAddress, state == .offline, let wake = RemoteWakeTarget(address) {
-                                            RemoteWakeRow(name: host.host, address: address, target: wake.info, targetFingerprint: wake.credential.fingerprint,
-                                                          candidates: model.recentHosts.compactMap(\.presenceAddress),
-                                                          connected: [], presence: presence)
-                                        } else {
-                                            PresenceButton(title: host.host, state: state) { selection = .recent(host) }
-                                                .accessibilityHint(state == .offline ? "Connect once to enable wake." : "")
-                                        }
-                                    }
-                                case .manual:
-                                    RemoteAddressField(address: $address)
-                                        .onChange(of: address) { _, _ in selection = nil }
-                                    Text("Enter an IP address or Tailscale DNS name.")
-                                    Button("Review address") {
-                                        selection = .manual(.init(host: address, port: NetworkManager.remoteControlPort))
-                                    }.disabled(address.isEmpty)
-                                case .discovered:
-                                    DiscoveredPCRows(discovery: discovery) { selection = $0 }
-                                }
-                            }
-                        }
-                        if let selection {
-                            if let preview = model.preview(selection), isAvailable(selection, model: model) {
-                                Section(preview.purpose) {
-                                    Text(preview.destination)
-                                    Button("Connect") {
-                                        if let host = model.connect(selection, using: network.connect(remote:)) {
-                                            destination = host
-                                        }
-                                    }
-                                }
-                            } else { Text("Enter a valid IP address or DNS name.") }
-                        }
-                    }.disabled(!canChooseHost)
-                }
-                if let error = network.admissionError { Text(error.phoneMessage) }
-                switch network.connectionState {
-                case .connecting:
-                    Text("Connecting...")
-                    Button("Cancel") { network.stop() }
-                case .disconnected(let reason): Text(reason)
-                default: EmptyView()
+                    connectionFeedback(model)
+                    pcList(model)
                 }
             }
             .environment(\.defaultMinListRowHeight, 44)
-            .modifier(PresenceTracking(monitor: presence, hosts: history.compactMap(\.presenceAddress),
+            .modifier(PresenceTracking(monitor: presence, hosts: history.compactMap(\.presenceAddress) + [resumeHost.flatMap(RemoteHostAddress.parse)].compactMap { $0 },
                                        enabled: canChooseHost, sightings: discovery.remoteRows.compactMap { RemoteHostAddress.parse($0.target.host) }))
-            .navigationTitle("Remote control")
-            .toolbar { Button("Settings") { settings = true } }
+            .navigationTitle("My PCs")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Settings") { settings = true }.disabled(!canChooseHost) }
+            .sheet(isPresented: $addingPC, onDismiss: {
+                defer { pendingManual = nil }
+                if phase == .active, let pendingManual,
+                   let model = PhoneConnectScreenModel(capabilities: network.capabilities, history: history),
+                   let host = model.preview(pendingManual)?.destination {
+                    dial(pendingManual, name: PhonePCCard.name(host: host, advertised: names[host]), model: model)
+                }
+            }) {
+                PhoneAddPC(address: manualDraft) { intent in pendingManual = intent; addingPC = false }
+                    .modifier(PhonePrivacyCover())
+            }
+        }
+    }
+
+    @ViewBuilder private func pcList(_ model: PhoneConnectScreenModel) -> some View {
+        let rows = discovery.status == .browsing ? discovery.remoteRows : []
+        let cards = model.cards(discovered: rows, names: names)
+        let saved = resumeHost
+        let primary = saved.flatMap { host in cards.first { $0.host == host } } ?? cards.first
+        let separateResume = network.hasReconnectTarget && (saved == nil || !cards.contains { $0.host == saved })
+        Group {
+            if separateResume {
+                Section {
+                    let title = saved.map { PhonePCCard.name(host: $0, advertised: names[$0]) } ?? "Last paired PC"
+                    PhonePCHeading(title: title, state: saved.flatMap { RemoteHostAddress.parse($0) }.flatMap { presence.states[$0] } ?? .checking)
+                    PhoneConnectButton(name: title) { resume(title) }
+                    if let saved { DisclosureGroup("PC info") { LabeledContent("Address", value: saved) } }
+                }
+            }
+            ForEach(cards.sorted { $0.id == primary?.id && $1.id != primary?.id }) { card in
+                let endpoint = RemoteHostAddress.parse(card.host)
+                let state = card.seen ? HostPresence.online : endpoint.flatMap { presence.states[$0] } ?? .checking
+                Section {
+                    PhonePCHeading(title: card.title, state: state)
+                    if !separateResume && card.id == primary?.id {
+                        PhoneConnectButton(name: card.title) { connect(card, model: model) }
+                    } else {
+                        Button("Connect to \(card.title)") { connect(card, model: model) }
+                    }
+                    DisclosureGroup("PC info") {
+                        LabeledContent("Address", value: card.host)
+                    }
+                    if state == .offline, let endpoint, let wake = RemoteWakeTarget(endpoint) {
+                        RemoteWakeRow(name: card.title, address: endpoint, target: wake.info,
+                                      targetFingerprint: wake.credential.fingerprint,
+                                      candidates: model.recentHosts.compactMap(\.presenceAddress), connected: [], presence: presence)
+                    }
+                }
+            }
+            Section {
+                if cards.isEmpty && !separateResume {
+                    Text(discovery.status == .denied
+                         ? "Allow Local Network access in Settings, or add your PC by address."
+                         : "No PCs found. Open ScreenCasting on your PC, or add its network address.")
+                        .foregroundStyle(.secondary)
+                }
+                Button { manualDraft = ""; addingPC = true } label: { Label("Add PC", systemImage: "plus") }
+            }
+        }.disabled(!canChooseHost)
+    }
+
+    private func connect(_ card: PhonePCCard, model: PhoneConnectScreenModel) {
+        if card.host == resumeHost { resume(card.title) }
+        else { dial(card.intent, name: card.title, model: model) }
+    }
+
+    @ViewBuilder private func connectionFeedback(_ model: PhoneConnectScreenModel) -> some View {
+        if let error = network.admissionError { Text(error.phoneMessage) }
+        switch network.connectionState {
+        case .connecting:
+            Section {
+                ProgressView("Connecting to \(displayName)")
+                Button("Cancel") { network.stop() }
+            }
+        case .disconnected(let reason) where !reason.isEmpty && reason != "Connection cancelled.":
+            Section {
+                if reason == ConnectScreenStatus.hostEndedMessage { Text(reason) }
+                else { Text("Couldn't connect to \(displayName). Check that the PC is available and try again.") }
+                if let selection, isAvailable(selection, model: model) {
+                    Button("Retry") { dial(selection, name: displayName, model: model) }
+                } else if selection == nil && network.hasReconnectTarget {
+                    Button("Retry") { resume(displayName) }
+                } else if !destination.isEmpty {
+                    Button("Retry") { manualDraft = destination; addingPC = true }
+                }
+            }
+        default: EmptyView()
         }
     }
 
@@ -1703,11 +1769,85 @@ struct SecureDesktopCover: View {
             if network.connectionState != .streaming { discovery.startBrowsing() }
         case .inactive, .background:
             settings = false
+            addingPC = false
+            pendingManual = nil
             discovery.stopBrowsing()
             if value == .inactive { network.applicationWillResignActive() }
             else { network.applicationDidEnterBackground() }
         @unknown default: break
         }
+    }
+}
+
+private struct PhoneConnectButton: View {
+    let name: String
+    let connect: () -> Void
+
+    var body: some View {
+        Button(action: connect) {
+            Text("Connect").fontWeight(.semibold).frame(maxWidth: .infinity, minHeight: 44)
+        }
+        .buttonStyle(.borderedProminent)
+        .accessibilityLabel("Connect to \(name)")
+    }
+}
+
+private struct PhonePCHeading: View {
+    let title: String
+    let state: HostPresence
+    @State private var checkingSeconds: TimeInterval = 0
+
+    var body: some View {
+        let status = PhonePresence(state, checkingSeconds: checkingSeconds)
+        VStack(alignment: .leading, spacing: 4) {
+            Label(title, systemImage: "desktopcomputer").font(.headline)
+            Label {
+                Text(status.rawValue).foregroundStyle(.secondary)
+            } icon: {
+                Circle().fill(status == .online ? Color.green : Color.secondary).frame(width: 8, height: 8)
+            }.font(.subheadline)
+                .padding(.horizontal, 8).padding(.vertical, 3)
+                .background(.quaternary, in: Capsule())
+        }
+        .accessibilityElement(children: .combine)
+        .task(id: state) {
+            checkingSeconds = 0
+            guard state == .checking else { return }
+            do { try await Task.sleep(nanoseconds: UInt64(PhonePresence.timeout * 1_000_000_000)) } catch { return }
+            checkingSeconds = PhonePresence.timeout
+        }
+    }
+}
+
+private struct PhoneAddPC: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var address: String
+    let connect: (RemoteIntent) -> Void
+
+    init(address: String, connect: @escaping (RemoteIntent) -> Void) {
+        _address = State(initialValue: address)
+        self.connect = connect
+    }
+
+    var body: some View {
+        let parsed = RemoteHostAddress.parseManual(address, port: NetworkManager.remoteControlPort)
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("IP address or DNS name", text: $address)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .keyboardType(.URL).accessibilityLabel("PC address")
+                } footer: {
+                    if !address.isEmpty && parsed == nil { Text("Enter a valid IP address or DNS name.") }
+                }
+                PhoneConnectButton(name: "this PC") {
+                    if let parsed { connect(.manual(.init(host: parsed.host, port: NetworkManager.remoteControlPort))) }
+                }.disabled(parsed == nil)
+            }
+            .navigationTitle("Add PC").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
+        }
+        .presentationDetents([.medium, .large])
     }
 }
 
@@ -1733,34 +1873,10 @@ private extension RemoteAdmissionRejection {
         switch self {
         case .invalidAddress: return "Enter a valid IP address or DNS name."
         case .wrongPort: return "Remote control uses port 27020."
-        case .unresolvedService, .unclassifiedService: return "Could not resolve this PC. Use Manual address."
+        case .unresolvedService, .unclassifiedService: return "Could not resolve this PC. Use Add PC."
         case .staleResume: return "The saved pairing has changed. Select the PC again."
         case .unsupportedFamily, .castingMode, .usbTransport, .pairSelection:
             return "Select a network PC that offers Remote control."
-        }
-    }
-}
-
-/// Discovered PCs on the local network (Remote tab), kept out of the connect screen builder.
-private struct DiscoveredPCRows: View {
-    @ObservedObject var discovery: DiscoveryManager
-    let select: (RemoteIntent) -> Void
-
-    var body: some View {
-        switch discovery.status {
-        case .denied:
-            Text("Allow access in Settings > Privacy & Security > Local Network, or use Manual address.")
-        case .failed:
-            Text("Discovery is unavailable. Use Manual address.")
-        case .empty:
-            Text("No PCs found. Use Manual address to enter an IP address or Tailscale DNS name.")
-        case .browsing:
-            if discovery.remoteRows.isEmpty {
-                Text("Searching for PCs...")
-            }
-            ForEach(discovery.remoteRows) { row in
-                PresenceButton(title: row.displayName, state: .online) { select(row.intent) }
-            }
         }
     }
 }

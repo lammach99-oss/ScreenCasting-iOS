@@ -221,6 +221,7 @@ struct LocalStageRecord {
     let stage: LocalTelemetryStage
     let monotonicTime: TimeInterval
     let dimensions: FrameTelemetryDimensions
+    var dropReason: Int? = nil
 }
 
 struct SequenceLatencyReport {
@@ -242,6 +243,7 @@ final class SequenceLatencyReporter {
     private struct PendingFrame {
         var dimensions: FrameTelemetryDimensions
         var times: [StageKey: TimeInterval] = [:]
+        var dropReason: Int?
         var csvWritten = false
     }
 
@@ -285,7 +287,7 @@ final class SequenceLatencyReporter {
         "queue_depth", "packet_count", "bytes", "loss", "rtt_ms",
         "route_kind"
     ] + LocalTelemetryStage.allCases.map { "\($0.rawValue)_local_ms" } +
-        durationPairs.map { "\($0.0)_ms" }
+        durationPairs.map { "\($0.0)_ms" } + ["drop_reason"]
 
     init(capacity: Int = 4_096) {
         precondition(capacity > 0)
@@ -314,6 +316,7 @@ final class SequenceLatencyReporter {
         frame.times[
             StageKey(clock: record.clockDomain, stage: record.stage)
         ] = record.monotonicTime
+        if let reason = record.dropReason { frame.dropReason = reason }
         if !frame.csvWritten &&
             (record.stage == .reassemblyExpired ||
              record.stage == .commandBufferCompleted ||
@@ -418,6 +421,7 @@ final class SequenceLatencyReporter {
         for (name, _, _, _) in durationPairs {
             fields.append(localDurations[name].map(decimal) ?? "")
         }
+        fields.append(frame.dropReason.map { String($0) } ?? "")
         return fields.joined(separator: ",")
     }
 
@@ -842,6 +846,7 @@ final class TransportTelemetry {
 
     func recordDropped(
         sequence: UInt32,
+        reason: Int = 0,
         generation: UInt64? = nil,
         observedAt: TimeInterval = CACurrentMediaTime()
     ) {
@@ -868,7 +873,7 @@ final class TransportTelemetry {
                 clockDomain: "ipad",
                 stage: .dropped,
                 monotonicTime: observedAt,
-                dimensions: dimensions))
+                dimensions: dimensions, dropReason: reason))
         }
     }
 
@@ -912,7 +917,7 @@ final class TransportTelemetry {
     }
 
     func recordRenderDrop(sequence: UInt32, generation: UInt64) {
-        recordDropped(sequence: sequence, generation: generation)
+        recordDropped(sequence: sequence, reason: 7, generation: generation)
     }
 
     func recordRenderCompletion(sequence: UInt32, generation: UInt64) {
@@ -1175,6 +1180,13 @@ final class TransportTelemetry {
         }
     }
 
+    // On Remote TLS the service interprets every positive count as a
+    // keyframe request. Keep presentation loss visible in local diagnostics.
+    static func feedbackAccessUnitLoss(_ observed: UInt16, phoneRemote: Bool, recovery: Bool) -> UInt16 {
+        if recovery { return max(observed, 1) }
+        return phoneRemote ? 0 : observed
+    }
+
     func makeFeedback(
         rttP95Ms: UInt16? = nil
     ) -> (UInt32, UInt32, UInt16, UInt16, UInt16, UInt16) {
@@ -1244,8 +1256,42 @@ final class TransportTelemetry {
 
     private static let csvHeader = "timestamp_utc,elapsed_s,reason,transport_kind,transport_backend,connection_generation,udid_sha256_12,tunnel_start_ms,tls_ms,auth_ms,reconnect_ms,helper_exit_code,helper_restart_count,rtt_count,rtt_p50_ms,rtt_p95_ms,rtt_p99_ms,receive_count,receive_p50_ms,receive_p95_ms,receive_p99_ms,decode_count,decode_p50_ms,decode_p95_ms,decode_p99_ms,presentation_count,presentation_p50_ms,presentation_p95_ms,presentation_p99_ms,dropped_interval,dropped_total,bitrate_mbps,wifi_srtp_auth_drops,wifi_srtp_replay_drops,wifi_wrong_endpoint_drops\n"
 
+    private let phoneCadenceLock = NSLock()
+    private var phoneWindowStart = CACurrentMediaTime()
+    private var pointerEvents = 0, pointerSends = 0
+    private var waitSamples = 0, waitTotalMs = 0.0
+
+    func recordPhonePointer(sent: Bool) {
+        phoneCadenceLock.lock()
+        if sent { pointerSends += 1 } else { pointerEvents += 1 }
+        phoneCadenceLock.unlock()
+    }
+
+    func recordPhoneDecodeWait(_ ms: Double) {
+        phoneCadenceLock.lock()
+        waitSamples += 1
+        waitTotalMs += ms
+        phoneCadenceLock.unlock()
+    }
+
+    func phoneCadenceSuffix() -> String {
+        phoneCadenceLock.lock()
+        let now = CACurrentMediaTime(), elapsed = max(0.001, now - phoneWindowStart)
+        let events = Double(pointerEvents) / elapsed, sends = Double(pointerSends) / elapsed
+        let wait = waitTotalMs / Double(max(1, waitSamples))
+        phoneWindowStart = now
+        pointerEvents = 0; pointerSends = 0; waitSamples = 0; waitTotalMs = 0
+        phoneCadenceLock.unlock()
+        return String(format: " input_events_per_s=%.1f input_sent_per_s=%.1f decode_inflight_wait_ms=%.2f",
+                      events, sends, wait)
+    }
+
     private func resetSessionMetrics() {
         sequenceReporter.reset()
+        phoneCadenceLock.lock()
+        phoneWindowStart = CACurrentMediaTime()
+        pointerEvents = 0; pointerSends = 0; waitSamples = 0; waitTotalMs = 0
+        phoneCadenceLock.unlock()
         lock.lock()
         adaptiveReceiveTimes.removeAll()
         freshRateWindow = FreshFrameRateWindow()

@@ -389,6 +389,8 @@ public final class DecoderManager {
     public var onDecodeLatency:
         ((UInt32, UInt64, TimeInterval, Double) -> Void)?
     public var onMailboxAge: ((UInt32, Double) -> Void)?
+    var onDropReason: ((UInt32, UInt64, AccessUnitDropReason) -> Void)?
+    var onPhoneDecodeWait: ((Double) -> Void)?
     public var onFrameDropped: ((UInt32, UInt64) -> Void)?
     public var onRecoveryNeeded: (() -> Void)?
     var diagnosticSink: ((String) -> Void)?
@@ -628,7 +630,8 @@ public final class DecoderManager {
         sequence: UInt32,
         isIDR: Bool,
         isLengthPrefixed: Bool = false,
-        receivedAt: TimeInterval = CACurrentMediaTime()
+        receivedAt: TimeInterval = CACurrentMediaTime(),
+        phoneCodec: VideoDecoderCodec? = nil
     ) {
         mailboxStateLock.lock()
         let identity = DecodeCompletionIdentity(
@@ -654,7 +657,7 @@ public final class DecoderManager {
             sessionGeneration: identity.sessionGeneration,
             isIDR: isIDR,
             receivedAt: receivedAt,
-            isLengthPrefixed: isLengthPrefixed)
+            isLengthPrefixed: isLengthPrefixed, phoneCodec: phoneCodec)
         let ticket = mailbox.publish(accessUnit)
         mailboxStateLock.unlock()
         guard let ticket else { return }
@@ -677,6 +680,7 @@ public final class DecoderManager {
             return
         }
         let accessUnit = ticket.unit
+        if accessUnit.phoneCodec != nil { onPhoneDecodeWait?(ticket.inflightWaitMs) }
         onMailboxAge?(
             accessUnit.sequence,
             max(0, (CACurrentMediaTime() - accessUnit.receivedAt) * 1_000.0))
@@ -1193,7 +1197,8 @@ public final class DecoderManager {
                 return ProcessInfo.processInfo.systemUptime
             },
             onRecoveryNeeded: { [weak self] in self?.onRecoveryNeeded?() },
-            onDrop: { [weak self] sequence, generation, _ in
+            onDrop: { [weak self] sequence, generation, reason in
+                self?.onDropReason?(sequence, generation, reason)
                 self?.onFrameDropped?(sequence, generation)
             })
     }

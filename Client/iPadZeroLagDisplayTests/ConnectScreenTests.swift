@@ -144,7 +144,7 @@ final class ConnectScreenTests: XCTestCase {
         let malformed = RecentRemoteHost(host: "/", remoteControl: true, lastUsed: Date())
         let history = [casting, remote, malformed]
         let model = try XCTUnwrap(PhoneConnectScreenModel(capabilities: .resolve(.phone), history: history))
-        XCTAssertEqual(model.sections.map(\.rawValue), ["Recent remote hosts", "Manual address", "Discovered remote hosts"])
+        XCTAssertEqual(model.cards(discovered: [], names: [:]).map(\.title), ["Saved PC"])
         XCTAssertEqual(model.recentHosts, [remote])
         XCTAssertEqual(history, [casting, remote, malformed])
         let preview = try XCTUnwrap(model.preview(.recent(remote)))
@@ -154,6 +154,38 @@ final class ConnectScreenTests: XCTestCase {
         XCTAssertNil(model.preview(.discovered(serviceType: "_sc-remote._tcp", resolved: nil)))
         XCTAssertNil(PhoneConnectScreenModel(capabilities: .resolve(.pad), history: history))
         XCTAssertNil(PhoneConnectScreenModel(capabilities: .resolve(.unspecified), history: history))
+    }
+
+    func testPhoneCardsMergeSightingsIntoLastPCAndPreferFriendlyNames() throws {
+        let host = "198.51.100.7"
+        let recent = RecentRemoteHost(host: host, remoteControl: true, lastUsed: Date())
+        let model = try XCTUnwrap(PhoneConnectScreenModel(capabilities: .resolve(.phone), history: [recent]))
+        let sighting = DiscoveryManager.RemoteRow(displayName: "Office-PC", target: .init(host: host, port: 27020))
+        let cards = model.cards(discovered: [sighting], names: [:])
+        XCTAssertEqual(cards.map(\.title), ["Office-PC"])
+        XCTAssertTrue(try XCTUnwrap(cards.first).seen)
+        XCTAssertEqual(model.cards(discovered: [], names: [host: "Office-PC"]).first?.title, "Office-PC")
+        XCTAssertEqual(PhonePCCard.name(host: host, advertised: host), "Saved PC")
+        XCTAssertEqual(PhonePCCard.name(host: "2001:db8::1", advertised: nil), "Saved PC")
+        XCTAssertEqual(PhonePCCard.name(host: "office-pc.example", advertised: nil), "office-pc")
+        let empty = try XCTUnwrap(PhoneConnectScreenModel(capabilities: .resolve(.phone), history: []))
+        XCTAssertTrue(empty.cards(discovered: [], names: [:]).isEmpty)
+    }
+
+    func testLastPCStaysFirstWhenAnotherPCAppears() throws {
+        let last = RecentRemoteHost(host: "198.51.100.7", remoteControl: true, lastUsed: Date())
+        let model = try XCTUnwrap(PhoneConnectScreenModel(capabilities: .resolve(.phone), history: [last]))
+        let other = DiscoveryManager.RemoteRow(displayName: "Office-PC", target: .init(host: "198.51.100.8", port: 27020))
+        let cards = model.cards(discovered: [other, other], names: [:])
+        XCTAssertEqual(cards.map(\.host), [last.host, other.target.host])
+        XCTAssertEqual(cards.map(\.seen), [false, true])
+    }
+
+    func testPhoneCheckingExpiresAndLateSightingsRecover() {
+        XCTAssertEqual(PhonePresence(.checking, checkingSeconds: 3.99), .checking)
+        XCTAssertEqual(PhonePresence(.checking, checkingSeconds: 4), .unknown)
+        XCTAssertEqual(PhonePresence(.online, checkingSeconds: 8), .online)
+        XCTAssertEqual(PhonePresence(.offline, checkingSeconds: 0), .offline)
     }
 
     private func status(_ state: ConnectionState, pc: String? = "Lam-Laptop", found: Int = 0, attempt: Int = 0) -> ConnectScreenStatus {

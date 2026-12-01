@@ -4,6 +4,125 @@ import Metal
 
 final class AccessUnitMailboxTests: XCTestCase {
 
+    func testPhoneDragAndFourMillisecondDecoderHandleBatchedSixtyFPS() throws {
+        var now = 0.0, drops = 0, decoded = 0, sent = 0
+        let mailbox = AccessUnitMailbox(clock: { now }, onDrop: { _, _, _ in drops += 1 })
+        mailbox.beginSession(generation: 1)
+        var pointer = PhonePointerBatch()
+        var ticket: DecodeTicket?, completeAt: Int?
+        // 6000 ticks/s represents 4 ms decode, 120 Hz input and 60 Hz video exactly.
+        // TLS delivers three AUs together every 50 ms.
+        for tick in 0..<6000 {
+            now = Double(tick) / 6000
+            if tick % 300 == 0 {
+                for index in 0..<3 {
+                    let sequence = UInt32(tick / 100 + index)
+                    let frame = AccessUnit(owner: AccessUnitOwner(data: Data([2, 1, 128])),
+                        sequence: sequence, sessionGeneration: 1, isIDR: sequence == 0,
+                        receivedAt: now, phoneCodec: .hevc)
+                    if let first = mailbox.publish(frame) {
+                        XCTAssertNil(ticket)
+                        ticket = first
+                        completeAt = tick + 24
+                    }
+                }
+            }
+            if tick % 50 == 0 { sent += pointer.offer(.pointer(1, 0, 2, 1)).count }
+            if tick % 100 == 99, pointer.take() != nil { sent += 1 }
+            if completeAt == tick {
+                let current = try XCTUnwrap(ticket)
+                XCTAssertEqual(current.unit.sequence, UInt32(decoded))
+                let completion = mailbox.complete(current, succeeded: true)
+                XCTAssertEqual(completion.disposition, .deliver)
+                decoded += 1
+                ticket = completion.next
+                if let next = ticket { XCTAssertNil(mailbox.expireIfNeeded(next)) }
+                completeAt = ticket == nil ? nil : tick + 24
+            }
+        }
+        XCTAssertGreaterThanOrEqual(decoded, 55)
+        XCTAssertEqual(drops, 0)
+        XCTAssertEqual(sent, 60)
+    }
+
+    func testPhoneExpiredDeltaRequestsRecoveryOnlyForReferenceLoss() throws {
+        for (header, expected) in [(UInt8(0), 0), (UInt8(2), 1)] {
+            var now = 0.0, requests = 0
+            let mailbox = AccessUnitMailbox(clock: { now }, onRecoveryNeeded: { requests += 1 })
+            mailbox.beginSession(generation: 1)
+            let root = try XCTUnwrap(mailbox.publish(simpleUnit(1, idr: true)))
+            _ = mailbox.complete(root, succeeded: true)
+            let frame = AccessUnit(owner: AccessUnitOwner(data: Data([0,0,0,3,header,1,128])),
+                sequence: 2, sessionGeneration: 1, isIDR: false, receivedAt: now,
+                isLengthPrefixed: true, phoneCodec: .hevc)
+            let delta = try XCTUnwrap(mailbox.publish(frame))
+            now += 0.1
+            XCTAssertNotNil(mailbox.expireIfNeeded(delta))
+            XCTAssertEqual(requests, expected)
+            XCTAssertEqual(mailbox.waitingForIDR, expected != 0)
+            let successor = AccessUnit(owner: AccessUnitOwner(data: Data([2,1,128])),
+                sequence: 3, sessionGeneration: 1, isIDR: false, receivedAt: now, phoneCodec: .hevc)
+            let next = mailbox.publish(successor)
+            if expected == 0 {
+                XCTAssertEqual(mailbox.complete(try XCTUnwrap(next), succeeded: true).disposition, .deliver)
+            } else {
+                XCTAssertNil(next)
+            }
+            XCTAssertEqual(requests, expected)
+        }
+    }
+
+    func testPhoneQueuedIDRRecoversFailedDecodeWithoutAnotherRequest() throws {
+        var requests = 0
+        let mailbox = AccessUnitMailbox(clock: { 0 }, onRecoveryNeeded: { requests += 1 })
+        mailbox.beginSession(generation: 1)
+        func root(_ sequence: UInt32) -> AccessUnit {
+            AccessUnit(owner: AccessUnitOwner(data: Data([38,1,128])), sequence: sequence,
+                       sessionGeneration: 1, isIDR: true, receivedAt: 0, phoneCodec: .hevc)
+        }
+        let first = try XCTUnwrap(mailbox.publish(root(1)))
+        XCTAssertNil(mailbox.publish(root(2)))
+        let replacement = try XCTUnwrap(mailbox.complete(first, succeeded: false).next)
+        XCTAssertEqual(requests, 0)
+        _ = mailbox.complete(replacement, succeeded: false)
+        XCTAssertEqual(requests, 1)
+    }
+
+    func testPhoneBurstEvictsNonReferenceAndKeepsReferenceOrder() throws {
+        var dropped: [UInt32] = [], requests = 0
+        let mailbox = AccessUnitMailbox(clock: { 0 }, onRecoveryNeeded: { requests += 1 },
+            onDrop: { sequence, _, _ in dropped.append(sequence) })
+        mailbox.beginSession(generation: 1)
+        func frame(_ sequence: UInt32, header: UInt8) -> AccessUnit {
+            AccessUnit(owner: AccessUnitOwner(data: Data([0,0,0,3,header,1,128])), sequence: sequence,
+                       sessionGeneration: 1, isIDR: sequence == 1, receivedAt: 0,
+                       isLengthPrefixed: true, phoneCodec: .hevc)
+        }
+        let root = try XCTUnwrap(mailbox.publish(frame(1, header: 38)))
+        for (sequence, header) in [(UInt32(2),UInt8(2)), (3,0), (4,2), (5,2)] {
+            XCTAssertNil(mailbox.publish(frame(sequence, header: header)))
+            XCTAssertLessThanOrEqual(mailbox.retainedOwnerCount, 4)
+        }
+        var next = mailbox.complete(root, succeeded: true).next
+        for sequence in [UInt32(2), 4, 5] {
+            let ticket = try XCTUnwrap(next)
+            XCTAssertEqual(ticket.unit.sequence, sequence)
+            next = mailbox.complete(ticket, succeeded: true).next
+        }
+        XCTAssertNil(next)
+        XCTAssertEqual(dropped, [3])
+        XCTAssertEqual(requests, 0)
+    }
+
+    func testPhoneMovementFlushesBeforeButtonsAndScroll() {
+        var batch = PhonePointerBatch()
+        let events: [IPadInputEvent] = [.pointer(0,0,1,2), .pointer(0,0,3,4), .button(1,0,1),
+            .pointer(1,0,4,-2), .pointer(1,0,5,3), .pointer(3,0,1,0), .button(1,1,1)]
+        XCTAssertEqual(events.flatMap { batch.offer($0) }, [.pointer(0,0,3,4), .button(1,0,1),
+            .pointer(1,0,9,1), .pointer(3,0,1,0), .button(1,1,1)])
+        XCTAssertNil(batch.take())
+    }
+
     func testCommittedRefreshRateControlsInFlightExpiryWithoutResettingOwnership() {
         for (hz, within, beyond) in [(60, 0.012, 0.01668), (120, 0.008, 0.00834)] {
             var now: TimeInterval = 0

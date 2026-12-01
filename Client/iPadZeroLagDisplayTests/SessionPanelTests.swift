@@ -10,6 +10,136 @@ final class SessionPanelTests: XCTestCase {
                        ["Input", "PC monitors", "Clipboard", "Audio", "PC actions"])
     }
 
+    func testPhoneBubbleSnapsToAllFourEdgesAndAvoidsCursor() {
+        let bounds = CGRect(x: 30, y: 40, width: 240, height: 400)
+        for (point, expected) in [(CGPoint(x: 50, y: 210), CGPoint(x: 30, y: 210)),
+                                  (CGPoint(x: 260, y: 200), CGPoint(x: 270, y: 200)),
+                                  (CGPoint(x: 90, y: 43), CGPoint(x: 90, y: 40)),
+                                  (CGPoint(x: 180, y: 470), CGPoint(x: 180, y: 440))] {
+            XCTAssertEqual(PhoneBubblePlacement.snap(point, in: bounds), expected)
+            let moved = PhoneBubblePlacement.avoiding(expected, cursor: expected, in: bounds)
+            XCTAssertTrue(moved.x >= bounds.minX && moved.x <= bounds.maxX)
+            XCTAssertTrue(moved.y >= bounds.minY && moved.y <= bounds.maxY)
+            XCTAssertGreaterThanOrEqual(hypot(moved.x - expected.x, moved.y - expected.y), 44)
+        }
+    }
+
+    func testPhoneBubbleTracksCursorAcrossMovementZoomAndRotation() throws {
+        // Same normalized location, different video rectangles after zoom and rotation.
+        let point = CGPoint(x: 0.75, y: 0.25)
+        for (video, expected, bounds) in [
+            (CGRect(x: -100, y: 40, width: 560, height: 320), CGPoint(x: 320, y: 120),
+             CGRect(x: 26, y: 26, width: 294, height: 548)),
+            (CGRect(x: 40, y: -90, width: 720, height: 464), CGPoint(x: 580, y: 26),
+             CGRect(x: 26, y: 26, width: 680, height: 270))
+        ] {
+            let pointer = try XCTUnwrap(PhoneBubblePlacement.project(point, into: video))
+            XCTAssertEqual(pointer, expected)
+            let displaced = PhoneBubblePlacement.avoiding(expected, cursor: pointer, in: bounds)
+            XCTAssertGreaterThanOrEqual(hypot(displaced.x - expected.x, displaced.y - expected.y), 48)
+            let moved = PhoneBubblePlacement.project(CGPoint(x: 0.25, y: 0.75), into: video)
+            XCTAssertEqual(PhoneBubblePlacement.avoiding(expected, cursor: moved, in: bounds), expected)
+        }
+        XCTAssertNil(PhoneBubblePlacement.project(nil, into: .zero))
+    }
+
+    @MainActor func testBubbleFadesAfterIdleDelayEvenWhileCursorMoves() {
+        var now = 100.0
+        let bubble = PhoneBubbleState(clock: { now })
+        bubble.wake()
+        now += 2.49
+        bubble.cursor = CGPoint(x: 0.3, y: 0.7)
+        bubble.expireIfIdle()
+        XCTAssertFalse(bubble.faded)
+        now = 102.5
+        bubble.expireIfIdle()
+        XCTAssertTrue(bubble.faded)
+        bubble.cursor = CGPoint(x: 0.8, y: 0.2)
+        XCTAssertTrue(bubble.faded)
+        XCTAssertNil(bubble.deadline)
+    }
+
+    @MainActor func testBubbleTouchDragAndSheetRestartIdleClock() {
+        var now = 0.0
+        let bubble = PhoneBubbleState(clock: { now })
+        bubble.wake()
+        now = 3
+        bubble.expireIfIdle()
+        for contact in [PhoneBubbleState.Contact.bubble, .drag, .sheet] {
+            bubble.setContact(contact, down: true)
+            XCTAssertFalse(bubble.faded)
+            now += 5 // A stationary press, drag or sheet scroll still owns its touch.
+            bubble.expireIfIdle()
+            XCTAssertFalse(bubble.faded)
+            bubble.setContact(contact, down: false)
+            now += 2.5
+            bubble.expireIfIdle()
+            XCTAssertTrue(bubble.faded)
+        }
+        bubble.setContact(.bubble, down: true)
+        bubble.setContact(.drag, down: true)
+        bubble.setContact(.bubble, down: false) // UIKit cancels button tracking when the pan wins.
+        XCTAssertNil(bubble.deadline)
+        bubble.setContact(.drag, down: false)
+        XCTAssertEqual(bubble.deadline, now + 2.5)
+        now += 3
+        bubble.expireIfIdle()
+        bubble.sheetChanged() // Opening via VoiceOver also wakes without a physical touch.
+        XCTAssertFalse(bubble.faded)
+        XCTAssertEqual(bubble.deadline, now + 2.5)
+    }
+
+    @MainActor func testBubbleWakesOnNewAttentionAndIgnoresRepeatedSamples() {
+        var now = 0.0
+        let bubble = PhoneBubbleState(clock: { now })
+        bubble.wake()
+        for warning in [PhoneBubbleState.Attention(paused: true), .init(poor: true), .init(reconnecting: true)] {
+            now += 3
+            bubble.expireIfIdle()
+            XCTAssertTrue(bubble.faded)
+            bubble.attentionChanged(from: .init(), to: warning)
+            XCTAssertFalse(bubble.faded)
+            now += 2
+            bubble.attentionChanged(from: warning, to: warning)
+            now += 0.5
+            bubble.expireIfIdle()
+            XCTAssertTrue(bubble.faded)
+        }
+    }
+
+    @MainActor func testBubbleAccessibilityFloorsAndExactHitArea() {
+        var now = 0.0
+        let bubble = PhoneBubbleState(clock: { now })
+        bubble.wake()
+        now = 3
+        bubble.expireIfIdle()
+        XCTAssertEqual(bubble.opacity(voiceOver: false, reduceTransparency: false), 0.28)
+        XCTAssertGreaterThanOrEqual(bubble.opacity(voiceOver: true, reduceTransparency: false), 0.6)
+        XCTAssertGreaterThanOrEqual(bubble.opacity(voiceOver: false, reduceTransparency: true), 0.6)
+        let button = PhoneBubbleTouchButton(frame: CGRect(x: 0, y: 0, width: 44, height: 44))
+        XCTAssertEqual(button.intrinsicContentSize, CGSize(width: 44, height: 44))
+        XCTAssertTrue(button.point(inside: CGPoint(x: 1, y: 1), with: nil))
+        XCTAssertTrue(button.point(inside: CGPoint(x: 22, y: 1), with: nil))
+        XCTAssertFalse(button.point(inside: CGPoint(x: 22, y: -1), with: nil))
+        XCTAssertFalse(button.point(inside: CGPoint(x: 45, y: 22), with: nil))
+    }
+
+    func testPhoneSheetFencesInputAndSecureAttention() {
+        let paused = PhoneSheetActions(ready: false, keyboardRoute: true, secureAllowed: true, sas: true)
+        XCTAssertFalse(paused.keyboard)
+        XCTAssertFalse(paused.pointer)
+        XCTAssertFalse(PhoneSheetActions(ready: true, keyboardRoute: true, secureAllowed: false, sas: true).secureAttention)
+        let active = PhoneSheetActions(ready: true, keyboardRoute: false, secureAllowed: true, sas: true)
+        XCTAssertTrue(active.pointer)
+        XCTAssertFalse(active.keyboard)
+        XCTAssertTrue(active.secureAttention)
+        let keysOnly = PhoneSheetActions(ready: true, pointerRoute: false, keyboardRoute: true,
+                                        secureAllowed: true, sas: false)
+        XCTAssertFalse(keysOnly.pointer)
+        XCTAssertTrue(keysOnly.keyboard)
+        XCTAssertFalse(keysOnly.secureAttention)
+    }
+
     func testPhoneConnectionActionDialsOnlyAnAdmittedSelection() throws {
         let model = try XCTUnwrap(PhoneConnectScreenModel(capabilities: .init(family: .phone), history: []))
         var calls = 0

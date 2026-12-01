@@ -46,8 +46,8 @@ import SwiftUI
     @AppStorage(ClientPreferenceKeys.clientDebugLoggingEnabled)
     private var clientDebugLoggingEnabled: Bool = false
 
-    private let rowBackground = Color(uiColor: SessionInk.surface)
-    private let secondary = Color(uiColor: SessionInk.secondary)
+    private var rowBackground: Color { phone ? Color(uiColor: .secondarySystemGroupedBackground) : Color(uiColor: SessionInk.surface) }
+    private var secondary: Color { phone ? .secondary : Color(uiColor: SessionInk.secondary) }
     /// Switches and controls share the one signal-blue accent.
     private let switchTint = Color(uiColor: SessionInk.accent)
     private var supportsAudioAndAuto: Bool {
@@ -90,7 +90,10 @@ import SwiftUI
         ForEach(PhoneSettingsSection.allCases, id: \.self) { section in
             switch section {
             case .quality:
-                streamSection
+                Section("Connection") {
+                    PhoneConnectionQuality(network: networkManager)
+                    SecurityScreenPreference()
+                }
             case .clipboard:
                 ClipboardSection(manager: networkManager, pasteboard: networkManager.remoteClipboardPasteboard,
                                  isTransferPresented: $isTransferPresented, showsFiles: false)
@@ -100,7 +103,10 @@ import SwiftUI
                         LabeledContent("PC identity code", value: code)
                     }
                     ForEach(phoneHistory) { host in
-                        Button(host.host) { phoneForgetTarget = host }
+                        DisclosureGroup(PhonePCCard.name(host: host.host, advertised: PhonePCPreferences.names[host.host])) {
+                            LabeledContent("Address", value: host.host)
+                            Button("Forget saved PC", role: .destructive) { phoneForgetTarget = host }
+                        }
                     }
                     .confirmationDialog("Forget this saved PC?", isPresented: Binding(
                         get: { phoneForgetTarget != nil }, set: { if !$0 { phoneForgetTarget = nil } }),
@@ -108,6 +114,7 @@ import SwiftUI
                             Button("Forget PC", role: .destructive) {
                                 networkManager.forgetTrustedHost(host: host.host, port: host.port)
                                 phoneHistory = RecentRemoteHostStore.remove(host: host.host, remoteControl: true).filter(\.remoteControl)
+                                PhonePCPreferences.names.removeValue(forKey: host.host)
                             }
                         }
                     Button("Forget this PC", role: .destructive) { showForgetConfirmation = true }
@@ -116,7 +123,14 @@ import SwiftUI
                             Button("Forget PC", role: .destructive) { networkManager.forgetCurrentTrustedHost() }
                         }
                 }
-            case .diagnostics: advancedSection
+            case .diagnostics:
+                Section {
+                    DisclosureGroup("Advanced", isExpanded: $showAdvanced) {
+                        NavigationLink("Quality settings") { Form { streamSection }.navigationTitle("Quality") }
+                        AdvancedSection(owner: self)
+                        PhoneLogExport()
+                    }
+                }
             }
         }
     }
@@ -133,7 +147,7 @@ import SwiftUI
                 }
             }
             .scrollContentBackground(.hidden)
-            .background(Color(uiColor: SessionInk.canvas))
+            .background(phone ? Color(uiColor: .systemGroupedBackground) : Color(uiColor: SessionInk.canvas))
             .sheet(isPresented: $isTransferPresented) {
                 TransferCenterSheet(networkManager: networkManager)
             }
@@ -151,7 +165,7 @@ import SwiftUI
                 }
             }
         }
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(phone ? nil : .dark)
         .tint(Color(uiColor: SessionInk.accent))
         .trustedHostForgetAlert(networkManager, visible: !isTransferPresented)
         .onReceive(networkManager.$desiredBitrateMbps) { newMbps in
@@ -260,6 +274,7 @@ import SwiftUI
         clientLogDeletionMessage = nil
         networkManager.deleteClientDebugLogs { result in
             isDeletingClientLogs = false
+            if phone { NotificationCenter.default.post(name: .phoneClientLogsChanged, object: nil) }
             switch result {
             case .success(let count):
                 clientLogDeletionMessage = count == 0
@@ -454,7 +469,7 @@ import SwiftUI
             } footer: {
                 Text("Automatic sending can copy passwords to your PC.")
             }
-            .listRowBackground(Color(uiColor: SessionInk.surface))
+            .listRowBackground(Color(uiColor: showsFiles ? SessionInk.surface : .secondarySystemGroupedBackground))
         }
     }
 
@@ -510,8 +525,19 @@ import SwiftUI
     @MainActor private struct AdvancedSection: View {
         let owner: SettingsView
         var body: some View {
-            Section {
-                DisclosureGroup("Connection details and logs", isExpanded: owner.$showAdvanced) {
+            if owner.phone {
+                rows
+            } else {
+                Section {
+                    DisclosureGroup("Connection details and logs", isExpanded: owner.$showAdvanced) { rows }
+                } header: {
+                    Text("Troubleshooting")
+                }
+                .listRowBackground(owner.rowBackground)
+            }
+        }
+
+        @ViewBuilder private var rows: some View {
                     if !owner.networkManager.isRemoteControlSession || owner.networkManager.effectiveQualitySummary == nil {
                         LabeledContent("PC is using", value: SettingsCopy.pcSettingsValue(
                             adaptive: owner.networkManager.isAdaptiveBitrate,
@@ -548,11 +574,6 @@ import SwiftUI
                             .font(.footnote)
                             .foregroundStyle(owner.secondary)
                     }
-                }
-            } header: {
-                Text("Troubleshooting")
-            }
-            .listRowBackground(owner.rowBackground)
         }
     }
 }
@@ -608,6 +629,63 @@ enum SettingsCopy {
     }
 }
 
+@MainActor struct PhoneConnectionQuality: View {
+    @ObservedObject var network: NetworkManager
+
+    var body: some View {
+        let level = SettingsCopy.latency(network.lastFrameReceiveDurationMs).level
+        let connected = network.connectionState == .streaming
+        let word: String = switch level {
+        case .good: "Good"
+        case .fair: "Fair"
+        case .slow: "Poor"
+        case .none: "Measuring"
+        }
+        let color: Color = switch level {
+        case .good: .green
+        case .fair: .orange
+        case .slow: .red
+        case .none: .secondary
+        }
+        LabeledContent("Connection") {
+            HStack {
+                Circle().fill(connected ? color : .secondary).frame(width: 8, height: 8)
+                Text(connected ? word : "Disconnected")
+            }
+        }
+    }
+}
+
+private struct PhoneLogExport: View {
+    @State private var files: [URL] = []
+
+    var body: some View {
+        Group {
+            if files.isEmpty { Text("No saved logs to export.").foregroundStyle(.secondary) }
+            else { ShareLink(items: files, preview: { SharePreview($0.lastPathComponent) }) {
+                Label("Export logs", systemImage: "square.and.arrow.up")
+            } }
+        }
+        .onAppear { refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: .phoneClientLogsChanged)) { _ in refresh() }
+    }
+
+    private func refresh() {
+        guard let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        let urls = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey])) ?? []
+        files = urls.filter { url in
+            let name = url.lastPathComponent
+            return ((name.hasPrefix("ScreenCasting-Diagnostics-") && url.pathExtension == "log") ||
+                ((name.hasPrefix("ScreenCasting-Telemetry-") || name.hasPrefix("ScreenCasting-Frame-Telemetry-")) && url.pathExtension == "csv"))
+                && (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+    }
+}
+
+private extension Notification.Name {
+    static let phoneClientLogsChanged = Notification.Name("ScreenCasting.phone.clientLogsChanged")
+}
+
 enum PhoneSettingsSection: String, CaseIterable {
-    case quality = "Quality", clipboard = "Clipboard", trusted = "Trusted PCs", diagnostics = "Diagnostics"
+    case quality = "Connection", clipboard = "Clipboard", trusted = "Trusted PCs", diagnostics = "Advanced"
 }
