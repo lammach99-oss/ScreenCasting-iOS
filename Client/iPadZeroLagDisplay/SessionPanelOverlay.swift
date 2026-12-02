@@ -2272,7 +2272,7 @@ enum PhonePanelSection: String, CaseIterable {
                 }.disabled(!tile.canSelect)
             }
             if let message = state.statusMessage { Text(message) }
-            else if picker.tiles.isEmpty { Text("Monitor list unavailable.") }
+            else if screenPicker.tiles.isEmpty { Text("Monitor list unavailable.") }
         }
     }
 
