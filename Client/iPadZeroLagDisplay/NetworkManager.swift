@@ -326,6 +326,9 @@ public class NetworkManager: ObservableObject {
     private let remoteSecureDesktopPublicationClock = ConnectionGenerationClock()
     private var remoteSecureControlIntent = false
     private var remoteTimedVideoLatched = false
+    private var phoneRecovery: (generation: UInt64, started: TimeInterval, reason: String)?
+    private var lastPhoneRecoverySend: TimeInterval?
+    private var lastPhoneIDRArrival: TimeInterval?
     private var remoteTimedVideoNeedsIDR = false
     private var remoteTimedVideo = RemoteTimedVideoAssembler()
     private let remoteVideoTiming = RemoteVideoPresentationTiming()
@@ -1277,6 +1280,14 @@ public class NetworkManager: ObservableObject {
         decoder.onMailboxAge = { [weak self] sequence, ageMs in
             self?.transportTelemetry.recordMailboxAge(sequence: sequence, ageMs: ageMs)
         }
+        decoder.onPhoneRecovery = { [weak self] generation, reason in
+            let started = ProcessInfo.processInfo.systemUptime
+            self?.networkQueue.async { [weak self] in
+                guard let self, self.decoder.currentSessionGeneration == generation,
+                      self.lastPhoneIDRArrival.map({ $0 < started }) ?? true else { return }
+                self.beginPhoneRecoveryOnQueue(reason: String(describing: reason), started: started)
+            }
+        }
         decoder.onRecoveryNeeded = { [weak self] in
             guard let self else { return }
             let generation = self.connectionGeneration
@@ -2144,6 +2155,9 @@ public class NetworkManager: ObservableObject {
         castingClipboardParserGeneration = nil
         resetRemoteClipboard()
         remoteSecureDesktop = RemoteSecureDesktopState()
+        phoneRecovery = nil
+        lastPhoneRecoverySend = nil
+        lastPhoneIDRArrival = nil
         remoteTimedVideoLatched = false
         remoteTimedVideoNeedsIDR = false
         remoteTimedVideo.reset()
@@ -2230,6 +2244,9 @@ public class NetworkManager: ObservableObject {
         resetRemoteTimedVideoOnQueue()
         updateRemoteAudioSuspensionOnQueue()
         decoder.fenceCaptureContinuation()
+        if remoteSecureDesktop.needsKeyframe && !remoteSecureDesktop.covered {
+            beginPhoneRecoveryOnQueue(reason: "secureDesktopInvalidated", started: ProcessInfo.processInfo.systemUptime)
+        }
         captureTargetVideo.reset()
         connectionVideo.reset()
         remoteFeatures.invalidateInput()
@@ -2374,6 +2391,7 @@ public class NetworkManager: ObservableObject {
         resetRemoteTimedVideoOnQueue()
         remoteTimedVideoNeedsIDR = true
         decoder.fenceCaptureContinuation(requiringAuthorization: false)
+        beginPhoneRecoveryOnQueue(reason: "timedVideoInvalidated", started: ProcessInfo.processInfo.systemUptime)
     }
 
     func remoteVideoPresentationDeadline(sequence: UInt32, generation: UInt64, now: TimeInterval) -> TimeInterval {
@@ -4951,6 +4969,30 @@ public class NetworkManager: ObservableObject {
             }
     }
 
+    private func beginPhoneRecoveryOnQueue(reason: String, started: TimeInterval) {
+        guard remoteInputConnection, capabilities.family == .phone,
+              wireAuthenticatedGeneration == connectionGeneration,
+              !focusParked, !standby.dropsVideo, !captureAvailability.inputBlocked else { return }
+        let decoderGeneration = decoder.currentSessionGeneration
+        if phoneRecovery?.generation != decoderGeneration {
+            phoneRecovery = (decoderGeneration, started, reason)
+        }
+        if lastPhoneRecoverySend.map({ started - $0 >= 0.300 }) ?? true {
+            sendVideoFeedback()
+        }
+    }
+
+    private func phoneIDRArrivedOnQueue() {
+        let now = ProcessInfo.processInfo.systemUptime
+        lastPhoneIDRArrival = now
+        guard let episode = phoneRecovery else { return }
+        phoneRecovery = nil
+        guard episode.generation == decoder.currentSessionGeneration else { return }
+        let wait = Int(max(0, now - episode.started) * 1000)
+        transportTelemetry.recordPhoneIDRWait(milliseconds: wait)
+        recordDiagnosticLine("[PHONE_VIDEO_RECOVERY] reason=\(episode.reason) wait_ms=\(wait)")
+    }
+
     private func sendVideoFeedback(reportDecodeLoss: Bool = false) {
         guard wireAuthenticatedGeneration == connectionGeneration else { return }
         publishAudioDiagnosticsIfDue()
@@ -4972,6 +5014,19 @@ public class NetworkManager: ObservableObject {
             controlChannelWriter.drain()
         }
         let phoneRemote = remoteInputConnection && capabilities.family == .phone
+        if phoneRecovery?.generation != decoder.currentSessionGeneration { phoneRecovery = nil }
+        let now = ProcessInfo.processInfo.systemUptime
+        let secureNeedsRoot = remoteSecureDesktop.needsKeyframe && !remoteSecureDesktop.covered
+        let phoneNeedsRecovery = phoneRemote && !focusParked && !standby.dropsVideo && !captureAvailability.inputBlocked &&
+            (reportDecodeLoss || secureNeedsRoot || phoneRecovery != nil || remoteTimedVideoNeedsIDR)
+        let phoneRequest = phoneNeedsRecovery && (lastPhoneRecoverySend.map { now - $0 >= 0.300 } ?? true)
+        if phoneRequest {
+            if phoneRecovery == nil {
+                phoneRecovery = (decoder.currentSessionGeneration, now, secureNeedsRoot ? "secureDesktop" : "decodeLoss")
+            }
+            lastPhoneRecoverySend = now
+            transportTelemetry.recordPhoneRecoveryRequest()
+        }
         var payload = Data(count: 16)
         payload.withUnsafeMutableBytes { bytes in
             bytes.storeBytes(of: feedback.0.littleEndian, toByteOffset: 0, as: UInt32.self)
@@ -4982,7 +5037,7 @@ public class NetworkManager: ObservableObject {
             bytes.storeBytes(of: dropped.littleEndian, toByteOffset: 10, as: UInt16.self)
             bytes.storeBytes(of: feedback.4.littleEndian, toByteOffset: 12, as: UInt16.self)
             let droppedAccessUnits = TransportTelemetry.feedbackAccessUnitLoss(feedback.5, phoneRemote: phoneRemote,
-                recovery: reportDecodeLoss || (phoneRemote && needsIDR))
+                recovery: phoneRemote ? phoneRequest : reportDecodeLoss)
             bytes.storeBytes(of: droppedAccessUnits.littleEndian, toByteOffset: 14, as: UInt16.self)
         }
         let stages = transportTelemetry.frameStageP95Ms()
@@ -4992,7 +5047,7 @@ public class NetworkManager: ObservableObject {
             payload: payload,
             sequence: feedback.0,
             flags: feedbackFlags,
-            coalesceFeedback: !(reportDecodeLoss && (phoneRemote || activeTransportKind == .usb)) && !(reportDecodeLoss && focusTransport != nil))
+            coalesceFeedback: !phoneRequest && !(reportDecodeLoss && activeTransportKind == .usb) && !(reportDecodeLoss && focusTransport != nil))
         // The legacy 8-byte stage packet remains valid for older hosts and carries
         // receive p95, which intentionally has no slot in v1 VideoFeedback.
         sendLegacyFrameStagePacket(
@@ -6847,6 +6902,7 @@ public class NetworkManager: ObservableObject {
             guard standby.admitVideo(parameterSetIDR: fresh) else { return }
             publishStandbyOnQueue()
         }
+        if isIDR, remoteInputConnection, capabilities.family == .phone { phoneIDRArrivedOnQueue() }
         if isIDR, focusMediaBinding != nil, !focusSawIDR {
             focusSawIDR = true
             publishFocusStageOnQueue(.receivedIDR)
@@ -6867,7 +6923,8 @@ public class NetworkManager: ObservableObject {
             case .barrier:
                 decoder.authorizeCaptureOutput(sequence: header.sequence, generation: decoderGeneration)
                 decoder.processInputData(payload, sequence: header.sequence, isIDR: true,
-                                         isLengthPrefixed: lengthPrefixed, receivedAt: receivedAt)
+                                         isLengthPrefixed: lengthPrefixed, receivedAt: receivedAt,
+                                         phoneCodec: remoteInputConnection && capabilities.family == .phone ? activeVideoCodec : nil)
                 let sequence = header.sequence
                 networkQueue.asyncAfter(deadline: .now() + 5) { [weak self] in
                     guard let self, self.connectionGeneration == generation,
@@ -9676,7 +9733,8 @@ public class NetworkManager: ObservableObject {
                 decoderGeneration: decoder.currentSessionGeneration)
         }
         decoder.processInputData(data, sequence: sequence, isIDR: isIDR,
-                                 isLengthPrefixed: lengthPrefixed, receivedAt: receivedAt)
+                                 isLengthPrefixed: lengthPrefixed, receivedAt: receivedAt,
+                                 phoneCodec: remoteInputConnection && capabilities.family == .phone ? activeVideoCodec : nil)
     }
 
     private func consumeConnectionVideoOnQueue(_ data: Data, sequence: UInt32, isIDR: Bool,

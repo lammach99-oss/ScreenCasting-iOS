@@ -392,6 +392,7 @@ public final class DecoderManager {
     var onDropReason: ((UInt32, UInt64, AccessUnitDropReason) -> Void)?
     var onPhoneDecodeWait: ((Double) -> Void)?
     public var onFrameDropped: ((UInt32, UInt64) -> Void)?
+    var onPhoneRecovery: ((UInt64, AccessUnitDropReason) -> Void)?
     public var onRecoveryNeeded: (() -> Void)?
     var diagnosticSink: ((String) -> Void)?
 
@@ -1196,6 +1197,7 @@ public final class DecoderManager {
                 #endif
                 return ProcessInfo.processInfo.systemUptime
             },
+            onPhoneRecovery: { [weak self] generation, reason in self?.onPhoneRecovery?(generation, reason) },
             onRecoveryNeeded: { [weak self] in self?.onRecoveryNeeded?() },
             onDrop: { [weak self] sequence, generation, reason in
                 self?.onDropReason?(sequence, generation, reason)

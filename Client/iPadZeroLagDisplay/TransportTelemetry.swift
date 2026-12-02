@@ -567,6 +567,23 @@ final class TransportTelemetry {
     private var lastPresented: UInt32 = 0
     private var droppedSinceFeedback: UInt16 = 0
     private var droppedSinceExport: UInt64 = 0
+    private var intervalRecoveryRequests = 0, totalRecoveryRequests = 0
+    private var intervalIDRWaitMs: Int?, sessionIDRWaitMs: Int?
+
+    func recordPhoneRecoveryRequest() {
+        lock.lock()
+        intervalRecoveryRequests += 1
+        totalRecoveryRequests += 1
+        lock.unlock()
+    }
+
+    func recordPhoneIDRWait(milliseconds: Int) {
+        lock.lock()
+        intervalIDRWaitMs = max(intervalIDRWaitMs ?? 0, milliseconds)
+        sessionIDRWaitMs = max(sessionIDRWaitMs ?? 0, milliseconds)
+        lock.unlock()
+    }
+
     private var totalDropped: UInt64 = 0
     private var wifiSecurityDrops = SecurityDropSnapshot(
         authentication: 0,
@@ -1251,10 +1268,12 @@ final class TransportTelemetry {
         let droppedInterval: UInt64
         let droppedTotal: UInt64
         let bitrateMbps: Double
+        let recoveryRequests: Int
+        let idrWaitMs: Int?
         let securityDrops: SecurityDropSnapshot
     }
 
-    private static let csvHeader = "timestamp_utc,elapsed_s,reason,transport_kind,transport_backend,connection_generation,udid_sha256_12,tunnel_start_ms,tls_ms,auth_ms,reconnect_ms,helper_exit_code,helper_restart_count,rtt_count,rtt_p50_ms,rtt_p95_ms,rtt_p99_ms,receive_count,receive_p50_ms,receive_p95_ms,receive_p99_ms,decode_count,decode_p50_ms,decode_p95_ms,decode_p99_ms,presentation_count,presentation_p50_ms,presentation_p95_ms,presentation_p99_ms,dropped_interval,dropped_total,bitrate_mbps,wifi_srtp_auth_drops,wifi_srtp_replay_drops,wifi_wrong_endpoint_drops\n"
+    private static let csvHeader = "timestamp_utc,elapsed_s,reason,transport_kind,transport_backend,connection_generation,udid_sha256_12,tunnel_start_ms,tls_ms,auth_ms,reconnect_ms,helper_exit_code,helper_restart_count,rtt_count,rtt_p50_ms,rtt_p95_ms,rtt_p99_ms,receive_count,receive_p50_ms,receive_p95_ms,receive_p99_ms,decode_count,decode_p50_ms,decode_p95_ms,decode_p99_ms,presentation_count,presentation_p50_ms,presentation_p95_ms,presentation_p99_ms,dropped_interval,dropped_total,bitrate_mbps,wifi_srtp_auth_drops,wifi_srtp_replay_drops,wifi_wrong_endpoint_drops,recovery_requests,idr_wait_ms\n"
 
     private let phoneCadenceLock = NSLock()
     private var phoneWindowStart = CACurrentMediaTime()
@@ -1319,6 +1338,10 @@ final class TransportTelemetry {
         droppedSinceFeedback = 0
         droppedSinceExport = 0
         totalDropped = 0
+        totalRecoveryRequests = 0
+        intervalRecoveryRequests = 0
+        sessionIDRWaitMs = nil
+        intervalIDRWaitMs = nil
         wifiSecurityDrops = SecurityDropSnapshot(
             authentication: 0,
             replay: 0,
@@ -1338,12 +1361,16 @@ final class TransportTelemetry {
             droppedInterval: cumulative ? totalDropped : droppedSinceExport,
             droppedTotal: totalDropped,
             bitrateMbps: latestBitrateMbps,
+            recoveryRequests: cumulative ? totalRecoveryRequests : intervalRecoveryRequests,
+            idrWaitMs: cumulative ? sessionIDRWaitMs : intervalIDRWaitMs,
             securityDrops: wifiSecurityDrops)
         if !cumulative {
             exportRtt.removeAll()
             exportReceive.removeAll()
             exportDecode.removeAll()
             exportPresentation.removeAll()
+            intervalRecoveryRequests = 0
+            intervalIDRWaitMs = nil
             droppedSinceExport = 0
         }
         return snapshot
@@ -1462,6 +1489,7 @@ final class TransportTelemetry {
             String(snapshot.securityDrops.authentication),
             String(snapshot.securityDrops.replay),
             String(snapshot.securityDrops.wrongEndpoint),
+            String(snapshot.recoveryRequests), snapshot.idrWaitMs.map { String($0) } ?? "",
         ]
         do {
             try appendLogBytes(Data((fields.joined(separator: ",") + "\n").utf8), to: url)

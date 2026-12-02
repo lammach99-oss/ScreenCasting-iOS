@@ -67,24 +67,9 @@ struct AccessUnit {
     let phoneCodec: VideoDecoderCodec?
 
     // A phone can receive several complete AUs in one ordered TLS read.
-    // Keep at most four frame periods of latency at the 60 Hz Remote target.
+    // Keep at most 250 ms of queued work at the 60 Hz Remote target.
     func expired(age: TimeInterval, defaultBudget: TimeInterval) -> Bool {
-        age < 0 || age > (phoneCodec == nil ? defaultBudget : 4.0 / 60)
-    }
-
-    var safelyDiscardable: Bool {
-        guard let phoneCodec, !isIDR else { return false }
-        let data = owner.data
-        let ranges = isLengthPrefixed ? LengthPrefixedNALScanner.ranges(in: data) : AnnexBNALScanner.ranges(in: data)
-        guard let ranges, !ranges.isEmpty else { return false }
-        return ranges.allSatisfy { range in
-            guard range.count >= (phoneCodec == .hevc ? 3 : 2) else { return false }
-            let header = data[range.lowerBound]
-            if phoneCodec == .h264 { return header == 1 }
-            // Single-layer TRAIL_N, TSA_N, STSA_N, RADL_N or RASL_N only.
-            return [0, 2, 4, 6, 8].contains(header >> 1)
-                && header & 1 == 0 && (1...7).contains(data[range.lowerBound + 1])
-        }
+        age < 0 || age > (phoneCodec == nil ? defaultBudget : 0.250)
     }
 
     init(
@@ -167,6 +152,7 @@ final class AccessUnitMailbox {
     private let lock = NSLock()
     private var maximumAge: TimeInterval
     private let clock: Clock
+    private let onPhoneRecovery: ((UInt64, AccessUnitDropReason) -> Void)?
     private let onRecoveryNeeded: () -> Void
     private let onDrop: DropHandler
     private var accepting = false
@@ -181,17 +167,20 @@ final class AccessUnitMailbox {
     private var phonePending: [(unit: AccessUnit, queuedAt: TimeInterval)] = []
     // A reference was lost AFTER the current submission. Its completion
     // cannot restore the missing reference for subsequent admissions.
+    private var lastPhoneRequest: TimeInterval?
     private var phoneNeedsRoot = false
 
     init(
         maximumAge: TimeInterval = 0.00833,
         clock: @escaping Clock = { ProcessInfo.processInfo.systemUptime },
+        onPhoneRecovery: ((UInt64, AccessUnitDropReason) -> Void)? = nil,
         onRecoveryNeeded: @escaping () -> Void = {},
         onDrop: @escaping DropHandler = { _, _, _ in }
     ) {
         precondition(maximumAge > 0)
         self.maximumAge = maximumAge
         self.clock = clock
+        self.onPhoneRecovery = onPhoneRecovery
         self.onRecoveryNeeded = onRecoveryNeeded
         self.onDrop = onDrop
     }
@@ -253,25 +242,24 @@ final class AccessUnitMailbox {
             let rootAvailable = inFlight?.unit.isIDR == true || phonePending.contains { $0.unit.isIDR }
             if !unit.isIDR && (phoneNeedsRoot || (waitingForIDRStorage && !rootAvailable)) {
                 releases.append((unit, .waitingForIDR))
-                requestRecovery = requestRecoveryLocked()
+                requestRecovery = requestRecoveryLocked(phone: true)
             } else if inFlight == nil {
                 result = makeTicketLocked(unit)
                 inFlight = result
-            } else if phonePending.count < 3 {
-                phonePending.append((unit, clock()))
-            } else if unit.safelyDiscardable {
-                releases.append((unit, .replaced))
-            } else if unit.isIDR {
-                releases += phonePending.map { ($0.unit, .replaced) }
-                phonePending.removeAll(keepingCapacity: true)
-                phonePending.append((unit, clock()))
-            } else if let index = phonePending.firstIndex(where: { $0.unit.safelyDiscardable }) {
-                releases.append((phonePending.remove(at: index).unit, .replaced))
+            } else if phonePending.count < 15 &&
+                        !(phonePending.first.map { clock() - $0.queuedAt > 0.250 } ?? false) {
                 phonePending.append((unit, clock()))
             } else {
-                releases.append((unit, .replaced))
-                phoneNeedsRoot = true
-                requestRecovery = requestRecoveryLocked()
+                releases += phonePending.map { ($0.unit, .replaced) }
+                phonePending.removeAll(keepingCapacity: true)
+                if unit.isIDR {
+                    phonePending.append((unit, clock()))
+                } else {
+                    releases.append((unit, .replaced))
+                    phoneNeedsRoot = true
+                    enterRecoveryLocked()
+                    requestRecovery = requestRecoveryLocked(phone: true)
+                }
             }
         } else if waitingForIDRStorage && !unit.isIDR &&
                     !canQueueDependentBehindIDRLocked() {
@@ -302,7 +290,7 @@ final class AccessUnitMailbox {
         lock.unlock()
 
         release(releases)
-        if requestRecovery { onRecoveryNeeded() }
+        if requestRecovery { notifyRecovery(unit, reason: releases.last?.1 ?? .waitingForIDR) }
         return result
     }
 
@@ -333,20 +321,18 @@ final class AccessUnitMailbox {
         }
         inFlight = nil
         releases.append((ticket.unit, .expired))
-        if !ticket.unit.safelyDiscardable {
-            enterRecoveryLocked()
-            requestRecovery = requestRecoveryLocked()
-            if let dependent = pending, !dependent.isIDR {
-                pending = nil
-                releases.append((dependent, .decodeFailed))
-            }
+        enterRecoveryLocked()
+        requestRecovery = requestRecoveryLocked(phone: ticket.unit.phoneCodec != nil)
+        if let dependent = pending, !dependent.isIDR {
+            pending = nil
+            releases.append((dependent, .decodeFailed))
         }
         let next = drainPendingLocked(
             releases: &releases,
             requestRecovery: &requestRecovery)
         lock.unlock()
         release(releases)
-        if requestRecovery { onRecoveryNeeded() }
+        if requestRecovery { notifyRecovery(ticket.unit, reason: .expired) }
         return DecodeCompletion(disposition: .failed, next: next)
     }
 
@@ -369,8 +355,11 @@ final class AccessUnitMailbox {
         if succeeded {
             if ticket.unit.isIDR {
                 activeChainGeneration = ticket.chainGeneration
-                waitingForIDRStorage = false
-                if !phoneNeedsRoot { recoveryNotified = false }
+                waitingForIDRStorage = phoneNeedsRoot
+                if !phoneNeedsRoot {
+                    recoveryNotified = false
+                    lastPhoneRequest = nil
+                }
                 disposition = .deliver
             } else if ticket.chainGeneration == activeChainGeneration {
                 disposition = .deliver
@@ -379,7 +368,7 @@ final class AccessUnitMailbox {
             disposition = .failed
             releases.append((ticket.unit, .decodeFailed))
             enterRecoveryLocked()
-            requestRecovery = requestRecoveryLocked()
+            requestRecovery = requestRecoveryLocked(phone: ticket.unit.phoneCodec != nil)
             if let dependent = pending, !dependent.isIDR {
                 pending = nil
                 releases.append((dependent, .decodeFailed))
@@ -392,7 +381,7 @@ final class AccessUnitMailbox {
         lock.unlock()
 
         release(releases)
-        if requestRecovery { onRecoveryNeeded() }
+        if requestRecovery { notifyRecovery(ticket.unit, reason: .decodeFailed) }
         return DecodeCompletion(disposition: disposition, next: next)
     }
 
@@ -435,14 +424,13 @@ final class AccessUnitMailbox {
             let age = clock() - candidate.receivedAt
             if candidate.expired(age: age, defaultBudget: maximumAge) {
                 releases.append((candidate, .expired))
-                if candidate.safelyDiscardable { continue }
                 enterRecoveryLocked()
-                requestRecovery = requestRecoveryLocked() || requestRecovery
+                requestRecovery = requestRecoveryLocked(phone: candidate.phoneCodec != nil) || requestRecovery
                 continue
             }
             if waitingForIDRStorage && !candidate.isIDR {
                 releases.append((candidate, .waitingForIDR))
-                requestRecovery = requestRecoveryLocked() || requestRecovery
+                requestRecovery = requestRecoveryLocked(phone: candidate.phoneCodec != nil) || requestRecovery
                 continue
             }
             if candidate.isIDR {
@@ -450,6 +438,7 @@ final class AccessUnitMailbox {
                 if candidate.phoneCodec != nil && !phoneNeedsRoot {
                     // This queued root already repairs earlier loss. If its
                     // own decode fails it starts a new recovery episode.
+                    if requestRecovery { lastPhoneRequest = nil }
                     requestRecovery = false
                     recoveryNotified = false
                 }
@@ -462,6 +451,14 @@ final class AccessUnitMailbox {
         return nil
     }
 
+    private func notifyRecovery(_ unit: AccessUnit, reason: AccessUnitDropReason) {
+        if unit.phoneCodec != nil, let onPhoneRecovery {
+            onPhoneRecovery(unit.sessionGeneration, reason)
+        } else {
+            onRecoveryNeeded()
+        }
+    }
+
     private func enterRecoveryLocked() {
         waitingForIDRStorage = true
     }
@@ -470,8 +467,14 @@ final class AccessUnitMailbox {
         inFlight?.unit.isIDR == true && pending == nil
     }
 
-    private func requestRecoveryLocked() -> Bool {
-        guard !recoveryNotified else { return false }
+    private func requestRecoveryLocked(phone: Bool = false) -> Bool {
+        if phone {
+            let now = clock()
+            if let lastPhoneRequest, now - lastPhoneRequest < 0.300 { return false }
+            lastPhoneRequest = now
+        } else if recoveryNotified {
+            return false
+        }
         recoveryNotified = true
         return true
     }
@@ -480,6 +483,7 @@ final class AccessUnitMailbox {
         reason: AccessUnitDropReason,
         into releases: inout [(AccessUnit, AccessUnitDropReason)]
     ) {
+        lastPhoneRequest = nil
         phoneNeedsRoot = false
         releases += phonePending.map { ($0.unit, reason) }
         phonePending.removeAll(keepingCapacity: true)

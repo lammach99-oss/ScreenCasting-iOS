@@ -10,118 +10,113 @@ final class SessionPanelTests: XCTestCase {
                        ["Input", "PC monitors", "Clipboard", "Audio", "PC actions"])
     }
 
-    func testPhoneBubbleSnapsToAllFourEdgesAndAvoidsCursor() {
-        let bounds = CGRect(x: 30, y: 40, width: 240, height: 400)
-        for (point, expected) in [(CGPoint(x: 50, y: 210), CGPoint(x: 30, y: 210)),
-                                  (CGPoint(x: 260, y: 200), CGPoint(x: 270, y: 200)),
-                                  (CGPoint(x: 90, y: 43), CGPoint(x: 90, y: 40)),
-                                  (CGPoint(x: 180, y: 470), CGPoint(x: 180, y: 440))] {
-            XCTAssertEqual(PhoneBubblePlacement.snap(point, in: bounds), expected)
-            let moved = PhoneBubblePlacement.avoiding(expected, cursor: expected, in: bounds)
-            XCTAssertTrue(moved.x >= bounds.minX && moved.x <= bounds.maxX)
-            XCTAssertTrue(moved.y >= bounds.minY && moved.y <= bounds.maxY)
-            XCTAssertGreaterThanOrEqual(hypot(moved.x - expected.x, moved.y - expected.y), 44)
+    func testRailUsesExistingPillarboxAndPreservesPictureCenter() {
+        let layout = PhoneRailLayout(size: CGSize(width: 900, height: 400), landscape: true,
+                                     video: CGSize(width: 1600, height: 1000), keyboardInset: 0, collapsed: false)
+        XCTAssertEqual(layout.picture.midX, 450, accuracy: 0.001)
+        XCTAssertEqual(layout.picture.width, 640, accuracy: 0.001)
+        XCTAssertEqual(layout.picture.height, 400, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(layout.rail.minX, layout.picture.maxX)
+    }
+
+    func testWidthFillingPictureFitsBesideRailAndAboveKeyboard() {
+        for inset: CGFloat in [0, 200] {
+            let layout = PhoneRailLayout(size: CGSize(width: 800, height: 360), landscape: true,
+                                         video: CGSize(width: 2400, height: 900), keyboardInset: inset, collapsed: false)
+            XCTAssertLessThanOrEqual(layout.picture.maxX, layout.rail.minX)
+            XCTAssertLessThanOrEqual(layout.picture.maxY, 360 - inset)
+            XCTAssertEqual(layout.picture.width / layout.picture.height, 8 / 3.0, accuracy: 0.001)
+            XCTAssertGreaterThan(layout.picture.height, 0)
         }
     }
 
-    func testPhoneBubbleTracksCursorAcrossMovementZoomAndRotation() throws {
-        // Same normalized location, different video rectangles after zoom and rotation.
-        let point = CGPoint(x: 0.75, y: 0.25)
-        for (video, expected, bounds) in [
-            (CGRect(x: -100, y: 40, width: 560, height: 320), CGPoint(x: 320, y: 120),
-             CGRect(x: 26, y: 26, width: 294, height: 548)),
-            (CGRect(x: 40, y: -90, width: 720, height: 464), CGPoint(x: 580, y: 26),
-             CGRect(x: 26, y: 26, width: 680, height: 270))
-        ] {
-            let pointer = try XCTUnwrap(PhoneBubblePlacement.project(point, into: video))
-            XCTAssertEqual(pointer, expected)
-            let displaced = PhoneBubblePlacement.avoiding(expected, cursor: pointer, in: bounds)
-            XCTAssertGreaterThanOrEqual(hypot(displaced.x - expected.x, displaced.y - expected.y), 48)
-            let moved = PhoneBubblePlacement.project(CGPoint(x: 0.25, y: 0.75), into: video)
-            XCTAssertEqual(PhoneBubblePlacement.avoiding(expected, cursor: moved, in: bounds), expected)
+    func testNativeKeyboardFrameRefitsAndRestoresTheDesktop() {
+        let bounds = CGRect(x: 0, y: 0, width: 800, height: 360)
+        let systemKeyboard = CGRect(x: 0, y: 144, width: 800, height: 216)
+        func picture(for frame: CGRect?) -> CGRect {
+            let space = SessionKeyboardSpace.measure(bounds: bounds, keyboard: frame)
+            return PhoneRailLayout(size: bounds.size, landscape: true, video: CGSize(width: 1600, height: 900),
+                                   keyboardInset: space.bottom, collapsed: false).picture
         }
-        XCTAssertNil(PhoneBubblePlacement.project(nil, into: .zero))
+        XCTAssertEqual(picture(for: systemKeyboard).maxY, systemKeyboard.minY, accuracy: 0.001)
+        XCTAssertEqual(picture(for: nil).height, bounds.height, accuracy: 0.001)
     }
 
-    @MainActor func testBubbleFadesAfterIdleDelayEvenWhileCursorMoves() {
-        var now = 100.0
-        let bubble = PhoneBubbleState(clock: { now })
-        bubble.wake()
-        now += 2.49
-        bubble.cursor = CGPoint(x: 0.3, y: 0.7)
-        bubble.expireIfIdle()
-        XCTAssertFalse(bubble.faded)
-        now = 102.5
-        bubble.expireIfIdle()
-        XCTAssertTrue(bubble.faded)
-        bubble.cursor = CGPoint(x: 0.8, y: 0.2)
-        XCTAssertTrue(bubble.faded)
-        XCTAssertNil(bubble.deadline)
+    func testPortraitBarStaysBelowPictureWhileTyping() {
+        let layout = PhoneRailLayout(size: CGSize(width: 390, height: 800), landscape: false,
+                                     video: CGSize(width: 1920, height: 1080), keyboardInset: 300, collapsed: false)
+        XCTAssertLessThanOrEqual(layout.picture.maxY, layout.rail.minY)
+        XCTAssertEqual(layout.rail.maxY, 500)
+        XCTAssertEqual(layout.rail.width, 390)
     }
 
-    @MainActor func testBubbleTouchDragAndSheetRestartIdleClock() {
-        var now = 0.0
-        let bubble = PhoneBubbleState(clock: { now })
-        bubble.wake()
-        now = 3
-        bubble.expireIfIdle()
-        for contact in [PhoneBubbleState.Contact.bubble, .drag, .sheet] {
-            bubble.setContact(contact, down: true)
-            XCTAssertFalse(bubble.faded)
-            now += 5 // A stationary press, drag or sheet scroll still owns its touch.
-            bubble.expireIfIdle()
-            XCTAssertFalse(bubble.faded)
-            bubble.setContact(contact, down: false)
-            now += 2.5
-            bubble.expireIfIdle()
-            XCTAssertTrue(bubble.faded)
+    @MainActor func testKeyboardToggleAndNativeDismissalRestoreOffState() {
+        let keyboard = PhoneRailKeyboard()
+        keyboard.toggle()
+        XCTAssertTrue(keyboard.requested)
+        keyboard.toggle()
+        XCTAssertFalse(keyboard.requested)
+        keyboard.toggle()
+        keyboard.dismiss()
+        XCTAssertFalse(keyboard.requested)
+    }
+
+    @MainActor func testAccessoryModifierTogglesTheSessionsActualLatch() {
+        let session = IPadInputSession(automaticallyTicks: false)
+        session.configure(identity: "test", point: false, type: true, direct: false, zoom: false, reason: nil) { _ in }
+        for modifier in SoftwareKeyboardAccessory.modifiers(secure: false, phone: true) {
+            let button = SessionModifierButton(session: session, modifier: modifier)
+            button.activate()
+            XCTAssertEqual(session.modifierState(modifier), .oneShot)
+            button.activate()
+            XCTAssertEqual(session.modifierState(modifier), .off)
         }
-        bubble.setContact(.bubble, down: true)
-        bubble.setContact(.drag, down: true)
-        bubble.setContact(.bubble, down: false) // UIKit cancels button tracking when the pan wins.
-        XCTAssertNil(bubble.deadline)
-        bubble.setContact(.drag, down: false)
-        XCTAssertEqual(bubble.deadline, now + 2.5)
-        now += 3
-        bubble.expireIfIdle()
-        bubble.sheetChanged() // Opening via VoiceOver also wakes without a physical touch.
-        XCTAssertFalse(bubble.faded)
-        XCTAssertEqual(bubble.deadline, now + 2.5)
+        XCTAssertEqual(SoftwareKeyboardAccessory.modifiers(secure: false, phone: true), [.control, .alt, .shift, .win])
+        XCTAssertTrue(SoftwareKeyboardAccessory.modifiers(secure: true, phone: true).isEmpty)
     }
 
-    @MainActor func testBubbleWakesOnNewAttentionAndIgnoresRepeatedSamples() {
-        var now = 0.0
-        let bubble = PhoneBubbleState(clock: { now })
-        bubble.wake()
-        for warning in [PhoneBubbleState.Attention(paused: true), .init(poor: true), .init(reconnecting: true)] {
-            now += 3
-            bubble.expireIfIdle()
-            XCTAssertTrue(bubble.faded)
-            bubble.attentionChanged(from: .init(), to: warning)
-            XCTAssertFalse(bubble.faded)
-            now += 2
-            bubble.attentionChanged(from: warning, to: warning)
-            now += 0.5
-            bubble.expireIfIdle()
-            XCTAssertTrue(bubble.faded)
-        }
+    func testRailScreenMenuRequiresTwoScreensAndASelectableTarget() {
+        let here = ScreenPickerTile(id: 1, label: "First", isBuiltIn: false, status: .showing)
+        let next = ScreenPickerTile(id: 2, label: "Second", isBuiltIn: false, status: .available)
+        XCTAssertEqual(PhoneRailLayout.screenReason([here]), "Only one screen is available.")
+        XCTAssertNotNil(PhoneRailLayout.screenReason([]))
+        let locked = ScreenPickerTile(id: 2, label: "Second", isBuiltIn: false, status: .locked)
+        XCTAssertNotNil(PhoneRailLayout.screenReason([here, locked]))
+        XCTAssertNil(PhoneRailLayout.screenReason([here, next]))
     }
 
-    @MainActor func testBubbleAccessibilityFloorsAndExactHitArea() {
-        var now = 0.0
-        let bubble = PhoneBubbleState(clock: { now })
-        bubble.wake()
-        now = 3
-        bubble.expireIfIdle()
-        XCTAssertEqual(bubble.opacity(voiceOver: false, reduceTransparency: false), 0.28)
-        XCTAssertGreaterThanOrEqual(bubble.opacity(voiceOver: true, reduceTransparency: false), 0.6)
-        XCTAssertGreaterThanOrEqual(bubble.opacity(voiceOver: false, reduceTransparency: true), 0.6)
-        let button = PhoneBubbleTouchButton(frame: CGRect(x: 0, y: 0, width: 44, height: 44))
-        XCTAssertEqual(button.intrinsicContentSize, CGSize(width: 44, height: 44))
-        XCTAssertTrue(button.point(inside: CGPoint(x: 1, y: 1), with: nil))
-        XCTAssertTrue(button.point(inside: CGPoint(x: 22, y: 1), with: nil))
-        XCTAssertFalse(button.point(inside: CGPoint(x: 22, y: -1), with: nil))
-        XCTAssertFalse(button.point(inside: CGPoint(x: 45, y: 22), with: nil))
+    func testCollapsePreferenceRoundTripsPerPC() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        PhonePCPreferences.setRailCollapsed(true, for: "first", defaults: defaults)
+        XCTAssertTrue(PhonePCPreferences.railCollapsed(for: "first", defaults: defaults))
+        XCTAssertFalse(PhonePCPreferences.railCollapsed(for: "second", defaults: defaults))
+        PhonePCPreferences.setRailCollapsed(false, for: "first", defaults: defaults)
+        XCTAssertFalse(PhonePCPreferences.railCollapsed(for: "first", defaults: defaults))
+    }
+
+    @MainActor func testRailManualBitrateWritesTheRemotePreferenceReadBySettings() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let hostID = Data(repeating: 1, count: 16)
+        let network = NetworkManager(userDefaults: defaults)
+        _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.setAdaptiveHostForTesting(hostID)
+        PhoneRailQualityChoice.setManual(37, on: network)
+        _ = network.wifiSessionSnapshotForTesting() // Drain the settings writer.
+        XCTAssertEqual(ClientStreamSettingsStore.load(hostID: hostID, remote: true, defaults: defaults).bitrateMbps, 37)
+    }
+
+    func testPhoneHasOneSessionControlSurface() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("iPadZeroLagDisplay/SessionPanelOverlay.swift"),
+                                encoding: .utf8)
+        XCTAssertFalse(source.contains("Phone" + "Bubble"))
+        XCTAssertFalse(source.contains("PhoneSession" + "Bubble"))
+        let phone = try XCTUnwrap(source.components(separatedBy: "struct PhoneSessionView: View").last)
+        XCTAssertFalse(phone.contains("SessionInputBar("))
     }
 
     func testPhoneSheetFencesInputAndSecureAttention() {

@@ -1706,280 +1706,56 @@ struct PhoneSheetActions {
     }
 }
 
-enum PhoneBubblePlacement {
-    static func clamp(_ p: CGPoint, in b: CGRect) -> CGPoint {
-        CGPoint(x: max(b.minX, min(b.maxX, p.x)), y: max(b.minY, min(b.maxY, p.y)))
-    }
+struct PhoneRailLayout {
+    let picture: CGRect
+    let rail: CGRect
 
-    static func snap(_ p: CGPoint, in b: CGRect) -> CGPoint {
-        let point = clamp(p, in: b)
-        let edges = [CGPoint(x: b.minX, y: point.y), CGPoint(x: b.maxX, y: point.y),
-                     CGPoint(x: point.x, y: b.minY), CGPoint(x: point.x, y: b.maxY)]
-        return edges.min { distance($0, point) < distance($1, point) } ?? point
-    }
-
-    static func project(_ normalized: CGPoint?, into video: CGRect) -> CGPoint? {
-        guard let normalized, (0...1).contains(normalized.x), (0...1).contains(normalized.y),
-              !video.isEmpty else { return nil }
-        return CGPoint(x: video.minX + normalized.x * video.width, y: video.minY + normalized.y * video.height)
-    }
-
-    static func avoiding(_ p: CGPoint, cursor: CGPoint?, in b: CGRect) -> CGPoint {
-        guard let cursor, distance(p, cursor) < 48 else { return p }
-        let candidates = [CGPoint(x: cursor.x - 52, y: p.y), CGPoint(x: cursor.x + 52, y: p.y),
-                          CGPoint(x: p.x, y: cursor.y - 52), CGPoint(x: p.x, y: cursor.y + 52)]
-            .map { snap($0, in: b) }.filter { distance($0, cursor) >= 48 }
-        return candidates.min { distance($0, p) < distance($1, p) } ?? p
-    }
-
-    static func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat { hypot(a.x - b.x, a.y - b.y) }
-}
-
-@MainActor final class PhoneCursorFeedback: ObservableObject {
-    private var lastLegacyPoint: CGPoint?
-
-    func updateLegacy(_ point: CGPoint?, from network: NetworkManager, generation: UInt64) {
-        guard lastLegacyPoint != point else { return }
-        lastLegacyPoint = point
-        Self.publish(point, from: network, generation: generation)
-    }
-
-    static func publish(_ normalized: CGPoint?, from network: NetworkManager, generation: UInt64) {
-        var info: [String: Any] = ["generation": generation]
-        if let normalized { info["normalized"] = normalized }
-        NotificationCenter.default.post(name: .phoneCursorPosition, object: network, userInfo: info)
-    }
-}
-
-private extension Notification.Name {
-    // Surface coordinates are normalized to the video, including after local zoom.
-    // The publisher supplies the network manager as object and the keyboard generation.
-    static let phoneCursorPosition = Notification.Name("ScreenCasting.phone.cursorPosition")
-}
-
-@MainActor final class PhoneBubbleState: ObservableObject {
-    enum Contact: Hashable { case bubble, drag, sheet }
-    struct Attention: Equatable {
-        var paused = false
-        var poor = false
-        var reconnecting = false
-    }
-
-    @Published private(set) var faded = false
-    @Published private(set) var deadline: TimeInterval?
-    @Published var cursor: CGPoint?
-    private var contacts = Set<Contact>()
-    private let clock: () -> TimeInterval
-
-    init(clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
-        self.clock = clock
-    }
-
-    func wake() {
-        if faded { faded = false }
-        deadline = contacts.isEmpty ? clock() + 2.5 : nil
-    }
-
-    func setContact(_ contact: Contact, down: Bool) {
-        if down {
-            guard contacts.insert(contact).inserted else { return }
+    init(size: CGSize, landscape: Bool, video: CGSize, keyboardInset: CGFloat, collapsed: Bool) {
+        let width = max(0, size.width)
+        let height = max(0, size.height - keyboardInset)
+        let thickness: CGFloat = landscape && collapsed ? 44 : 52
+        let area: CGRect
+        if landscape {
+            let reserved = min(width, thickness)
+            rail = CGRect(x: width - reserved, y: 0, width: reserved, height: height)
+            area = CGRect(x: 0, y: 0, width: rail.minX, height: height)
         } else {
-            guard contacts.remove(contact) != nil else { return }
+            let reserved = min(height, thickness)
+            rail = CGRect(x: 0, y: height - reserved, width: width, height: reserved)
+            area = CGRect(x: 0, y: 0, width: width, height: rail.minY)
         }
-        wake()
-    }
-
-    func sheetChanged() {
-        contacts.remove(.sheet)
-        wake()
-    }
-
-    func attentionChanged(from old: Attention, to new: Attention) {
-        if (new.paused && !old.paused) || (new.poor && !old.poor) || (new.reconnecting && !old.reconnecting) {
-            wake()
+        guard let fit = VideoContentViewport.aspectFit(containerSize: area.size, videoSize: video) else {
+            picture = area
+            return
         }
+        let rect = fit.contentRect(in: area)
+        // Preserve the original desktop center whenever its right margin holds the controls.
+        picture = CGRect(x: min((width - rect.width) / 2, area.maxX - rect.width),
+                         y: rect.minY, width: rect.width, height: rect.height)
     }
 
-    func expireIfIdle() {
-        guard let deadline, clock() >= deadline else { return }
-        faded = true
-        self.deadline = nil
-    }
-
-    func opacity(voiceOver: Bool, reduceTransparency: Bool) -> Double {
-        faded ? (voiceOver || reduceTransparency ? 0.70 : 0.28) : 1
+    static func screenReason(_ tiles: [ScreenPickerTile]) -> String? {
+        if tiles.isEmpty { return "Monitor list unavailable." }
+        if tiles.count == 1 { return "Only one screen is available." }
+        return tiles.contains(where: { $0.canSelect }) ? nil : "Screen selection is unavailable."
     }
 }
 
-// A bounded native button leaves the surrounding video available for trackpad gestures.
-@MainActor final class PhoneBubbleTouchButton: UIButton {
-    var contact: ((Bool) -> Void)?
-    var drag: ((CGPoint, UIGestureRecognizer.State) -> Void)?
-    var open: (() -> Void)?
+@MainActor final class PhoneRailKeyboard: ObservableObject {
+    @Published private(set) var requested = false
+    weak var surface: ConnectedPresentationContainer?
 
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        accessibilityLabel = "Session controls"
-        accessibilityHint = "Opens keyboard, pointer, connection and disconnect controls."
-        addTarget(self, action: #selector(press), for: .touchDown)
-        addTarget(self, action: #selector(releasePress), for: [.touchUpInside, .touchUpOutside, .touchCancel])
-        addTarget(self, action: #selector(activate), for: .primaryActionTriggered)
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(PhoneBubbleTouchButton.pan(_:)))
-        pan.maximumNumberOfTouches = 1
-        pan.delaysTouchesBegan = false
-        addGestureRecognizer(pan)
+    func toggle() {
+        if requested { dismiss() }
+        else { requested = true }
     }
 
-    required init?(coder: NSCoder) { return nil }
-
-    override var intrinsicContentSize: CGSize { CGSize(width: 44, height: 44) }
-
-    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
-        bounds.contains(point)
-    }
-
-    @objc private func press() { contact?(true) }
-    @objc private func releasePress() { contact?(false) }
-    @objc private func activate() { open?() }
-
-    @objc private func pan(_ sender: UIPanGestureRecognizer) {
-        drag?(sender.translation(in: window), sender.state)
-    }
-}
-
-@MainActor private struct PhoneBubbleButton: UIViewRepresentable {
-    let contact: (Bool) -> Void
-    let drag: (CGPoint, UIGestureRecognizer.State) -> Void
-    let open: () -> Void
-
-    func makeUIView(context: Context) -> PhoneBubbleTouchButton { PhoneBubbleTouchButton(frame: .zero) }
-
-    func updateUIView(_ button: PhoneBubbleTouchButton, context: Context) {
-        button.contact = contact
-        button.drag = drag
-        button.open = open
-    }
-}
-
-@MainActor private struct PhoneSessionBubble: View {
-    let viewport: VideoContentViewport?
-    let network: NetworkManager
-    let generation: UInt64
-    @EnvironmentObject private var bubble: PhoneBubbleState
-    let open: () -> Void
-    @AppStorage("ScreenCasting.phone.bubbleX") private var fractionX = 1.0
-    @AppStorage("ScreenCasting.phone.bubbleY") private var fractionY = 0.72
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @State private var dragOrigin: CGPoint?
-    @State private var dragging: CGPoint?
-
-    var body: some View {
-        GeometryReader { geo in
-            let size = geo.size
-            let b = CGRect(x: min(26, size.width / 2), y: min(26, size.height / 2),
-                           width: max(0, size.width - 52), height: max(0, size.height - 52))
-            let stored = PhoneBubblePlacement.snap(CGPoint(x: b.minX + CGFloat(fractionX) * b.width,
-                                                           y: b.minY + CGFloat(fractionY) * b.height), in: b)
-            let insets = geo.safeAreaInsets
-            let full = CGRect(x: -insets.leading, y: -insets.top, width: size.width + insets.leading + insets.trailing,
-                              height: size.height + insets.top + insets.bottom)
-            let rect = viewport?.contentRect(in: full) ?? full
-            let pointer = PhoneBubblePlacement.project(bubble.cursor, into: rect)
-            let resting = rest(stored, bounds: b, video: rect, pointer: pointer)
-            let position = PhoneBubblePlacement.avoiding(dragging ?? resting, cursor: pointer, in: b)
-            if let pointer, network.cursorOwnershipState == .clientActive, !network.remoteSecureDesktopCovered {
-                Image(systemName: "cursorarrow")
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(.white)
-                    .shadow(color: .black, radius: 1)
-                    .position(x: pointer.x + 6, y: pointer.y + 8)
-                    .allowsHitTesting(false).accessibilityHidden(true)
-            }
-            PhoneBubbleButton(contact: { bubble.setContact(.bubble, down: $0) }, drag: { delta, phase in
-                move(by: delta, phase: phase, from: position, in: b)
-            }, open: {
-                bubble.wake()
-                open()
-            })
-            .frame(width: 44, height: 44)
-            .background { artwork.allowsHitTesting(false).accessibilityHidden(true) }
-            .position(position)
-        }
-        .onAppear { bubble.wake() }
-        .onDisappear {
-            bubble.setContact(.bubble, down: false)
-            bubble.setContact(.drag, down: false)
-            dragOrigin = nil
-            dragging = nil
-        }
-        .task(id: bubble.deadline) {
-            guard let deadline = bubble.deadline else { return }
-            let remaining = max(0, deadline - ProcessInfo.processInfo.systemUptime)
-            do { try await Task.sleep(nanoseconds: UInt64((remaining * 1_000_000_000).rounded(.up))) }
-            catch { return }
-            bubble.expireIfIdle()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .phoneCursorPosition, object: network)) { event in
-            guard (event.userInfo?["generation"] as? UInt64) == generation else { return }
-            bubble.cursor = event.userInfo?["normalized"] as? CGPoint
-        }
-    }
-
-    private var artwork: some View {
-        let size: CGFloat = bubble.faded && !reduceMotion ? 32 : 44
-        return Image(systemName: "ellipsis.circle")
-            .font(.system(size: 22, weight: .semibold))
-            .frame(width: size, height: size)
-            .background {
-                if reduceTransparency { Circle().fill(Color(uiColor: .systemBackground)) }
-                else { Circle().fill(.regularMaterial) }
-            }
-            .opacity(bubble.opacity(voiceOver: voiceOver, reduceTransparency: reduceTransparency))
-            .overlay {
-                ZStack {
-                    Circle().strokeBorder(.black, lineWidth: 2)
-                    Circle().inset(by: 1).strokeBorder(.white, lineWidth: 1)
-                }.opacity(bubble.faded ? 0.7 : 1)
-            }
-            .animation(.easeInOut(duration: 0.2), value: bubble.faded)
-    }
-
-    private func move(by delta: CGPoint, phase: UIGestureRecognizer.State, from position: CGPoint, in bounds: CGRect) {
-        if phase == .began {
-            dragOrigin = position
-            bubble.setContact(.drag, down: true)
-        }
-        guard let start = dragOrigin else { return }
-        let point = PhoneBubblePlacement.clamp(CGPoint(x: start.x + delta.x, y: start.y + delta.y), in: bounds)
-        switch phase {
-        case .began, .changed: dragging = point
-        case .ended, .cancelled, .failed:
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.16)) {
-                if phase == .ended {
-                    let end = PhoneBubblePlacement.snap(point, in: bounds)
-                    fractionX = Double((end.x - bounds.minX) / max(1, bounds.width))
-                    fractionY = Double((end.y - bounds.minY) / max(1, bounds.height))
-                }
-                dragOrigin = nil
-                dragging = nil
-            }
-            bubble.setContact(.drag, down: false)
-        default: break
-        }
-    }
-
-    // A host-composited cursor has no separate position. Prefer a letterbox margin when available.
-    private func rest(_ saved: CGPoint, bounds b: CGRect, video: CGRect, pointer: CGPoint?) -> CGPoint {
-        guard pointer == nil else { return saved }
-        let occupied = video.insetBy(dx: -22, dy: -22)
-        guard occupied.contains(saved) else { return saved }
-        let edges = [CGPoint(x: b.minX, y: saved.y), CGPoint(x: b.maxX, y: saved.y),
-                     CGPoint(x: saved.x, y: b.minY), CGPoint(x: saved.x, y: b.maxY)]
-        return edges.filter { !occupied.contains($0) }.min {
-            PhoneBubblePlacement.distance($0, saved) < PhoneBubblePlacement.distance($1, saved)
-        } ?? saved
+    func dismiss() {
+        guard requested else { return }
+        requested = false
+        surface?.touchView.inputSession?.releaseAll()
+        surface?.cancelPanelKeyboardRequest()
+        if surface?.keyboardMode == .softwareOpen { surface?.applyRemoteKeyboardMode(.softwareAvailable) }
     }
 }
 
@@ -2005,13 +1781,14 @@ private extension Notification.Name {
     let input: IPadInputSession
     let active: Bool
     let revision: UInt64
+    let keyboard: PhoneRailKeyboard
 
     func makeUIViewController(context: Context) -> Controller {
         Controller(rootView: Desktop(surface: surface))
     }
 
     func updateUIViewController(_ controller: Controller, context: Context) {
-        controller.configure(input: input, active: active, revision: revision)
+        controller.configure(input: input, active: active, revision: revision, keyboard: keyboard)
         controller.rootView = Desktop(surface: surface)
     }
 
@@ -2032,7 +1809,25 @@ private extension Notification.Name {
             return recognizer
         }()
 
-        func configure(input: IPadInputSession, active: Bool, revision: UInt64) {
+        private weak var keyboard: PhoneRailKeyboard?
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            NotificationCenter.default.addObserver(self, selector: #selector(nativeKeyboardWillHide(_:)),
+                                                   name: UIResponder.keyboardWillHideNotification, object: nil)
+        }
+
+        @objc private func nativeKeyboardWillHide(_ note: Notification) {
+            guard keyboard?.requested == true, let surface = container,
+                  surface.keyboardMode == .softwareOpen, let window = surface.window else { return }
+            if let screen = note.object as? UIScreen, screen !== window.screen { return }
+            // Retire the phone request before the shared responder considers post-hide recovery.
+            keyboard?.dismiss()
+        }
+
+        func configure(input: IPadInputSession, active: Bool, revision: UInt64, keyboard: PhoneRailKeyboard) {
+            self.keyboard = keyboard
+            keyboard.surface = container
             if self.revision != revision || !active { endDrag() }
             self.input = input
             self.active = active
@@ -2046,6 +1841,7 @@ private extension Notification.Name {
             guard let surface = presentation(in: view) else { return }
             endDrag()
             container = surface
+            keyboard?.surface = surface
             surface.keyboardButton.removeFromSuperview()
             surface.touchView.addGestureRecognizer(hold)
         }
@@ -2095,36 +1891,44 @@ enum PhonePanelSection: String, CaseIterable {
     let host: String
     let foreground: Bool
     @StateObject private var input = IPadInputSession.phoneRemote()
-    @StateObject private var cursorFeedback = PhoneCursorFeedback()
-    // Only the bubble observes cursor and fade updates; the video surface stays independent.
-    @State private var bubble = PhoneBubbleState()
-    @GestureState private var sheetTouching = false
-    @State private var sheetDetent: PresentationDetent = .medium
+    @StateObject private var keyboard = PhoneRailKeyboard()
+    @StateObject private var typingViewport = LocalViewportControls()
+    @StateObject private var stream: StreamManager
+    @State private var collapsed = false
+    @State private var showQuality = false
+    @State private var confirmDisconnect = false
+    let destination: String
+
+    init(network: NetworkManager, host: String, destination: String, foreground: Bool) {
+        self.network = network
+        self.host = host
+        self.destination = destination
+        self.foreground = foreground
+        _stream = StateObject(wrappedValue: StreamManager(networkManager: network))
+    }
+
     @StateObject private var remote = RemoteSessionInputState()
     @StateObject private var viewport = LocalViewportControls()
     @State private var panel = false
-    @State private var keys = false
     @State private var frameGeneration: UInt64?
     @State private var afterPanel: PanelAction?
     @State private var guide = false
     @AppStorage("ScreenCasting.phone.trackpadGuideSeen.v1") private var offeredGuide = false
     @AppStorage("ScreenCasting.phone.hideTrackpadGuide") private var hideGuide = false
     @AppStorage(RemoteSecureDesktopState.preferenceKey) private var secureAllowed = false
-    @State private var contentViewport: VideoContentViewport?
     @State private var actionRevision: UInt64?
     private enum PanelAction { case keyboard, rightClick, middleClick }
     @State private var keyboardSpace = SessionKeyboardSpace()
-    @State private var specialKeysRequest = 0
     @State private var command: PCAction?
 
     private enum PCAction: String { case lock = "Lock PC", restart = "Restart PC", disconnect = "Disconnect" }
 
     private var configuration: RemoteSessionInputConfiguration {
         .init(remote: network.isRemoteControlSession, connected: network.connectionState == .streaming,
-              active: foreground && !panel && !guide && !viewport.isZoomMode, generation: network.remoteKeyboardGeneration,
+              active: foreground && !panel && !guide && (keyboard.requested || !viewport.isZoomMode), generation: network.remoteKeyboardGeneration,
               features: network.remoteInputFeatures, context: network.remoteInputContext,
               ready: network.remoteInputReady, revision: network.remoteInputRevision,
-              monitorSelectionWhilePaused: foreground && (panel || guide))
+              monitorSelectionWhilePaused: foreground && (panel || guide || viewport.isZoomMode))
     }
 
     private var inputReady: Bool {
@@ -2150,70 +1954,80 @@ enum PhonePanelSection: String, CaseIterable {
             secureAllowed: secureAllowed, sas: network.remoteSecureDesktopCanSas)
     }
 
-    @ViewBuilder private var sessionSurface: some View {
-        let generation = configuration.generation
-        ZStack(alignment: .bottom) {
-            Color.black.ignoresSafeArea()
-            PhoneVideoSurface(surface: ConnectedPresentationSurface(networkManager: network, pencilInteractionsEnabled: false,
-                directTouchAllowed: false, localZoomEnabled: true, viewportControls: viewport,
-                remoteKeyboardActive: inputReady, sessionInputActive: inputReady,
-                onKeyboardInput: network.sendKeyboardInput, onTextCommit: network.sendTextCommit,
-                onFrameRendered: {
-                    guard foreground, generation == network.remoteKeyboardGeneration else { return }
-                    if frameGeneration != generation { frameGeneration = generation }
-                    let legacy = network.remoteInputFeatures & 2 == 0 && network.permitsLegacyVirtualInput
-                    cursorFeedback.updateLegacy(legacy ? input.accessibleLegacyPoint : nil, from: network, generation: generation)
-                },
-                onContentViewportChanged: { contentViewport = $0 },
-                onPointerInput: network.sendPointerInput, onOpenSettings: openPanel)
-                .remoteSessionInput(remote)
-                .iPadInputSession(input), input: input, active: inputReady, revision: network.remoteInputRevision)
-                .ignoresSafeArea()
-                .overlay { SecureDesktopCover(covered: network.remoteSecureDesktopCovered) }
-                .allowsHitTesting(foreground && !panel && (inputReady || viewport.isZoomMode))
-            PhoneSessionBubble(viewport: contentViewport, network: network, generation: generation, open: openPanel)
-                .environmentObject(bubble)
-            if paused {
-                VStack {
-                    VStack(spacing: 2) {
-                        Label("Control paused by the PC", systemImage: "eye").font(.headline)
-                        Text("View only").font(.subheadline)
-                    }.padding(10).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-                        .accessibilityElement(children: .combine)
-                    Spacer()
-                }.allowsHitTesting(false)
-            }
-            if keys {
-                SessionInputBar(onClose: { keys = false; input.releaseAll() },
-                                specialKeysRequest: specialKeysRequest, secure: network.secureSoftwareRoute != .committed)
-                    .frame(maxHeight: keyboardSpace.available.isFinite ? keyboardSpace.available : nil)
-                    .environmentObject(input)
-                    .padding(.bottom, keyboardSpace.bottom)
-            }
+    private var sourceSize: CGSize {
+        if let context = network.remoteInputContext, context.width > 0, context.height > 0 {
+            return CGSize(width: CGFloat(context.width), height: CGFloat(context.height))
         }
+        let state = network.remoteMonitorState
+        if let entry = state.catalogue?.entries.first(where: { $0.id == state.displayCurrentId }) {
+            return CGSize(width: CGFloat(entry.width), height: CGFloat(entry.height))
+        }
+        return network.adaptiveDesktopSize ?? .zero
+    }
+
+    private var sessionSurface: some View {
+        GeometryReader { proxy in
+            let landscape = proxy.size.width > proxy.size.height
+            let layout = PhoneRailLayout(size: proxy.size, landscape: landscape, video: sourceSize,
+                                         keyboardInset: keyboardSpace.bottom, collapsed: collapsed)
+            ZStack(alignment: .topLeading) {
+                videoSurface
+                    .overlay { SecureDesktopCover(covered: network.remoteSecureDesktopCovered) }
+                    .overlay(alignment: .top) {
+                        if paused {
+                            Label("Control paused by the PC", systemImage: "eye")
+                                .font(.subheadline).padding(6).background(.regularMaterial)
+                                .accessibilityValue("View only").allowsHitTesting(false)
+                        }
+                    }
+                    .frame(width: layout.picture.width, height: layout.picture.height)
+                    .clipped()
+                    .position(x: layout.picture.midX, y: layout.picture.midY)
+                controls(landscape: landscape, length: landscape ? layout.rail.height : layout.rail.width)
+                    .frame(width: layout.rail.width, height: layout.rail.height)
+                    .background {
+                        if !landscape || !collapsed {
+                            RoundedRectangle(cornerRadius: 12).fill(.thinMaterial)
+                        }
+                    }
+                    .position(x: layout.rail.midX, y: layout.rail.midY)
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+        }
+        .background(Color.black.ignoresSafeArea())
+    }
+
+    private var videoSurface: some View {
+        let generation = configuration.generation
+        return PhoneVideoSurface(surface: ConnectedPresentationSurface(networkManager: network, pencilInteractionsEnabled: false,
+            directTouchAllowed: false, localZoomEnabled: true, viewportControls: keyboard.requested ? typingViewport : viewport,
+            remoteKeyboardActive: inputReady, sessionInputActive: inputReady,
+            onKeyboardInput: network.sendKeyboardInput, onTextCommit: network.sendTextCommit,
+            onFrameRendered: {
+                guard foreground, generation == network.remoteKeyboardGeneration else { return }
+                stream.registerFrameRendered()
+                if frameGeneration != generation { frameGeneration = generation }
+            },
+            onPointerInput: network.sendPointerInput, onOpenSettings: openPanel)
+            .remoteSessionInput(remote)
+            .iPadInputSession(input), input: input, active: inputReady, revision: network.remoteInputRevision, keyboard: keyboard)
+            .allowsHitTesting(foreground && !panel && (inputReady || viewport.isZoomMode))
     }
 
     var body: some View {
         sessionSurface
             .background(SessionKeyboardFrameReader(space: $keyboardSpace).allowsHitTesting(false))
-            .onReceive(NotificationCenter.default.publisher(for: .showSessionSpecialKeys, object: input)) { _ in
-                guard inputReady else { return }
-                specialKeysRequest += 1
-                keys = true
+            .ignoresSafeArea(.keyboard)
+            .onChange(of: keyboard.requested) { _, requested in
+                guard requested, inputReady else { return }
+                input.bind(network, active: true)
+                input.showSoftwareKeyboard()
+            }
+            .onChange(of: pcIdentity, initial: true) { _, pc in
+                collapsed = PhonePCPreferences.railCollapsed(for: pc)
             }
             .sheet(isPresented: $panel, onDismiss: performPanelAction) {
-                sessionPanel.presentationDetents([.medium, .large], selection: $sheetDetent).modifier(PhonePrivacyCover())
-                    .simultaneousGesture(DragGesture(minimumDistance: 0).updating($sheetTouching) { _, down, _ in
-                        down = true
-                    })
-            }
-            .onChange(of: sheetDetent) { _, _ in bubble.wake() }
-            .onChange(of: sheetTouching) { _, down in bubble.setContact(.sheet, down: down) }
-            .onChange(of: panel) { _, _ in bubble.sheetChanged() }
-            .onChange(of: PhoneBubbleState.Attention(paused: paused,
-                poor: SettingsCopy.latency(network.lastFrameReceiveDurationMs).level == .slow,
-                reconnecting: network.autoReconnectAttempt > 0)) { old, new in
-                bubble.attentionChanged(from: old, to: new)
+                sessionPanel.presentationDetents([.medium, .large]).modifier(PhonePrivacyCover())
             }
             .sheet(isPresented: $guide) {
                 PhoneGestureGuide {
@@ -2224,13 +2038,17 @@ enum PhonePanelSection: String, CaseIterable {
                 }.presentationDetents([.large]).modifier(PhonePrivacyCover())
             }
             .onChange(of: inputReady, initial: true) { _, ready in
+                if !ready { keyboard.dismiss() }
                 if ready && !offeredGuide && !hideGuide {
                     offeredGuide = true
                     guide = true
                 }
             }
             .onChange(of: configuration, initial: true) { old, new in
-                if new.requiresRetirement(comparedTo: old) { input.releaseAll() }
+                if new.requiresRetirement(comparedTo: old) {
+                    keyboard.dismiss()
+                    input.releaseAll()
+                }
                 remote.bind(network)
                 remote.configure(new)
             }
@@ -2239,21 +2057,169 @@ enum PhonePanelSection: String, CaseIterable {
                     frameGeneration = nil
                     afterPanel = nil
                     guide = false
+                    showQuality = false
+                    confirmDisconnect = false
                     actionRevision = nil
                     panel = false
-                    keys = false
+                    keyboard.dismiss()
                     command = nil
                     input.releaseAll()
                     remote.suspend(reason: 0)
                 }
             }
-            .onDisappear { input.releaseAll(); remote.suspend(reason: 2) }
+            .onDisappear {
+                keyboard.dismiss()
+                input.releaseAll()
+                remote.suspend(reason: 2)
+            }
+    }
+
+    private var pcIdentity: String { network.hostFingerprint ?? destination }
+
+    private var screenPicker: ScreenPickerSnapshot {
+        let state = network.remoteMonitorState
+        let enabled = state.isSourceRecovery ? remote.monitorControlAvailable : remote.monitorSelectionEnabled
+        return .make(remote: state, inputReady: network.remoteInputReady, controlEnabled: enabled)
+    }
+
+    private func icon(_ symbol: String, _ title: String) -> some View {
+        Image(systemName: symbol)
+            .font(.body.weight(.medium))
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+            .accessibilityLabel(title)
+    }
+
+    @ViewBuilder private func controls(landscape: Bool, length: CGFloat) -> some View {
+        if landscape && collapsed {
+            Button { setCollapsed(false) } label: {
+                Image(systemName: "chevron.left")
+                    .font(.caption.weight(.semibold))
+                    .frame(width: 18, height: 52)
+                    .background(.thinMaterial, in: Capsule())
+                    .frame(width: 44, height: 52)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Show session controls")
+        } else {
+            let stack = landscape ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+            ScrollView(landscape ? .vertical : .horizontal) {
+                stack {
+                    if landscape {
+                        Button { setCollapsed(true) } label: {
+                            VStack(spacing: 0) {
+                                connectionStatus
+                                Image(systemName: "chevron.right").font(.caption2)
+                            }.frame(minWidth: 44, minHeight: 44)
+                        }
+                        .accessibilityLabel("Collapse session controls")
+                        .accessibilityValue(connectionWord)
+                    } else { connectionStatus }
+                    Button {
+                        if keyboard.requested {
+                            keyboard.dismiss()
+                        } else if actions.keyboard { keyboard.toggle() }
+                    } label: {
+                        icon("keyboard", "Keyboard")
+                            .background(keyboard.requested ? Color.accentColor.opacity(0.25) : .clear,
+                                        in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .disabled(!actions.keyboard && !keyboard.requested)
+                    .accessibilityValue(keyboard.requested ? "On" : "Off")
+                    .accessibilityAddTraits(keyboard.requested ? .isSelected : [])
+                    screenMenu
+                    Button { showQuality = true } label: { icon("slider.horizontal.3", "Quality") }
+                        .popover(isPresented: $showQuality) {
+                            PhoneRailQuality(network: network, stream: stream)
+                                .presentationCompactAdaptation(.popover)
+                        }
+                    Button {
+                        viewport.isZoomMode = false
+                        perform(.rightClick)
+                    } label: { icon("computermouse", "Right click") }
+                    .disabled(!actions.pointer)
+                    Spacer(minLength: 0)
+                    Button(action: openPanel) { icon("gearshape", "Settings") }
+                    Button(role: .destructive) { confirmDisconnect = true } label: {
+                        icon("power", "Disconnect").foregroundStyle(.red)
+                    }
+                    .confirmationDialog("Disconnect from this PC?", isPresented: $confirmDisconnect,
+                                        titleVisibility: .visible) {
+                        Button("Disconnect", role: .destructive) { if foreground { network.stop() } }
+                        Button("Cancel", role: .cancel) {}
+                    }
+                }
+                .frame(minWidth: landscape ? nil : length, minHeight: landscape ? length : nil)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func setCollapsed(_ value: Bool) {
+        collapsed = value
+        PhonePCPreferences.setRailCollapsed(value, for: pcIdentity)
+    }
+
+    private var connectionWord: String {
+        switch SettingsCopy.latency(network.lastFrameReceiveDurationMs).level {
+        case .none: "Waiting"
+        case .good: "Good"
+        case .fair, .slow: "Weak"
+        }
+    }
+
+    private var connectionStatus: some View {
+        let level = SettingsCopy.latency(network.lastFrameReceiveDurationMs).level
+        let color: Color = level == .none ? .secondary : level == .good ? .green : .orange
+        return VStack(spacing: 2) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(connectionWord).font(.caption2)
+        }
+        .frame(minWidth: 44, minHeight: 36)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Connection quality")
+        .accessibilityValue(connectionWord)
+    }
+
+    private var screenMenu: some View {
+        let catalogue = network.remoteMonitorState.catalogue
+        let picker = screenPicker
+        let reason = PhoneRailLayout.screenReason(picker.tiles)
+        return Menu {
+            ForEach(picker.tiles) { tile in
+                Button {
+                    selectMonitor(tile, from: catalogue)
+                } label: {
+                    if tile.status == .showing { Label(tile.label, systemImage: "checkmark") }
+                    else { Text(tile.label) }
+                }.disabled(!tile.canSelect)
+            }
+        } label: {
+            VStack(spacing: 0) {
+                Image(systemName: "display.2").font(.body)
+                if picker.tiles.count == 1 { Text("1 screen").font(.caption2) }
+            }
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .disabled(reason != nil)
+        .accessibilityLabel("Switch screen")
+        .accessibilityValue(reason ?? picker.currentLabel ?? "Choose a screen")
+    }
+
+    private func selectMonitor(_ tile: ScreenPickerTile, from catalogue: RemoteMonitorCatalogueCommand?) {
+        guard foreground, let catalogue, catalogue == network.remoteMonitorState.catalogue,
+              screenPicker.tiles.contains(where: { $0.id == tile.id && $0.canSelect }) else { return }
+        input.releaseAll()
+        network.requestRemoteMonitor(tile.id, catalogue: catalogue)
     }
 
     private func openPanel() {
         guard foreground, !guide else { return }
         input.releaseAll()
-        keys = false
+        keyboard.dismiss()
         panel = true
     }
 
@@ -2266,15 +2232,17 @@ enum PhonePanelSection: String, CaseIterable {
 
     private func performPanelAction() {
         defer { afterPanel = nil; actionRevision = nil; command = nil }
-        guard let action = afterPanel, inputReady, actionRevision == network.remoteInputRevision,
-              network.acceptsFocusInput(network.focusInputTicket) else { return }
+        guard let action = afterPanel, actionRevision == network.remoteInputRevision else { return }
+        perform(action)
+    }
+
+    private func perform(_ action: PanelAction) {
+        guard inputReady, network.acceptsFocusInput(network.focusInputTicket) else { return }
         input.bind(network, active: true)
         switch action {
         case .keyboard:
             guard actions.keyboard else { return }
-            specialKeysRequest = 0
-            keys = true
-            input.showSoftwareKeyboard()
+            keyboard.toggle()
         case .rightClick, .middleClick:
             guard input.canPoint else { return }
             if network.remoteInputFeatures & 2 != 0 {
@@ -2296,17 +2264,12 @@ enum PhonePanelSection: String, CaseIterable {
     private var monitorSection: some View {
         Section(PhonePanelSection.monitors.rawValue) {
             let state = network.remoteMonitorState
-            let enabled = state.isSourceRecovery ? remote.monitorControlAvailable : remote.monitorSelectionEnabled
-            let picker = ScreenPickerSnapshot.make(remote: state, inputReady: network.remoteInputReady,
-                                                   controlEnabled: enabled)
-            ForEach(picker.tiles) { tile in
+            ForEach(screenPicker.tiles) { tile in
                 Button {
-                    guard foreground, tile.canSelect, enabled, let catalogue = state.catalogue else { return }
-                    input.releaseAll()
-                    network.requestRemoteMonitor(tile.id, catalogue: catalogue)
+                    selectMonitor(tile, from: state.catalogue)
                 } label: {
                     LabeledContent(tile.label, value: tile.status == .showing ? "Showing" : "")
-                }.disabled(!tile.canSelect || !enabled)
+                }.disabled(!tile.canSelect)
             }
             if let message = state.statusMessage { Text(message) }
             else if picker.tiles.isEmpty { Text("Monitor list unavailable.") }
@@ -2397,5 +2360,61 @@ enum PhonePanelSection: String, CaseIterable {
                     Button("Cancel", role: .cancel) {}
                 }
         }
+    }
+}
+
+@MainActor private struct PhoneRailQuality: View {
+    @ObservedObject var network: NetworkManager
+    @ObservedObject var stream: StreamManager
+    @State private var bitrate: Double = 20
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Quality").font(.headline)
+                Toggle("Automatic quality", isOn: Binding(get: { network.autoQualityEnabled },
+                                                          set: { network.setAutoQualityEnabled($0) }))
+                    .frame(minHeight: 44)
+                    .disabled(!network.adaptiveQualityAvailable)
+                if !network.adaptiveQualityAvailable {
+                    Text(network.adaptiveQualityUnavailableReason).font(.footnote)
+                }
+                if !network.autoQualityEnabled {
+                    LabeledContent("Bitrate", value: String(format: "%.0f Mbps", bitrate))
+                    Slider(value: $bitrate, in: 3...100, step: 1) {
+                        Text("Bitrate")
+                    } onEditingChanged: { editing in
+                        if !editing { PhoneRailQualityChoice.setManual(bitrate, on: network) }
+                    }
+                    .frame(minHeight: 44)
+                    .accessibilityValue(String(format: "%.0f megabits per second", bitrate))
+                }
+                Divider()
+                LabeledContent("Rendered", value: String(format: "%.0f FPS", stream.currentFPS))
+                LabeledContent("Bitrate in use", value: String(format: "%.1f Mbps", network.effectiveBitrateMbps))
+            }.padding()
+        }
+        .frame(width: 280)
+        .frame(idealHeight: 240, maxHeight: 320)
+        .onReceive(network.$desiredBitrateMbps) { bitrate = $0 }
+    }
+}
+
+@MainActor enum PhoneRailQualityChoice {
+    static func setManual(_ bitrate: Double, on network: NetworkManager) {
+        network.setDesiredStreamSettings(bitrateMbps: bitrate, audioEnabled: network.desiredAudioEnabled,
+                                         adaptiveBitrateEnabled: network.desiredAdaptiveBitrateEnabled)
+    }
+}
+
+extension PhonePCPreferences {
+    private static func railKey(_ pc: String) -> String { "ScreenCasting.phone.railCollapsed.v1." + pc }
+
+    static func railCollapsed(for pc: String, defaults: UserDefaults = .standard) -> Bool {
+        !pc.isEmpty && defaults.bool(forKey: railKey(pc))
+    }
+
+    static func setRailCollapsed(_ value: Bool, for pc: String, defaults: UserDefaults = .standard) {
+        if !pc.isEmpty { defaults.set(value, forKey: railKey(pc)) }
     }
 }

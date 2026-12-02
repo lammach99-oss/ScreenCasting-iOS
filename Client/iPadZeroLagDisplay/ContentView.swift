@@ -1557,7 +1557,7 @@ struct SecureDesktopCover: View {
     var body: some View {
         ZStack {
             if network.connectionState == .streaming {
-                PhoneSessionView(network: network, host: displayName, foreground: confirmedActive && phase == .active)
+                PhoneSessionView(network: network, host: displayName, destination: destination, foreground: confirmedActive && phase == .active)
                     .id(network.remoteKeyboardGeneration)
             } else {
                 connectScreen

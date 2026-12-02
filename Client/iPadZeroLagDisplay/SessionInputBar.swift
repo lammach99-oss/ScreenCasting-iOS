@@ -38,38 +38,71 @@ extension RemoteMouseControls {
     let onMore: () -> Void
     static let layoutNotice = "Types with a US keyboard layout. Check Caps Lock on the PC."
 
-    static func modifiers(secure: Bool) -> [IPadModifier] { secure ? [] : [.control, .alt, .win] }
+    static func modifiers(secure: Bool, phone: Bool = false) -> [IPadModifier] {
+        if secure { return [] }
+        return phone ? [.control, .alt, .shift, .win] : [.control, .alt, .win]
+    }
+
+    static var isPhone: Bool { UIDevice.current.userInterfaceIdiom == .phone }
+
+    static func height(secure: Bool) -> CGFloat { secure && !isPhone ? 90 : 44 }
 
     var body: some View {
         VStack(spacing: 0) {
-            if secure { Text(Self.layoutNotice).font(.footnote).multilineTextAlignment(.center) }
-            ScrollView(.horizontal) {
-                HStack(spacing: 2) {
-                    keys(["Esc", "Tab"])
-                    ForEach(Self.modifiers(secure: secure), id: \.self) { modifier in
-                        let state = session.modifierState(modifier)
-                        Button {
-                            session.clearTextHistory?()
-                            session.setModifier(modifier, session.modifierState(modifier) == .off ? .oneShot : .off)
-                        } label: {
-                            Text(SessionModifierButton.title(for: modifier))
-                                .fontWeight(state == .off ? .regular : .bold)
-                                .frame(minWidth: 44, minHeight: 44)
-                                .background(state == .off ? Color.clear : Color.accentColor.opacity(0.25),
-                                            in: RoundedRectangle(cornerRadius: 6))
+            if secure && !Self.isPhone { Text(Self.layoutNotice).font(.footnote).multilineTextAlignment(.center) }
+            HStack(spacing: 0) {
+                if Self.isPhone && secure { Text("US keys").font(.caption).accessibilityLabel(Self.layoutNotice) }
+                ScrollView(.horizontal) {
+                    HStack(spacing: 2) {
+                        keys(["Esc", "Tab"])
+                        ForEach(Self.modifiers(secure: secure, phone: Self.isPhone), id: \.self) { modifier in
+                            let state = session.modifierState(modifier)
+                            Button {
+                                session.clearTextHistory?()
+                                session.setModifier(modifier, SessionModifierButton.nextState(after: session.modifierState(modifier)))
+                            } label: {
+                                Text(SessionModifierButton.title(for: modifier))
+                                    .fontWeight(state == .off ? .regular : .bold)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .background(state == .off ? Color.clear : Color.accentColor.opacity(0.25),
+                                                in: RoundedRectangle(cornerRadius: 6))
+                            }
+                            .accessibilityValue(SessionModifierButton.value(for: state))
+                            .accessibilityAddTraits(state == .off ? [] : .isSelected)
                         }
-                        .accessibilityValue(SessionModifierButton.value(for: state))
-                        .accessibilityAddTraits(state == .off ? [] : .isSelected)
+                        keys(["Left", "Up", "Down", "Right"])
+                        if !Self.isPhone {
+                            Button(action: onMore) { moreLabel }
+                        }
                     }
-                    keys(["Left", "Up", "Down", "Right"])
-                    Button(action: onMore) { Image(systemName: "ellipsis").frame(width: 44, height: 44) }
-                    .accessibilityLabel("More special keys")
+                    .font(.subheadline.weight(.semibold))
+                    .buttonStyle(.plain)
                 }
-                .font(.subheadline.weight(.semibold))
-                .buttonStyle(.plain)
-                .disabled(!session.canType)
-            }
+                if Self.isPhone {
+                    Menu {
+                        Menu("Special keys") {
+                            ForEach(SessionSpecialKey.standard + SessionSpecialKey.functions) { key in
+                                Button(key.label) { session.tapKey(hidUsage: key.usage) }
+                            }
+                        }
+                        if !secure {
+                            Menu("Windows shortcuts") {
+                                ForEach(SessionWindowsShortcut.all) { shortcut in
+                                    Button(shortcut.label) {
+                                        session.tapWindowsShortcut(hidUsage: shortcut.usage, shift: shortcut.shift)
+                                    }
+                                }
+                            }
+                        }
+                    } label: { moreLabel }
+                }
+            }.disabled(!session.canType)
         }
+    }
+
+    private var moreLabel: some View {
+        Image(systemName: "ellipsis").frame(width: 44, height: 44)
+            .accessibilityLabel("More special keys")
     }
 
     private func keys(_ titles: [String]) -> some View {

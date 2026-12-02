@@ -2202,7 +2202,7 @@ final class RemoteSoftwareKeyboardTextView: UITextView, UITextViewDelegate, UISc
                 NotificationCenter.default.post(name: .showSessionSpecialKeys, object: session)
             })
             host.view.backgroundColor = .systemBackground
-            host.view.frame = CGRect(x: 0, y: 0, width: 320, height: secureEntry ? 90 : 44)
+            host.view.frame = CGRect(x: 0, y: 0, width: 320, height: SoftwareKeyboardAccessory.height(secure: secureEntry))
             host.view.autoresizingMask = [.flexibleWidth]
             accessoryHost = host
             inputAccessoryView = host.view

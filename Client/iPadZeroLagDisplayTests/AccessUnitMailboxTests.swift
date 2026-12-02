@@ -45,31 +45,24 @@ final class AccessUnitMailboxTests: XCTestCase {
         XCTAssertEqual(sent, 60)
     }
 
-    func testPhoneExpiredDeltaRequestsRecoveryOnlyForReferenceLoss() throws {
-        for (header, expected) in [(UInt8(0), 0), (UInt8(2), 1)] {
-            var now = 0.0, requests = 0
-            let mailbox = AccessUnitMailbox(clock: { now }, onRecoveryNeeded: { requests += 1 })
-            mailbox.beginSession(generation: 1)
-            let root = try XCTUnwrap(mailbox.publish(simpleUnit(1, idr: true)))
-            _ = mailbox.complete(root, succeeded: true)
-            let frame = AccessUnit(owner: AccessUnitOwner(data: Data([0,0,0,3,header,1,128])),
-                sequence: 2, sessionGeneration: 1, isIDR: false, receivedAt: now,
-                isLengthPrefixed: true, phoneCodec: .hevc)
-            let delta = try XCTUnwrap(mailbox.publish(frame))
-            now += 0.1
-            XCTAssertNotNil(mailbox.expireIfNeeded(delta))
-            XCTAssertEqual(requests, expected)
-            XCTAssertEqual(mailbox.waitingForIDR, expected != 0)
-            let successor = AccessUnit(owner: AccessUnitOwner(data: Data([2,1,128])),
-                sequence: 3, sessionGeneration: 1, isIDR: false, receivedAt: now, phoneCodec: .hevc)
-            let next = mailbox.publish(successor)
-            if expected == 0 {
-                XCTAssertEqual(mailbox.complete(try XCTUnwrap(next), succeeded: true).disposition, .deliver)
-            } else {
-                XCTAssertNil(next)
-            }
-            XCTAssertEqual(requests, expected)
+    func testPhoneExpiredSubmissionDropsDependentTail() throws {
+        var now = 0.0, requests = 0
+        let mailbox = AccessUnitMailbox(clock: { now }, onRecoveryNeeded: { requests += 1 })
+        mailbox.beginSession(generation: 1)
+        func unit(_ sequence: UInt32) -> AccessUnit {
+            AccessUnit(owner: AccessUnitOwner(data: Data([2,1,128])), sequence: sequence,
+                       sessionGeneration: 1, isIDR: sequence == 1, receivedAt: now, phoneCodec: .hevc)
         }
+        let root = try XCTUnwrap(mailbox.publish(unit(1)))
+        _ = mailbox.complete(root, succeeded: true)
+        let delta = try XCTUnwrap(mailbox.publish(unit(2)))
+        now = 0.24
+        XCTAssertNil(mailbox.publish(unit(3)))
+        now = 0.251
+        let expired = try XCTUnwrap(mailbox.expireIfNeeded(delta))
+        XCTAssertNil(expired.next)
+        XCTAssertEqual(requests, 1)
+        XCTAssertTrue(mailbox.waitingForIDR)
     }
 
     func testPhoneQueuedIDRRecoversFailedDecodeWithoutAnotherRequest() throws {
@@ -88,7 +81,7 @@ final class AccessUnitMailboxTests: XCTestCase {
         XCTAssertEqual(requests, 1)
     }
 
-    func testPhoneBurstEvictsNonReferenceAndKeepsReferenceOrder() throws {
+    func testPhoneBurstDecodesEveryFrameInReceiveOrder() throws {
         var dropped: [UInt32] = [], requests = 0
         let mailbox = AccessUnitMailbox(clock: { 0 }, onRecoveryNeeded: { requests += 1 },
             onDrop: { sequence, _, _ in dropped.append(sequence) })
@@ -101,17 +94,47 @@ final class AccessUnitMailboxTests: XCTestCase {
         let root = try XCTUnwrap(mailbox.publish(frame(1, header: 38)))
         for (sequence, header) in [(UInt32(2),UInt8(2)), (3,0), (4,2), (5,2)] {
             XCTAssertNil(mailbox.publish(frame(sequence, header: header)))
-            XCTAssertLessThanOrEqual(mailbox.retainedOwnerCount, 4)
+            XCTAssertLessThanOrEqual(mailbox.retainedOwnerCount, 5)
         }
+        var presentation = RenderFreshnessTracker()
+        presentation.beginSession(generation: 1)
         var next = mailbox.complete(root, succeeded: true).next
-        for sequence in [UInt32(2), 4, 5] {
+        var prior: UInt32?
+        for sequence in [UInt32(2), 3, 4, 5] {
             let ticket = try XCTUnwrap(next)
             XCTAssertEqual(ticket.unit.sequence, sequence)
-            next = mailbox.complete(ticket, succeeded: true).next
+            let completion = mailbox.complete(ticket, succeeded: true)
+            XCTAssertEqual(completion.disposition, .deliver)
+            XCTAssertEqual(presentation.offer(sequence, generation: 1), .accepted(replaced: prior))
+            prior = sequence
+            next = completion.next
         }
         XCTAssertNil(next)
-        XCTAssertEqual(dropped, [3])
+        XCTAssertTrue(dropped.isEmpty)
         XCTAssertEqual(requests, 0)
+    }
+
+    func testPhoneBacklogDiscardsTailAndRetriesRecoveryAt300ms() throws {
+        var now = 0.0, requests = 0
+        let mailbox = AccessUnitMailbox(clock: { now }, onRecoveryNeeded: { requests += 1 })
+        mailbox.beginSession(generation: 1)
+        func frame(_ seq: UInt32, root: Bool = false) -> AccessUnit {
+            AccessUnit(owner: AccessUnitOwner(data: Data([2,1,128])), sequence: seq,
+                       sessionGeneration: 1, isIDR: root, receivedAt: now, phoneCodec: .hevc)
+        }
+        let held = try XCTUnwrap(mailbox.publish(frame(1, root: true)))
+        for seq in UInt32(2)...17 { XCTAssertNil(mailbox.publish(frame(seq))) }
+        XCTAssertEqual(requests, 1)
+        XCTAssertNil(mailbox.complete(held, succeeded: true).next)
+        now = 0.299
+        XCTAssertNil(mailbox.publish(frame(18)))
+        XCTAssertEqual(requests, 1)
+        now = 0.300
+        XCTAssertNil(mailbox.publish(frame(19)))
+        XCTAssertEqual(requests, 2)
+        let root = try XCTUnwrap(mailbox.publish(frame(20, root: true)))
+        _ = mailbox.complete(root, succeeded: true)
+        XCTAssertNotNil(mailbox.publish(frame(21)))
     }
 
     func testPhoneMovementFlushesBeforeButtonsAndScroll() {
