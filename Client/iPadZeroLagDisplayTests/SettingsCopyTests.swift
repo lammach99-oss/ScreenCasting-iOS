@@ -23,4 +23,23 @@ final class SettingsCopyTests: XCTestCase {
         XCTAssertEqual(SettingsCopy.latency(0).word, "No data yet")
         XCTAssertEqual(SettingsCopy.latency(0).level, .none)
     }
+
+    /// Field 2026-12-03: frame receive time rounded to 0 ms, so the phone said "Waiting" on a good link.
+    func testPhoneConnectionFollowsRoundTrip() {
+        XCTAssertEqual(SettingsCopy.connection(rttMs: 0), .none)
+        XCTAssertEqual(SettingsCopy.connection(rttMs: 0.5), .good)
+        XCTAssertEqual(SettingsCopy.connection(rttMs: 12), .good)
+        XCTAssertEqual(SettingsCopy.connection(rttMs: 80), .fair)
+        XCTAssertEqual(SettingsCopy.connection(rttMs: 200), .slow)
+    }
+
+    func testHudSnapshotReportsRoundTripEvenWhenFramesArriveInstantly() {
+        let telemetry = TransportTelemetry()
+        XCTAssertEqual(telemetry.hudSnapshot().rttMs, 0)
+        telemetry.recordRtt(durationMs: 0.2)
+        XCTAssertEqual(telemetry.hudSnapshot().rttMs, 0.5)
+        for _ in 0..<5 { telemetry.recordRtt(durationMs: 14) }
+        XCTAssertEqual(telemetry.hudSnapshot().rttMs, 14)
+        XCTAssertEqual(SettingsCopy.connection(rttMs: telemetry.hudSnapshot().rttMs), .good)
+    }
 }

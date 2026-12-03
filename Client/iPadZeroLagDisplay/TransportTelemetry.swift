@@ -73,11 +73,14 @@ public struct TransportHudSnapshot: Equatable {
     public let frameReceiveMs: Double
     public let decodeMs: Double
     public let videoRxMbps: Double
+    /// Protocol round trip p50; 0 = no sample yet. Drives the phone connection word.
+    public let rttMs: Double
 
-    init(frameReceiveMs: Double, decodeMs: Double, videoRxMbps: Double = 0) {
+    init(frameReceiveMs: Double, decodeMs: Double, videoRxMbps: Double = 0, rttMs: Double = 0) {
         self.frameReceiveMs = frameReceiveMs
         self.decodeMs = decodeMs
         self.videoRxMbps = videoRxMbps
+        self.rttMs = rttMs
     }
 }
 
@@ -1247,9 +1250,11 @@ final class TransportTelemetry {
     func hudSnapshot() -> TransportHudSnapshot {
         lock.lock()
         defer { lock.unlock() }
+        // Sub-millisecond LAN round trips round to 0 ms; keep them distinct from "no sample".
         return TransportHudSnapshot(
             frameReceiveMs: Double(receive.p95()),
-            decodeMs: Double(decode.p95()))
+            decodeMs: Double(decode.p95()),
+            rttMs: rtt.count > 0 ? max(Double(rtt.p50()), 0.5) : 0)
     }
 
     /// Local frame stages are deliberately exposed separately from protocol RTT.

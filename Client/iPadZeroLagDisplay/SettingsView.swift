@@ -627,13 +627,23 @@ enum SettingsCopy {
         default: ("Slow", .slow)
         }
     }
+
+    /// Phone connection word from protocol round trip p50 (frame receive time rounds to 0 on fast links).
+    static func connection(rttMs: Double) -> Level {
+        switch rttMs {
+        case ...0: .none
+        case ..<50: .good
+        case ..<150: .fair
+        default: .slow
+        }
+    }
 }
 
 @MainActor struct PhoneConnectionQuality: View {
     @ObservedObject var network: NetworkManager
 
     var body: some View {
-        let level = SettingsCopy.latency(network.lastFrameReceiveDurationMs).level
+        let level = SettingsCopy.connection(rttMs: network.hudTelemetry.rttMs)
         let connected = network.connectionState == .streaming
         let word: String = switch level {
         case .good: "Good"

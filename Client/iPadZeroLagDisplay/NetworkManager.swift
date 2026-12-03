@@ -5179,7 +5179,8 @@ public class NetworkManager: ObservableObject {
         let stages = transportTelemetry.hudSnapshot()
         publishHudSnapshot(TransportHudSnapshot(frameReceiveMs: stages.frameReceiveMs,
             decodeMs: stages.decodeMs,
-            videoRxMbps: videoRxSampler.sample(totalBytes: videoPayloadCounter.totalBytes, at: now)))
+            videoRxMbps: videoRxSampler.sample(totalBytes: videoPayloadCounter.totalBytes, at: now),
+            rttMs: stages.rttMs))
     }
     private func publishHudSnapshot(_ snapshot: TransportHudSnapshot) {
         dispatchPrecondition(condition: .onQueue(networkQueue))

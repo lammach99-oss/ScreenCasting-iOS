@@ -2163,7 +2163,7 @@ enum PhonePanelSection: String, CaseIterable {
     }
 
     private var connectionWord: String {
-        switch SettingsCopy.latency(network.lastFrameReceiveDurationMs).level {
+        switch SettingsCopy.connection(rttMs: network.hudTelemetry.rttMs) {
         case .none: "Waiting"
         case .good: "Good"
         case .fair, .slow: "Weak"
@@ -2171,7 +2171,7 @@ enum PhonePanelSection: String, CaseIterable {
     }
 
     private var connectionStatus: some View {
-        let level = SettingsCopy.latency(network.lastFrameReceiveDurationMs).level
+        let level = SettingsCopy.connection(rttMs: network.hudTelemetry.rttMs)
         let color: Color = level == .none ? .secondary : level == .good ? .green : .orange
         return VStack(spacing: 2) {
             Circle().fill(color).frame(width: 7, height: 7)
