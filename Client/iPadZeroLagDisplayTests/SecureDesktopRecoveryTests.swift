@@ -277,6 +277,13 @@ final class SecureDesktopRecoveryTests: XCTestCase {
         XCTAssertEqual(secure.softwareRoute, .blocked)
     }
 
+    func testRemoteDisconnectDiagnosticsUseBoundedReasons() {
+        XCTAssertEqual(RemoteSecureDesktopProtocol.disconnectCode("Reconnecting after Windows desktop change."), "desktop_change")
+        XCTAssertEqual(RemoteSecureDesktopProtocol.disconnectCode("Server closed the stream."), "peer_closed")
+        XCTAssertEqual(RemoteSecureDesktopProtocol.disconnectCode("SCST receive error: fixture"), "receive_error")
+        XCTAssertEqual(RemoteSecureDesktopProtocol.disconnectCode("arbitrary peer detail"), "stream_error")
+    }
+
     func testRemoteSecureDesktopReconnectsAdaptiveOwnerOrTimedVideo() {
         let hidden = remoteState(.winlogon, .hidden, revision: 2, epoch: 5, sequence: 0)
         for (adaptive, timed) in [(true, false), (false, true), (false, false)] {

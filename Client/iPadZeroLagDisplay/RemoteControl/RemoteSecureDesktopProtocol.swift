@@ -23,6 +23,25 @@ enum RemoteSecureDesktopProtocol {
         }
     }
 
+    static func disconnectCode(_ reason: String) -> String {
+        switch reason {
+        case "Reconnecting after Windows desktop change.": return "desktop_change"
+        case "Invalid secure desktop state.": return "invalid_secure_state"
+        case "Invalid secure desktop first picture.": return "invalid_first_picture"
+        case "Missing secure desktop first picture.": return "missing_first_picture"
+        case "Secure desktop first picture was not presented.": return "presentation_timeout"
+        case "Timed video started during a secure desktop transition.": return "timed_video_transition"
+        case "Invalid wire-protocol header.": return "invalid_header"
+        case "Server closed the stream.": return "peer_closed"
+        case "cancelled": return "network_cancelled"
+        case "pairing_removed": return "pairing_removed"
+        default:
+            if reason.hasPrefix("SCST receive error:") { return "receive_error" }
+            if reason.hasPrefix("failed:") { return "network_failed" }
+            return "stream_error"
+        }
+    }
+
     private static let requestSize = 24, stateSize = 32, sasAvailabilitySize = 2
 
     static func isValidLength(type: WireMessageType, length: Int) -> Bool {

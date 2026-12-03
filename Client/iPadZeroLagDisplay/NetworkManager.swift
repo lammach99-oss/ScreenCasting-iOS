@@ -2228,6 +2228,9 @@ public class NetworkManager: ObservableObject {
         }
         let change = remoteSecureDesktop.receive(message, adaptiveOwner: qualitySession?.owner != nil,
                                                 timedVideo: remoteTimedVideoLatched)
+        if change != .unchanged, case let .state(desktop, phase, _, _, reason, _, _, _) = message {
+            recordDiagnosticLine("[REMOTE] secure.state desktop=\(desktop) phase=\(phase) reason=\(reason)")
+        }
         fenceRemoteSecureDesktopOnQueue(change)
         if change != .reconnect, case let .state(_, .firstFrame, _, _, _, _, _, sequence) = message {
             let generation = connectionGeneration
@@ -3623,6 +3626,7 @@ public class NetworkManager: ObservableObject {
     }
 
     private func stopOnQueue() {
+        recordRemoteDisconnect("local_stop")
         if let pending = connectionSwitch.pending { logSwitch(.userStop, route: pending.request.target, reason: .localOperation) }
         finishPendingTrustedHostForget(generation: connectionGeneration, confirmed: false, closeSession: false)
         resetUsbControlTLSOnQueue()
@@ -4334,6 +4338,7 @@ public class NetworkManager: ObservableObject {
                         reason: "failed: \(error)")
                     return
                 }
+                self.recordRemoteDisconnect("network_failed")
                 self.teardownCurrentSession()
                 if self.usbListener != nil {
                     self.setState(.listening)
@@ -4352,6 +4357,7 @@ public class NetworkManager: ObservableObject {
                     return
                 }
                 let wasIdle = self.transportState == .idle
+                self.recordRemoteDisconnect("network_cancelled")
                 self.teardownCurrentSession()
                 if self.usbListener != nil {
                     self.setState(.listening)
@@ -7810,11 +7816,16 @@ public class NetworkManager: ObservableObject {
 
     // MARK: - Private: Stream Error Helper
 
+    private func recordRemoteDisconnect(_ code: String) {
+        if remoteInputConnection { recordDiagnosticLine("[REMOTE] disconnect reason=\(code)") }
+    }
+
     private func handleStreamError(_ reason: String) {
         dispatchPrecondition(condition: .onQueue(networkQueue))
         if usbControlTLSAwaitingProof { failSecureUsbOnQueue(); return }
         if connectionHandoffInProgress || connectionSwitch.pending != nil {
             if recoverConnectionControlOnQueue(.connectionLost) { return }
+            recordRemoteDisconnect(RemoteSecureDesktopProtocol.disconnectCode(reason))
             if connection != nil { teardownCurrentSession() }
             setState(.disconnected(reason: "Connection lost"))
             return
@@ -7826,6 +7837,7 @@ public class NetworkManager: ObservableObject {
                 reason: reason)
             return
         }
+        recordRemoteDisconnect(RemoteSecureDesktopProtocol.disconnectCode(reason))
         teardownCurrentSession()
         print("[NetworkManager] ⚠️ \(reason)")
         setState(.disconnected(reason: reason))
@@ -7859,6 +7871,7 @@ public class NetworkManager: ObservableObject {
         } else {
             replacement = nil
         }
+        recordRemoteDisconnect(RemoteSecureDesktopProtocol.disconnectCode(reason))
         teardownCurrentSession()
         recordUsbLifecycleDiagnostic(
             "[USB_LISTENER_REUSE] oldGeneration=\(generation) acceptingNext=\(listenerStillReady)")
@@ -7881,6 +7894,7 @@ public class NetworkManager: ObservableObject {
         reconnectEnabled = false
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
+        recordRemoteDisconnect("host_ended")
         teardownCurrentSession()
         setState(.disconnected(reason: ConnectScreenStatus.hostEndedMessage))
     }
