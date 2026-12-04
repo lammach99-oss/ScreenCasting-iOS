@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 enum DashboardTab {
     case secondDisplay, remoteControl
@@ -52,19 +53,26 @@ struct PhoneConnectScreenModel {
         }
     }
 
-    func cards(discovered: [DiscoveryManager.RemoteRow], names: [String: String]) -> [PhonePCCard] {
+    /// `names` holds the last advertised name per address; `customNames` holds the user's names per
+    /// pinned fingerprint, and `pin` maps an address to the fingerprint pinned for it, if any.
+    func cards(discovered: [DiscoveryManager.RemoteRow], names: [String: String],
+               customNames: [String: String] = [:], pin: (String) -> String? = { _ in nil }) -> [PhonePCCard] {
         var cards: [PhonePCCard] = []
         var included = Set<String>()
+        func makeCard(host: String, advertised: String?, intent: RemoteIntent, seen: Bool) -> PhonePCCard {
+            let fingerprint = pin(host)
+            return PhonePCCard(host: host, defaultTitle: PhonePCCard.name(host: host, advertised: advertised),
+                               intent: intent, seen: seen, pin: fingerprint,
+                               customName: fingerprint.flatMap { customNames[$0] })
+        }
         let online = discovered.compactMap { row -> PhonePCCard? in
             guard let host = preview(row.intent)?.destination else { return nil }
-            return PhonePCCard(host: host, title: PhonePCCard.name(host: host, advertised: row.displayName),
-                               intent: row.intent, seen: true)
+            return makeCard(host: host, advertised: row.displayName, intent: row.intent, seen: true)
         }
         for recent in recentHosts {
             guard let host = preview(.recent(recent))?.destination, included.insert(host).inserted else { continue }
             cards.append(online.first(where: { $0.host == host }) ??
-                PhonePCCard(host: host, title: PhonePCCard.name(host: host, advertised: names[host]),
-                            intent: .recent(recent), seen: false))
+                makeCard(host: host, advertised: names[host], intent: .recent(recent), seen: false))
         }
         for card in online where included.insert(card.host).inserted { cards.append(card) }
         return cards
@@ -90,12 +98,95 @@ enum PhonePCPreferences {
     }
 }
 
+/// Names the user gives saved PCs. Keyed by the PC's pinned certificate fingerprint, never by its
+/// address, so a name survives app restarts and the PC changing IP. Names stay on this device.
+struct PhonePCNameStore {
+    static let key = "ScreenCasting.phone.pcCustomNames.v1"
+    static let maxLength = 40
+    private struct Record: Codable {
+        let version: Int
+        let names: [String: String]
+    }
+
+    private let defaults: UserDefaults
+    private let lookup: (String) -> String?
+
+    /// `pin` maps a PC address to the fingerprint pinned for it, or nil when the PC is not paired.
+    init(defaults: UserDefaults = .standard, pin: @escaping (String) -> String?) {
+        self.defaults = defaults
+        lookup = pin
+    }
+
+    init(defaults: UserDefaults = .standard, directory: TrustedHostFingerprintStore = TrustedHostFingerprintStore()) {
+        self.init(defaults: defaults) { host in
+            guard let address = RemoteHostAddress.parse(host),
+                  let port = NWEndpoint.Port(rawValue: NetworkManager.remoteControlPort) else { return nil }
+            return directory.load(endpoint: .hostPort(host: RemoteHostAddress.networkHost(address.host), port: port))
+        }
+    }
+
+    /// Fingerprint to name. Installs from before names existed have no record and read as empty.
+    var all: [String: String] {
+        guard let data = defaults.data(forKey: Self.key),
+              let record = try? JSONDecoder().decode(Record.self, from: data),
+              record.version == 1 else { return [:] }
+        return record.names.compactMapValues { Self.normalized($0) }
+    }
+
+    func pin(host: String) -> String? {
+        lookup(host).flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    func name(pin: String) -> String? { all[pin] }
+
+    func name(host: String) -> String? { pin(host: host).flatMap(name(pin:)) }
+
+    /// The user's name for the PC when it has one, otherwise `defaultTitle`.
+    func title(host: String, defaultTitle: String) -> String { name(host: host) ?? defaultTitle }
+
+    /// Saves `raw` as the PC's name; an empty or blank name restores the default. Returns the stored name.
+    @discardableResult func rename(pin: String, to raw: String?) -> String? {
+        guard !pin.isEmpty else { return nil }
+        let name = Self.normalized(raw)
+        var names = all
+        names[pin] = name
+        write(names)
+        return name
+    }
+
+    func forget(pin: String) { rename(pin: pin, to: nil) }
+
+    static func normalized(_ raw: String?) -> String? {
+        // Drop line breaks and other control codes; keep format characters so emoji sequences survive.
+        var visible = String.UnicodeScalarView()
+        visible.append(contentsOf: (raw ?? "").unicodeScalars.filter { $0.properties.generalCategory != .control })
+        let trimmed = String(visible).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return String(trimmed.prefix(maxLength)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func title(defaultTitle: String, pin: String?, names: [String: String]) -> String {
+        pin.flatMap { names[$0] } ?? defaultTitle
+    }
+
+    private func write(_ names: [String: String]) {
+        guard let data = try? JSONEncoder().encode(Record(version: 1, names: names)) else { return }
+        defaults.set(data, forKey: Self.key)
+    }
+}
+
 struct PhonePCCard: Identifiable {
     let host: String
-    let title: String
+    /// The advertised or address-derived name, shown when the user has not named the PC.
+    let defaultTitle: String
     let intent: RemoteIntent
     let seen: Bool
+    /// Pinned fingerprint; only paired PCs can be renamed.
+    var pin: String? = nil
+    var customName: String? = nil
     var id: String { host }
+    var title: String { customName ?? defaultTitle }
+    var canRename: Bool { pin != nil }
 
     static func name(host: String, advertised: String?) -> String {
         if let label = advertised?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {

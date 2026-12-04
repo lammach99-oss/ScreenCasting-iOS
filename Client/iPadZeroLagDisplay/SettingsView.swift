@@ -103,7 +103,8 @@ import SwiftUI
                         LabeledContent("PC identity code", value: code)
                     }
                     ForEach(phoneHistory) { host in
-                        DisclosureGroup(PhonePCCard.name(host: host.host, advertised: PhonePCPreferences.names[host.host])) {
+                        DisclosureGroup(PhonePCNameStore().title(host: host.host, defaultTitle:
+                            PhonePCCard.name(host: host.host, advertised: PhonePCPreferences.names[host.host]))) {
                             LabeledContent("Address", value: host.host)
                             Button("Forget saved PC", role: .destructive) { phoneForgetTarget = host }
                         }
@@ -112,6 +113,9 @@ import SwiftUI
                         get: { phoneForgetTarget != nil }, set: { if !$0 { phoneForgetTarget = nil } }),
                         presenting: phoneForgetTarget) { host in
                             Button("Forget PC", role: .destructive) {
+                                // Read the pin before the forget removes it.
+                                let names = PhonePCNameStore()
+                                if let pin = names.pin(host: host.host) { names.forget(pin: pin) }
                                 networkManager.forgetTrustedHost(host: host.host, port: host.port)
                                 phoneHistory = RecentRemoteHostStore.remove(host: host.host, remoteControl: true).filter(\.remoteControl)
                                 PhonePCPreferences.names.removeValue(forKey: host.host)
@@ -120,7 +124,12 @@ import SwiftUI
                     Button("Forget this PC", role: .destructive) { showForgetConfirmation = true }
                         .disabled(!networkManager.isConnected)
                         .confirmationDialog("Forget this PC?", isPresented: $showForgetConfirmation) {
-                            Button("Forget PC", role: .destructive) { networkManager.forgetCurrentTrustedHost() }
+                            Button("Forget PC", role: .destructive) {
+                                if let pin = networkManager.hostFingerprint {
+                                    PhonePCNameStore().forget(pin: pin)
+                                }
+                                networkManager.forgetCurrentTrustedHost()
+                            }
                         }
                 }
             case .diagnostics:

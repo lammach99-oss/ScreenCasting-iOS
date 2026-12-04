@@ -329,3 +329,113 @@ final class ConnectScreenTests: XCTestCase {
         }
     }
 }
+
+final class PhonePCNameStoreTests: XCTestCase {
+    private let pinA = "AA:11"
+    private let pinB = "BB:22"
+    private var suite = ""
+    private var defaults: UserDefaults!
+
+    override func setUp() {
+        super.setUp()
+        suite = "PhonePCNameStoreTests.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suite)
+    }
+
+    override func tearDown() {
+        defaults.removePersistentDomain(forName: suite)
+        defaults = nil
+        super.tearDown()
+    }
+
+    /// Both addresses belong to PC A, as after a DHCP change; the third address is PC B; others are unpaired.
+    private func store() -> PhonePCNameStore {
+        let first = pinA, second = pinB
+        return PhonePCNameStore(defaults: defaults) { host in
+            switch host {
+            case "192.0.2.10", "192.0.2.20": return first
+            case "192.0.2.30": return second
+            default: return nil
+            }
+        }
+    }
+
+    func testLegacyProfilesWithoutNamesReadAsDefaults() throws {
+        // A profile saved before names existed: history and the address-keyed advertised name only.
+        defaults.set(["192.0.2.10": "Office-PC"], forKey: "ScreenCasting.phone.pcNames")
+        let names = store()
+        XCTAssertNil(defaults.object(forKey: PhonePCNameStore.key))
+        XCTAssertEqual(names.all, [:])
+        XCTAssertNil(names.name(host: "192.0.2.10"))
+        XCTAssertEqual(names.title(host: "192.0.2.10", defaultTitle: "Office-PC"), "Office-PC")
+
+        let recent = RecentRemoteHost(host: "192.0.2.10", remoteControl: true, lastUsed: Date())
+        let model = try XCTUnwrap(PhoneConnectScreenModel(capabilities: .resolve(.phone), history: [recent]))
+        let card = try XCTUnwrap(model.cards(discovered: [], names: ["192.0.2.10": "Office-PC"],
+                                             customNames: names.all, pin: names.pin(host:)).first)
+        XCTAssertEqual(card.title, "Office-PC")
+        XCTAssertNil(card.customName)
+        XCTAssertTrue(card.canRename)
+    }
+
+    func testRenameSurvivesRestartAndFollowsThePinAcrossAddresses() {
+        XCTAssertEqual(store().rename(pin: pinA, to: "  Desk PC \n"), "Desk PC")
+        let relaunched = store()
+        XCTAssertEqual(relaunched.name(pin: pinA), "Desk PC")
+        XCTAssertEqual(relaunched.name(host: "192.0.2.10"), "Desk PC")
+        XCTAssertEqual(relaunched.name(host: "192.0.2.20"), "Desk PC")
+        XCTAssertNil(relaunched.name(host: "192.0.2.30"))
+        XCTAssertNil(relaunched.name(host: "192.0.2.99"))
+        // Names are keyed by pin only; no address appears in the stored record.
+        let stored = String(decoding: defaults.data(forKey: PhonePCNameStore.key) ?? Data(), as: UTF8.self)
+        XCTAssertTrue(stored.contains(pinA))
+        XCTAssertFalse(stored.contains("192.0.2"))
+    }
+
+    func testBlankNameRestoresTheDefault() {
+        let names = store()
+        names.rename(pin: pinA, to: "Desk PC")
+        names.rename(pin: pinB, to: "Laptop")
+        XCTAssertNil(names.rename(pin: pinA, to: "   \n"))
+        XCTAssertNil(names.name(pin: pinA))
+        XCTAssertEqual(names.title(host: "192.0.2.10", defaultTitle: "Saved PC"), "Saved PC")
+        XCTAssertEqual(names.name(pin: pinB), "Laptop")
+        names.forget(pin: pinB)
+        XCTAssertEqual(names.all, [:])
+        XCTAssertNil(names.rename(pin: "", to: "Ignored"))
+    }
+
+    func testNamesAreSanitized() {
+        XCTAssertEqual(PhonePCNameStore.normalized("Desk\u{0}\tPC"), "DeskPC")
+        XCTAssertEqual(PhonePCNameStore.normalized("Dev 👩‍💻"), "Dev 👩‍💻")
+        let long = String(repeating: "x", count: PhonePCNameStore.maxLength + 10)
+        XCTAssertEqual(PhonePCNameStore.normalized(long)?.count, PhonePCNameStore.maxLength)
+        XCTAssertNil(PhonePCNameStore.normalized(nil))
+    }
+
+    func testUnreadableRecordsFallBackToDefaultsAndAreReplacedOnRename() {
+        defaults.set(Data("not json".utf8), forKey: PhonePCNameStore.key)
+        XCTAssertEqual(store().all, [:])
+        defaults.set(Data(#"{"version":2,"names":{"AA:11":"Future"}}"#.utf8), forKey: PhonePCNameStore.key)
+        XCTAssertEqual(store().all, [:])
+        store().rename(pin: pinA, to: "Desk PC")
+        XCTAssertEqual(store().all, [pinA: "Desk PC"])
+    }
+
+    func testCardsShowCustomNamesOnlyForPinnedPCs() throws {
+        let names = store()
+        names.rename(pin: pinA, to: "Desk PC")
+        let recent = RecentRemoteHost(host: "192.0.2.20", remoteControl: true, lastUsed: Date())
+        let model = try XCTUnwrap(PhoneConnectScreenModel(capabilities: .resolve(.phone), history: [recent]))
+        let sightings = [
+            DiscoveryManager.RemoteRow(displayName: "Office-PC", target: .init(host: "192.0.2.20", port: 27020)),
+            DiscoveryManager.RemoteRow(displayName: "Guest-PC", target: .init(host: "192.0.2.99", port: 27020)),
+        ]
+        let cards = model.cards(discovered: sightings, names: [:], customNames: names.all, pin: names.pin(host:))
+        XCTAssertEqual(cards.map(\.title), ["Desk PC", "Guest-PC"])
+        XCTAssertEqual(cards.map(\.defaultTitle), ["Office-PC", "Guest-PC"])
+        XCTAssertEqual(cards.map(\.canRename), [true, false])
+        XCTAssertEqual(PhonePCNameStore.title(defaultTitle: "Office-PC", pin: pinA, names: names.all), "Desk PC")
+        XCTAssertEqual(PhonePCNameStore.title(defaultTitle: "Office-PC", pin: nil, names: names.all), "Office-PC")
+    }
+}

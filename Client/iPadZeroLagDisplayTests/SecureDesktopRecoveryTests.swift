@@ -209,6 +209,22 @@ final class SecureDesktopRecoveryTests: XCTestCase {
         XCTAssertFalse(secure.canSas)
     }
 
+    func testScopeLossAllowsRestartedAgentEpochAfterPresentation() {
+        var secure = RemoteSecureDesktopState()
+        _ = secure.begin(accepted: 0x400, control: true)
+        let old = remoteState(.winlogon, .firstFrame, revision: 10, epoch: 7, sequence: 21)
+        _ = secure.receive(old, adaptiveOwner: false, timedVideo: false)
+        _ = secure.receive(.state(desktop: .unavailable, phase: .hidden, backend: .none, permissions: .none,
+                                  reason: .scopeLost, captureRevision: 11, sourceEpoch: 7, firstVideoSequence: 0),
+                           adaptiveOwner: false, timedVideo: false)
+        let fresh = remoteState(.winlogon, .firstFrame, revision: 13, epoch: 1, sequence: 22)
+        XCTAssertEqual(secure.receive(fresh, adaptiveOwner: false, timedVideo: false), .fence)
+        XCTAssertEqual(secure.admit(sequence: 22, isIDR: true, decoder: 4), .barrier)
+        XCTAssertTrue(secure.covered)
+        XCTAssertEqual(secure.presented(sequence: 22, decoder: 4),
+                       .request(operation: .presented, videoSequence: 22, captureRevision: 13, sourceEpoch: 1))
+    }
+
     func testRemoteSecureDesktopRevealsAndAcknowledgesOnlyPresentedIDR() {
         var secure = RemoteSecureDesktopState()
         XCTAssertEqual(secure.begin(accepted: 0x400, control: true),

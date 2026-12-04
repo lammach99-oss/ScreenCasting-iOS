@@ -278,7 +278,7 @@ struct RemoteSecureDesktopState {
     }
 
     mutating func receive(_ message: ProtocolMessage, adaptiveOwner: Bool, timedVideo: Bool) -> Change {
-        guard supported, case let .state(desktop, phase, _, _, _, revision, epoch, sequence) = message else { return .unchanged }
+        guard supported, case let .state(desktop, phase, _, _, reason, revision, epoch, sequence) = message else { return .unchanged }
         let stale = revision <= retiredRevision || revision < self.revision || message == state ||
             (epoch != 0 && epoch < sourceEpoch)
         let invalidContinuation: Bool
@@ -297,7 +297,7 @@ struct RemoteSecureDesktopState {
         let reconnect = timedVideo || (adaptiveOwner && (self.desktop != desktop || changedSource))
         self.desktop = desktop
         self.revision = revision
-        sourceEpoch = max(sourceEpoch, epoch)
+        sourceEpoch = desktop == .unavailable && reason == .scopeLost ? 0 : max(sourceEpoch, epoch)
         state = message
         fence()
         nextIDR = phase == .firstFrame ? sequence : nil

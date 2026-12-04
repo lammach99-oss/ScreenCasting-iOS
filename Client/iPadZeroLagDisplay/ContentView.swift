@@ -1542,8 +1542,12 @@ struct SecureDesktopCover: View {
     @State private var pendingManual: RemoteIntent?
     @State private var manualDraft = ""
     @State private var destination = ""
+    /// The selected PC's default (non-custom) name; `shownName` applies the user's name.
     @State private var displayName = "My PC"
     @State private var names = PhonePCPreferences.names
+    @State private var customNames = PhonePCNameStore().all
+    @State private var renaming: PhonePCRename?
+    @State private var renameDraft = ""
     @State private var selection: RemoteIntent?
     @State private var pin = ""
     @State private var settings = false
@@ -1557,7 +1561,7 @@ struct SecureDesktopCover: View {
     var body: some View {
         ZStack {
             if network.connectionState == .streaming {
-                PhoneSessionView(network: network, host: displayName, destination: destination, foreground: confirmedActive && phase == .active)
+                PhoneSessionView(network: network, host: shownName, destination: destination, foreground: confirmedActive && phase == .active)
                     .id(network.remoteKeyboardGeneration)
             } else {
                 connectScreen
@@ -1570,6 +1574,7 @@ struct SecureDesktopCover: View {
         .sheet(isPresented: $settings, onDismiss: {
             history = RecentRemoteHostStore.load()
             names = PhonePCPreferences.names
+            customNames = PhonePCNameStore().all
         }) {
             SettingsView(networkManager: network).modifier(PhonePrivacyCover())
         }
@@ -1598,6 +1603,26 @@ struct SecureDesktopCover: View {
         guard case .discovered = intent else { return true }
         let destination = model.preview(intent)?.destination
         return discovery.discoveredRemoteIntents.contains { model.preview($0)?.destination == destination }
+    }
+
+    /// The PC's name as the user sees it: their own name when the selected PC has one.
+    private var shownName: String {
+        let streamingPin = network.connectionState == .streaming ? network.hostFingerprint : nil
+        let pin = streamingPin ?? (destination.isEmpty ? nil : PhonePCNameStore().pin(host: destination))
+        return PhonePCNameStore.title(defaultTitle: displayName, pin: pin, names: customNames)
+    }
+
+    private func beginRename(pin: String?, title: String) {
+        guard let pin, canChooseHost else { return }
+        renameDraft = title
+        renaming = PhonePCRename(pin: pin, title: title)
+    }
+
+    private func commitRename() {
+        guard let renaming else { return }
+        PhonePCNameStore().rename(pin: renaming.pin, to: renameDraft)
+        customNames = PhonePCNameStore().all
+        self.renaming = nil
     }
 
     private var canChooseHost: Bool {
@@ -1650,6 +1675,16 @@ struct SecureDesktopCover: View {
             .navigationTitle("My PCs")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Settings") { settings = true }.disabled(!canChooseHost) }
+            .alert("Rename PC", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }),
+                   presenting: renaming) { _ in
+                TextField("PC name", text: $renameDraft)
+                    .textInputAutocapitalization(.words)
+                    .accessibilityLabel("PC name")
+                Button("Save") { commitRename() }
+                Button("Cancel", role: .cancel) { renaming = nil }
+            } message: { _ in
+                Text("Leave empty to use the default name. The name is saved only on this iPhone.")
+            }
             .sheet(isPresented: $addingPC, onDismiss: {
                 defer { pendingManual = nil }
                 if phase == .active, let pendingManual,
@@ -1666,16 +1701,20 @@ struct SecureDesktopCover: View {
 
     @ViewBuilder private func pcList(_ model: PhoneConnectScreenModel) -> some View {
         let rows = discovery.status == .browsing ? discovery.remoteRows : []
-        let cards = model.cards(discovered: rows, names: names)
+        let nameStore = PhonePCNameStore()
+        let cards = model.cards(discovered: rows, names: names, customNames: customNames, pin: nameStore.pin(host:))
         let saved = resumeHost
         let primary = saved.flatMap { host in cards.first { $0.host == host } } ?? cards.first
         let separateResume = network.hasReconnectTarget && (saved == nil || !cards.contains { $0.host == saved })
         Group {
             if separateResume {
                 Section {
-                    let title = saved.map { PhonePCCard.name(host: $0, advertised: names[$0]) } ?? "Last paired PC"
+                    let defaultTitle = saved.map { PhonePCCard.name(host: $0, advertised: names[$0]) } ?? "Last paired PC"
+                    let pin = saved.flatMap { nameStore.pin(host: $0) }
+                    let title = PhonePCNameStore.title(defaultTitle: defaultTitle, pin: pin, names: customNames)
                     PhonePCHeading(title: title, state: saved.flatMap { RemoteHostAddress.parse($0) }.flatMap { presence.states[$0] } ?? .checking)
-                    PhoneConnectButton(name: title) { resume(title) }
+                        .modifier(PhonePCRenameActions(enabled: pin != nil) { beginRename(pin: pin, title: title) })
+                    PhoneConnectButton(name: title) { resume(defaultTitle) }
                     if let saved { DisclosureGroup("PC info") { LabeledContent("Address", value: saved) } }
                 }
             }
@@ -1684,6 +1723,7 @@ struct SecureDesktopCover: View {
                 let state = card.seen ? HostPresence.online : endpoint.flatMap { presence.states[$0] } ?? .checking
                 Section {
                     PhonePCHeading(title: card.title, state: state)
+                        .modifier(PhonePCRenameActions(enabled: card.canRename) { beginRename(pin: card.pin, title: card.title) })
                     if !separateResume && card.id == primary?.id {
                         PhoneConnectButton(name: card.title) { connect(card, model: model) }
                     } else {
@@ -1712,8 +1752,9 @@ struct SecureDesktopCover: View {
     }
 
     private func connect(_ card: PhonePCCard, model: PhoneConnectScreenModel) {
-        if card.host == resumeHost { resume(card.title) }
-        else { dial(card.intent, name: card.title, model: model) }
+        // Pass the default name: the saved address-name map must never learn the user's own name.
+        if card.host == resumeHost { resume(card.defaultTitle) }
+        else { dial(card.intent, name: card.defaultTitle, model: model) }
     }
 
     @ViewBuilder private func connectionFeedback(_ model: PhoneConnectScreenModel) -> some View {
@@ -1721,13 +1762,13 @@ struct SecureDesktopCover: View {
         switch network.connectionState {
         case .connecting:
             Section {
-                ProgressView("Connecting to \(displayName)")
+                ProgressView("Connecting to \(shownName)")
                 Button("Cancel") { network.stop() }
             }
         case .disconnected(let reason) where !reason.isEmpty && reason != "Connection cancelled.":
             Section {
                 if reason == ConnectScreenStatus.hostEndedMessage { Text(reason) }
-                else { Text("Couldn't connect to \(displayName). Check that the PC is available and try again.") }
+                else { Text("Couldn't connect to \(shownName). Check that the PC is available and try again.") }
                 if let selection, isAvailable(selection, model: model) {
                     Button("Retry") { dial(selection, name: displayName, model: model) }
                 } else if selection == nil && network.hasReconnectTarget {
@@ -1775,6 +1816,30 @@ struct SecureDesktopCover: View {
             if value == .inactive { network.applicationWillResignActive() }
             else { network.applicationDidEnterBackground() }
         @unknown default: break
+        }
+    }
+}
+
+private struct PhonePCRename: Equatable {
+    let pin: String
+    let title: String
+}
+
+/// Rename from the PC's heading row: long-press menu or a swipe.
+private struct PhonePCRenameActions: ViewModifier {
+    let enabled: Bool
+    let rename: () -> Void
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if enabled {
+            content
+                .contextMenu { Button { rename() } label: { Label("Rename", systemImage: "pencil") } }
+                .swipeActions(edge: .trailing) {
+                    Button { rename() } label: { Label("Rename", systemImage: "pencil") }.tint(.accentColor)
+                }
+                .accessibilityAction(named: "Rename") { rename() }
+        } else {
+            content
         }
     }
 }
