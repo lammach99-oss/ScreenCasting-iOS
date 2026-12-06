@@ -1,7 +1,67 @@
 import XCTest
+import Network
 @testable import iPadCasting
 
 final class TransportTelemetryTests: XCTestCase {
+    func testJournalRecordsOnlyCodesAndEndpointKind() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let journal = ConnectionJournal(directory: directory)
+        let date = Date(timeIntervalSince1970: 0.125)
+        let endpoint = NWEndpoint.hostPort(host: "100.64.23.81", port: 27020)
+        let events: [ConnectionJournal.Event] = [
+            .appState("foreground"), .connected, .disconnect("receive_error"),
+            .scheduled(2, 0.25), .skipped("background"), .dial(endpoint, kind: .persistedTarget),
+            .authRefusal("private-host.example 123456\nuser text"), .authRefusal("EndedByHost"),
+            .networkError(.posix(.ECONNREFUSED)), .disconnect("private-host.example 123456")
+        ]
+        for event in events { journal.record(event, generation: 9, role: "remote", at: date) }
+        ConnectionJournal.fileQueue.sync {}
+        let url = directory.appendingPathComponent("ScreenCasting-Connection-19700101.log")
+        let log = try String(contentsOf: url, encoding: .utf8)
+        let lines = log.split(separator: "\n").map(String.init)
+        XCTAssertEqual(lines.count, events.count)
+        for line in lines {
+            XCTAssertTrue(line.hasPrefix("1970-01-01T00:00:00.125Z "))
+            XCTAssertTrue(line.hasSuffix(" generation=9 role=remote"))
+            XCTAssertNotNil(line.range(of: #"^\S+ [a-z_]+( [a-z_]+=[A-Za-z0-9_.-]+)+$"#, options: .regularExpression))
+        }
+        XCTAssertTrue(log.contains("reconnect_begin endpoint=persisted_target tailnet=true "))
+        XCTAssertTrue(log.contains("connect_failed stage=auth detail=denied "))
+        XCTAssertTrue(log.contains("connect_failed stage=refused detail=host_ended "))
+        XCTAssertTrue(log.contains("connect_failed stage=refused detail=ECONNREFUSED "))
+        XCTAssertTrue(log.contains("disconnect reason=stream_error "))
+        for secret in ["100.64.23.81", "27020", "private-host", "123456", "user text"] {
+            XCTAssertFalse(log.contains(secret))
+        }
+    }
+
+    func testJournalRotatesAtByteBoundaryResumesAndKeepsSevenNewest() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let date = Date(timeIntervalSince1970: 86399)
+        let line = "1970-01-01T23:59:59.000Z connected generation=1\n"
+        let limit = 2 * line.utf8.count
+        let journal = ConnectionJournal(directory: directory, byteLimit: limit)
+        for _ in 0..<21 { journal.record(.connected, generation: 1, role: nil, at: date) }
+        // New writer must append to part 11, even after retention removed the original daily file.
+        let reopened = ConnectionJournal(directory: directory, byteLimit: limit)
+        reopened.record(.connected, generation: 1, role: nil, at: date)
+        reopened.record(.connected, generation: 2, role: nil, at: date.addingTimeInterval(1))
+        ConnectionJournal.fileQueue.sync {}
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        let previous = (6...11).map { "ScreenCasting-Connection-19700101-\($0).log" }
+        XCTAssertEqual(Set(names), Set(previous + ["ScreenCasting-Connection-19700102.log"]))
+        for name in previous {
+            let data = try Data(contentsOf: directory.appendingPathComponent(name))
+            XCTAssertEqual(data, Data((line + line).utf8))
+        }
+        let rollover = try String(
+            contentsOf: directory.appendingPathComponent("ScreenCasting-Connection-19700102.log"),
+            encoding: .utf8)
+        XCTAssertEqual(rollover, "1970-01-02T00:00:00.000Z connected generation=2\n")
+    }
+
     func testFreshRateWindowCountsUniqueFramesWithoutDisplayRepeats() throws {
         var window = FreshFrameRateWindow()
         window.begin(generation: 7, at: 10)
@@ -163,9 +223,10 @@ final class TransportTelemetryTests: XCTestCase {
         let managed = [
             "ScreenCasting-Telemetry-old.csv",
             "ScreenCasting-Frame-Telemetry-old.csv",
-            "ScreenCasting-Diagnostics-old.log"
+            "ScreenCasting-Diagnostics-old.log",
+            "ScreenCasting-Connection-20261206-2.log"
         ]
-        let unrelated = ["unrelated.csv", "notes.log", "some-document.txt"]
+        let unrelated = ["unrelated.csv", "notes.log", "some-document.txt", "ScreenCasting-Connection-notes.log"]
         for name in managed + unrelated {
             try Data(name.utf8).write(to: directory.appendingPathComponent(name))
         }
@@ -173,7 +234,7 @@ final class TransportTelemetryTests: XCTestCase {
         let telemetry = TransportTelemetry()
         let deleted = expectation(description: "managed logs deleted")
         telemetry.deleteStoredLogs(directoryURL: directory) { result in
-            XCTAssertEqual(try? result.get(), 3)
+            XCTAssertEqual(try? result.get(), managed.count)
             deleted.fulfill()
         }
         wait(for: [deleted], timeout: 2)

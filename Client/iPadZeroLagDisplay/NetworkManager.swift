@@ -1410,7 +1410,14 @@ public class NetworkManager: ObservableObject {
         self.publishAutoReconnectAttempt(0)
         var fingerprint: String?
         if case .some(.resume(_, _, let saved)) = intent { fingerprint = saved.fingerprint }
-        self.connectOnQueue(to: endpoint, expectedFingerprint: fingerprint, intent: intent)
+        let kind: ConnectionJournal.EndpointKind
+        switch intent {
+        case .recent?: kind = .recent
+        case .discovered?: kind = .bonjour
+        case .resume?: kind = .persistedTarget
+        default: kind = .manual
+        }
+        self.connectOnQueue(to: endpoint, expectedFingerprint: fingerprint, intent: intent, journalKind: kind)
     }
 
     /// The last Wi-Fi PC (saved target, or the legacy typed host) can be reconnected to.
@@ -1444,7 +1451,8 @@ public class NetworkManager: ObservableObject {
         DispatchQueue.main.async { self.autoReconnectAttempt = attempt }
     }
 
-    private func connectOnQueue(to endpoint: NWEndpoint, expectedFingerprint: String? = nil, intent: RemoteIntent? = nil) {
+    private func connectOnQueue(to endpoint: NWEndpoint, expectedFingerprint: String? = nil, intent: RemoteIntent? = nil,
+                                journalKind: ConnectionJournal.EndpointKind = .persistedTarget) {
         if !capabilities.allowsCasting {
             guard admittedEndpoint(intent ?? .discovered(serviceType: nil, resolved: nil)) == endpoint else { return }
             DispatchQueue.main.async { self.admissionError = nil }
@@ -1483,6 +1491,7 @@ public class NetworkManager: ObservableObject {
         settingsSyncPolicy.reset()
         let isRemoteControl = RemoteSessionPolicy.isRemoteControl(endpoint: endpoint)
         remoteInputConnection = isRemoteControl
+        journal(.dial(endpoint, kind: journalKind))
         resetRemoteInputOnQueue()
 
         DispatchQueue.main.async {
@@ -1513,6 +1522,7 @@ public class NetworkManager: ObservableObject {
         let generation = connectionGeneration
         let timeout = DispatchWorkItem { [weak self] in
             guard let self, self.connectionGeneration == generation, self.transportState == .connecting else { return }
+            self.journal(.failure("setup_timeout", "tcp_tls_deadline"))
             if self.connectionHandoffInProgress {
                 if self.connectionSwitch.pending?.rollingBack == true { self.recoverConnectionControlOnQueue(.connectionLost) }
                 else { self.recoverConnectionControlOnQueue(.peerTimeout) }
@@ -1552,6 +1562,7 @@ public class NetworkManager: ObservableObject {
         setMirrorInputForeground(true)
         networkQueue.async { [weak self] in
             guard let self else { return }
+            self.journal(.appState("foreground"))
             let diagnosticForegroundBefore = self.isForegroundActive
             self.recordAppAudioLifecycleDiagnostic(event: "did_become_active", phase: "received", foregroundBefore: diagnosticForegroundBefore)
             defer { self.recordAppAudioLifecycleDiagnostic(event: "did_become_active", phase: "applied", foregroundBefore: diagnosticForegroundBefore) }
@@ -1696,6 +1707,7 @@ public class NetworkManager: ObservableObject {
         setMirrorInputForeground(false)
         networkQueue.async { [weak self] in
             guard let self else { return }
+            self.journal(.appState("background"))
             let diagnosticForegroundBefore = self.isForegroundActive
             self.recordAppAudioLifecycleDiagnostic(event: "did_enter_background", phase: "received", foregroundBefore: diagnosticForegroundBefore)
             defer { self.recordAppAudioLifecycleDiagnostic(event: "did_enter_background", phase: "applied", foregroundBefore: diagnosticForegroundBefore) }
@@ -1798,7 +1810,7 @@ public class NetworkManager: ObservableObject {
                   !self.usbListenerExplicitlyStarted,
                   self.activeTransportKind != .usb,
                   self.transportState == .idle || self.isDisconnectedOnQueue else { return }
-            self.connectOnQueue(to: endpoint)
+            self.connectOnQueue(to: endpoint, journalKind: .bonjour)
         }
     }
 
@@ -2301,6 +2313,7 @@ public class NetworkManager: ObservableObject {
                     }
                 }
                 // SCST 61/62 is a one-time negotiation on each TLS connection.
+                self.journal(.disconnect("remote_audio_reconnect"))
                 self.teardownCurrentSession()
                 self.setState(.disconnected(reason: "Reconnecting to enable remote audio"))
                 if self.capabilities.allowsCasting { self.connectOnQueue(to: endpoint) }
@@ -3600,6 +3613,7 @@ public class NetworkManager: ObservableObject {
             if activeTransportKind == .usb, let connection {
                 teardownUsbSession(connection: connection, generation: connectionGeneration, reason: "pairing_removed")
             } else {
+                journal(.disconnect("pairing_removed"))
                 teardownCurrentSession()
                 setState(.idle)
             }
@@ -4092,6 +4106,7 @@ public class NetworkManager: ObservableObject {
                 }
                 let trust = sec_trust_copy_ref(securityTrust).takeRetainedValue()
                 guard let certificate = SecTrustGetCertificateAtIndex(trust, 0) else {
+                    self.journal(.failure("tls", "missing_certificate"))
                     completionHandler(false)
                     return
                 }
@@ -4101,16 +4116,19 @@ public class NetworkManager: ObservableObject {
                     .map { String(format: "%02X", $0) }
                     .joined(separator: ":")
                 if self.trustedHostCleanup[fingerprint] != nil {
+                    self.journal(.failure("pin", "forget_pending"))
                     completionHandler(false)
                     return
                 }
                 // Reconnect candidates must prove the saved PC's identity before any SCST exchange.
                 if let expectedFingerprint, fingerprint != expectedFingerprint {
+                    self.journal(.failure("pin", "fingerprint_mismatch"))
                     completionHandler(false)
                     return
                 }
                 if self.connectionSwitch.pending?.rollingBack == true,
                    fingerprint != self.connectionSelectedCredential?.fingerprint {
+                    self.journal(.failure("pin", "rollback_mismatch"))
                     completionHandler(false)
                     return
                 }
@@ -4121,6 +4139,7 @@ public class NetworkManager: ObservableObject {
                             credential: self.trustedCredentialStore.load(fingerprint: fingerprint)))
                 guard let identityCode = WifiHostIdentityPolicy.identityCode(
                     for: fingerprint) else {
+                    self.journal(.failure("pin", "invalid_identity"))
                     completionHandler(false)
                     return
                 }
@@ -4143,6 +4162,7 @@ public class NetworkManager: ObservableObject {
                     if !self.connectionHandoffInProgress { print("[IPAD][TLS_VERIFY] identity=unknown awaiting_confirmation") }
                     completionHandler(true)
                 case .rejected:
+                    self.journal(.failure("pin", "fingerprint_mismatch"))
                     self.hostIdentityConfirmationRequired = false
                     self.hostIdentityConfirmed = false
                     if !self.connectionHandoffInProgress { print("[IPAD][TLS_VERIFY] identity=mismatch accepted=false") }
@@ -4219,6 +4239,10 @@ public class NetworkManager: ObservableObject {
                   self.connection === connection else { return }
             if self.activeTransportKind == .usb,
                self.usbScdpConnection !== connection { return }
+            switch state {
+            case .waiting(let error), .failed(let error): self.journalSetupFailure(.networkError(error))
+            default: break
+            }
             if self.usbControlTLSAwaitingProof {
                 switch state {
                 case .failed, .cancelled, .waiting:
@@ -4234,7 +4258,7 @@ public class NetworkManager: ObservableObject {
                     if case .failed(let error) = state, case .tls = error {
                         self.logSwitch(.tlsFailed, route: self.committedConnectionRoute, reason: .identityUnavailable)
                     }
-                    self.handleStreamError("Connection change transport lost.")
+                    self.handleStreamError("Connection change transport lost.", setupFailure: nil)
                     return
                 }
             default: break
@@ -4277,7 +4301,7 @@ public class NetworkManager: ObservableObject {
                     return
                 }
                 self.handleStreamError(
-                    "Waiting for Windows host: \(error.localizedDescription)")
+                    "Waiting for Windows host: \(error.localizedDescription)", setupFailure: nil)
             case .ready:
                 self.connectionTimeoutWorkItem?.cancel()
                 if self.connectionHandoffInProgress && !self.connectionExpectedRetirement {
@@ -4400,18 +4424,19 @@ public class NetworkManager: ObservableObject {
         guard generation == connectionGeneration,
               hostIdentityConfirmed, !hostIdentityConfirmationRequired,
               let fingerprint = verifiedHostFingerprint else {
-            handleStreamError("TLS host identity was unavailable after verification.")
+            handleStreamError("TLS host identity was unavailable after verification.", setupFailure: .failure("tls", "identity_unavailable"))
             return
         }
         let stored = trustedCredentialStore.load(fingerprint: fingerprint)
         if connectionHandoffInProgress && !connectionPairingMatches(stored) {
+            journal(.failure("auth", "credential_mismatch"))
             recoverConnectionControlOnQueue(.identityUnavailable); return
         }
         trustedCredential = stored
         let deviceID = stored?.deviceID ?? trustedDeviceID
         let sessionID = stored?.sessionID ?? Data(repeating: 0, count: 16)
         guard let payload = WireProtocol.clientHello(deviceID: deviceID, sessionID: sessionID, name: UIDevice.current.name) else {
-            handleStreamError("Trusted device identity is malformed.")
+            handleStreamError("Trusted device identity is malformed.", setupFailure: .failure("auth", "malformed_identity"))
             return
         }
         print(stored == nil
@@ -4450,8 +4475,14 @@ public class NetworkManager: ObservableObject {
     }
 
     private func connectSavedWifiOnQueue() {
+        var knownRoutes = Set<NWEndpoint>()
+        func journalKind(_ endpoint: NWEndpoint, saved: NWEndpoint) -> ConnectionJournal.EndpointKind {
+            if endpoint == saved { return .persistedTarget }
+            return knownRoutes.contains(endpoint) ? .known : .recent
+        }
         if !capabilities.allowsCasting {
             guard let host = phoneResumeRecord?["host"], let context = currentResumeContext else {
+                journal(.skipped("no_target", detail: "stale_resume"))
                 rejectAdmission(.staleResume)
                 return
             }
@@ -4459,13 +4490,16 @@ public class NetworkManager: ObservableObject {
                 .resume(.init(host: host, port: Self.remoteControlPort), remoteControl: true, saved: context)
             }
             guard let saved = admittedEndpoint(resume(host)), pendingTrustedHostForget == nil,
-                  transportState == .idle || isDisconnectedOnQueue else { return }
-            for endpoint in reconnectEndpoints(saved: saved, fingerprint: context.fingerprint) {
+                  transportState == .idle || isDisconnectedOnQueue else {
+                journal(.skipped(pendingTrustedHostForget == nil ? "no_target" : "forget_pending"))
+                return
+            }
+            for endpoint in reconnectEndpoints(saved: saved, fingerprint: context.fingerprint, journalKnown: { knownRoutes = Set($0) }) {
                 guard let target = WifiReconnectTargetPolicy.target(from: endpoint), let name = target.host,
                       target.port == Self.remoteControlPort, admittedEndpoint(resume(name)) == endpoint,
                       !triedWifiReconnectTargets.contains(target) else { continue }
                 triedWifiReconnectTargets.insert(target)
-                connectOnQueue(to: endpoint, expectedFingerprint: context.fingerprint, intent: resume(name))
+                connectOnQueue(to: endpoint, expectedFingerprint: context.fingerprint, intent: resume(name), journalKind: journalKind(endpoint, saved: saved))
                 return
             }
             triedWifiReconnectTargets.removeAll()
@@ -4474,16 +4508,22 @@ public class NetworkManager: ObservableObject {
         }
         guard transportState == .idle || isDisconnectedOnQueue,
               pendingTrustedHostForget == nil, let saved = loadWifiReconnectEndpoint(),
-              !wifiTargetHasPendingCleanup(saved) else { return }
+              !wifiTargetHasPendingCleanup(saved) else {
+            journal(.skipped(pendingTrustedHostForget == nil ? "no_target" : "forget_pending"))
+            return
+        }
         let fingerprint = trustedHostFingerprintStore.load(endpoint: saved)
-        let endpoints = role == .secondaryRemote ? [saved] : (fingerprint.map { reconnectEndpoints(saved: saved, fingerprint: $0) } ?? [saved])
+        let endpoints = role == .secondaryRemote ? [saved] : (fingerprint.map { reconnectEndpoints(saved: saved, fingerprint: $0, journalKnown: { knownRoutes = Set($0) }) } ?? [saved])
         let routes = endpoints.compactMap { endpoint in
             WifiReconnectTargetPolicy.target(from: endpoint).map { ($0, endpoint) }
         }
         if routes.allSatisfy({ triedWifiReconnectTargets.contains($0.0) }) {
             triedWifiReconnectTargets.removeAll()
         }
-        guard let (target, endpoint) = routes.first(where: { !triedWifiReconnectTargets.contains($0.0) }) else { return }
+        guard let (target, endpoint) = routes.first(where: { !triedWifiReconnectTargets.contains($0.0) }) else {
+            journal(.skipped("no_target"))
+            return
+        }
         triedWifiReconnectTargets.insert(target)
         #if targetEnvironment(simulator)
         if let reconnectRouteForTesting {
@@ -4491,10 +4531,10 @@ public class NetworkManager: ObservableObject {
             return
         }
         #endif
-        connectOnQueue(to: endpoint, expectedFingerprint: fingerprint)
+        connectOnQueue(to: endpoint, expectedFingerprint: fingerprint, journalKind: journalKind(endpoint, saved: saved))
     }
 
-    private func reconnectEndpoints(saved: NWEndpoint, fingerprint: String) -> [NWEndpoint] {
+    private func reconnectEndpoints(saved: NWEndpoint, fingerprint: String, journalKnown: ([NWEndpoint]) -> Void) -> [NWEndpoint] {
         guard case .hostPort(let host, let port) = saved,
               let address = RemoteHostAddress.parse(String(describing: host)), address.kind != .dnsName else {
             return [saved]
@@ -4514,6 +4554,7 @@ public class NetworkManager: ObservableObject {
                 return target.endpoint
             }
         }
+        journalKnown(known)
         // Older pin records do not store the endpoint. Recover known DNS names from recent entries.
         let recentDNS = RecentRemoteHostStore.load(defaults: streamSettingsDefaults).compactMap { entry -> NWEndpoint? in
             guard entry.port == port.rawValue, let address = RemoteHostAddress.parse(entry.host),
@@ -4527,18 +4568,41 @@ public class NetworkManager: ObservableObject {
             discovered.filter { $0.1 == nil }.map { $0.0 }
     }
 
+    private func journal(_ event: ConnectionJournal.Event, generation: UInt64? = nil) {
+        dispatchPrecondition(condition: .onQueue(networkQueue))
+        let journalRole: StaticString?
+        if role == .secondaryRemote { journalRole = "secondaryRemote" }
+        else if remoteInputConnection || !capabilities.allowsCasting { journalRole = "remote" }
+        else if connection != nil { journalRole = "casting" }
+        else if case .begin = event { journalRole = "casting" }
+        else { journalRole = nil }
+        ConnectionJournal.shared.record(event, generation: generation ?? connectionGeneration, role: journalRole)
+    }
+
+    private func journalSetupFailure(_ event: ConnectionJournal.Event) {
+        if committedTransportGeneration != connectionGeneration { journal(event) }
+    }
+
     private func scheduleAutoReconnect() {
         dispatchPrecondition(condition: .onQueue(networkQueue))
-        guard !connectionHandoffInProgress, !connectionSwitch.offersReconnect else { return }
+        guard !connectionHandoffInProgress, !connectionSwitch.offersReconnect else {
+            journal(.skipped(connectionHandoffInProgress ? "handoff" : "offers_reconnect"))
+            return
+        }
         guard isForegroundActive,
               reconnectEnabled,
               pendingTrustedHostForget == nil, (role == .secondaryRemote ? secondaryRetryEndpoint != nil : hasReconnectTarget) else {
+            if !isForegroundActive { journal(.skipped("background")) }
+            else if !reconnectEnabled { journal(.skipped("disabled")) }
+            else if pendingTrustedHostForget != nil { journal(.skipped("forget_pending")) }
+            else { journal(.skipped("no_target")) }
             publishAutoReconnectAttempt(0) // Nothing is scheduled, so the screen must not say "Reconnecting".
             return
         }
         reconnectWorkItem?.cancel()
         if let target = savedWifiReconnectTarget,
            TailnetCastingDirectory.exhausted(host: target.host, port: target.port, attempts: reconnectAttempt) {
+            journal(.skipped("exhausted"))
             reconnectEnabled = false
             reconnectAttempt = 0
             reconnectWorkItem = nil
@@ -4549,16 +4613,32 @@ public class NetworkManager: ObservableObject {
         let delay = TrustedReconnectPolicy.delay(forAttempt: reconnectAttempt)
         reconnectAttempt += 1
         publishAutoReconnectAttempt(reconnectAttempt)
+        journal(.scheduled(reconnectAttempt, delay))
         print("[IPAD][AUTO_RECONNECT_ATTEMPT] attempt=\(reconnectAttempt) delay=\(delay)")
         let generation = connectionGeneration
         let resumeContext = capabilities.allowsCasting ? nil : currentResumeContext
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.connectionGeneration == generation, self.isForegroundActive, self.reconnectEnabled else { return }
+            guard let self, self.connectionGeneration == generation, self.isForegroundActive, self.reconnectEnabled else {
+                if let self {
+                    if self.connectionGeneration != generation {
+                        self.journal(.skipped("no_target", detail: "superseded"), generation: generation)
+                    } else {
+                        self.journal(.skipped(self.isForegroundActive ? "disabled" : "background"), generation: generation)
+                    }
+                } else {
+                    ConnectionJournal.shared.record(.skipped("disabled", detail: "manager_released"), generation: generation, role: nil)
+                }
+                return
+            }
             guard self.capabilities.allowsCasting || self.currentResumeContext == resumeContext else {
+                self.journal(.skipped("no_target", detail: "stale_resume"), generation: generation)
                 self.rejectAdmission(.staleResume)
                 return
             }
-            guard self.connection == nil else { return }
+            guard self.connection == nil else {
+                self.journal(.skipped("no_target", detail: "already_connected"), generation: generation)
+                return
+            }
             print("[IPAD][AUTO_RECONNECT_BEGIN] endpoint=persisted_target")
             self.connectSavedWifiOnQueue()
         }
@@ -4574,6 +4654,7 @@ public class NetworkManager: ObservableObject {
               credential.deviceID == payload.subdata(in: 16..<32),
               credential.hostID == payload.subdata(in: 32..<48),
               credential.secret.count == 32 else {
+            journal(.failure("auth", "credential_mismatch"))
             if connectionHandoffInProgress { failConnectionControlOnQueue(.identityUnavailable); return }
             setState(.authFailed(reason: "Trusted Host credential is missing or does not match."))
             return
@@ -5860,7 +5941,7 @@ public class NetworkManager: ObservableObject {
                 "action=preserve_transient")
             return
         }
-        handleStreamError("Control send error: \(error)")
+        handleStreamError("Control send error: \(error)", setupFailure: .networkError(error))
     }
 
     private func enqueueControlData(
@@ -5996,7 +6077,7 @@ public class NetworkManager: ObservableObject {
         }
         if isComplete {
             if handleConnectionRetirementOnQueue(connection: connection, generation: generation, source: .eof) { return }
-            handleStreamError("Server closed the stream.")
+            handleStreamError("Server closed the stream.", setupFailure: .failure("tcp", "peer_closed"))
             return
         }
         if transferReceiveHasCapacity { receiveWireChunk(generation: generation) }
@@ -6020,7 +6101,7 @@ public class NetworkManager: ObservableObject {
                 "action=preserve_transient_receive_stopped")
             return
         }
-        handleStreamError("SCST receive error: \(error.localizedDescription)")
+        handleStreamError("SCST receive error: \(error.localizedDescription)", setupFailure: .networkError(error))
     }
 
     private func handleWireParserEvent(_ event: WireParserEvent, generation: UInt64) {
@@ -6080,7 +6161,12 @@ public class NetworkManager: ObservableObject {
             }
             guard hostIdentityConfirmed, !hostIdentityConfirmationRequired, validPayload,
                   wifiAuthentication.receive(header.type, accepted: payload.first == 1) else {
-                handleStreamError("Unexpected authentication stage."); return
+                if validPayload, payload.first == 0, header.type == .authResult || header.type == .trustedAuthResult {
+                    journalSetupFailure(.authRefusal(String(decoding: payload.dropFirst(), as: UTF8.self)))
+                } else {
+                    journalSetupFailure(.failure("auth", "unexpected_stage"))
+                }
+                handleStreamError("Unexpected authentication stage.", setupFailure: nil); return
             }
         }
         guard wireAuthenticatedGeneration == generation else {
@@ -6101,11 +6187,12 @@ public class NetworkManager: ObservableObject {
                 return
             }
             guard header.type == .authResult, !payload.isEmpty else {
-                handleStreamError("Expected a framed authentication response.")
+                handleStreamError("Expected a framed authentication response.", setupFailure: .failure("auth", "expected_auth_result"))
                 return
             }
             let accepted = payload[0] != 0
             let reason = String(data: payload.dropFirst(), encoding: .utf8) ?? ""
+            if !accepted { journal(.authRefusal(reason)) }
             if !accepted, remoteInputConnection, reason == "EndedByHost" {
                 finishHostEndedSession()
                 return
@@ -6186,6 +6273,7 @@ public class NetworkManager: ObservableObject {
 
         case .trustedAuthResult:
             guard !payload.isEmpty, payload[0] != 0 else {
+                journal(.failure("auth", "trusted_auth_denied"))
                 if connectionHandoffInProgress { recoverConnectionControlOnQueue(.identityUnavailable); return }
                 setState(.authFailed(reason: "Trusted device authentication failed."))
                 return
@@ -7553,6 +7641,7 @@ public class NetworkManager: ObservableObject {
               wireAuthenticatedGeneration == generation,
               committedTransportGeneration != generation else { return }
         committedTransportGeneration = generation
+        journal(.connected)
         committedRealtimeMode = mode
         if !adaptiveQualityTransport { reconnectAttempt = 0 }
         refreshAdaptiveQualityPreferenceOnQueue()
@@ -7817,11 +7906,13 @@ public class NetworkManager: ObservableObject {
     // MARK: - Private: Stream Error Helper
 
     private func recordRemoteDisconnect(_ code: String) {
+        if connection != nil || remoteInputConnection { journal(.disconnect(code)) }
         if remoteInputConnection { recordDiagnosticLine("[REMOTE] disconnect reason=\(code)") }
     }
 
-    private func handleStreamError(_ reason: String) {
+    private func handleStreamError(_ reason: String, setupFailure: ConnectionJournal.Event? = .failure("tcp", "setup_protocol_error")) {
         dispatchPrecondition(condition: .onQueue(networkQueue))
+        if let setupFailure { journalSetupFailure(setupFailure) }
         if usbControlTLSAwaitingProof { failSecureUsbOnQueue(); return }
         if connectionHandoffInProgress || connectionSwitch.pending != nil {
             if recoverConnectionControlOnQueue(.connectionLost) { return }
@@ -8966,6 +9057,7 @@ public class NetworkManager: ObservableObject {
     }
 
     private func failSecureUsbOnQueue(_ reason: ConnectionReason = .proofFailed) {
+        journalSetupFailure(reason == .deadlineExceeded ? .failure("setup_timeout", "usb_proof_deadline") : .failure("auth", "usb_proof_failed"))
         if connectionHandoffInProgress {
             if let old = connection, handleConnectionRetirementOnQueue(connection: old, generation: connectionGeneration) { return }
             logSwitch(.tlsFailed, route: .usb, reason: reason)
@@ -9008,8 +9100,9 @@ public class NetworkManager: ObservableObject {
                         self.networkQueue.asyncAfter(deadline: .now() + remaining, execute: deadline)
                         return
                     }
+                    self.journal(.failure("setup_timeout", "usb_identity_deadline"))
                     self.usbIdentity.abandon()
-                    if pongPending { self.handleStreamError("USB readiness Pong write timed out.") }
+                    if pongPending { self.handleStreamError("USB readiness Pong write timed out.", setupFailure: nil) }
                     else { self.finishUsbIdentityOnQueue(generation: generation, identified: false) }
                 }
                 usbIdentityDeadline = deadline
@@ -9020,7 +9113,7 @@ public class NetworkManager: ObservableObject {
                       self.wireAuthenticatedGeneration == nil else { return }
                 guard error == nil else {
                     self.usbIdentity.abandon()
-                    self.handleStreamError("USB readiness Pong write failed."); return
+                    self.handleStreamError("USB readiness Pong write failed.", setupFailure: error.map(ConnectionJournal.Event.networkError)); return
                 }
                 self.usbReadinessPongWrittenGeneration = generation
                 if flags == USBSessionIdentityProof.optInFlag {
@@ -9076,6 +9169,7 @@ public class NetworkManager: ObservableObject {
         usbIdentityDeadline?.cancel(); usbIdentityDeadline = nil
         if !identified { usbIdentity.abandon() }
         guard identified else {
+            journalSetupFailure(.failure("auth", "usb_identity_unverified"))
             if usbControlTLSAwaitingProof { failSecureUsbOnQueue(); return }
             if connectionHandoffInProgress { recoverConnectionControlOnQueue(.identityUnavailable); return }
             teardownCurrentSession()
@@ -9162,6 +9256,7 @@ public class NetworkManager: ObservableObject {
             guard let self, self.connectionSwitch.offersReconnect,
                   let endpoint = self.connectionSelectedEndpoint ?? self.loadWifiReconnectEndpoint() else { return }
             self.resetConnectionControlOnQueue()
+            if self.connection != nil { self.journal(.disconnect("manual_reconnect")) }
             self.teardownCurrentSession()
             self.usbListenerExplicitlyStarted = false
             self.usbListener?.cancel(); self.usbListener = nil
@@ -9583,6 +9678,7 @@ public class NetworkManager: ObservableObject {
         logSwitch(.retirement, route: committedConnectionRoute, source: source)
         // Retain the ordinary listener and bounded transaction through expected retirement.
         old.stateUpdateHandler = nil
+        journal(.disconnect("handoff"))
         teardownCurrentSession()
         pairedControlGeneration = nil; connectionAdvertisement = 0
         resetConnectionPresentationOnQueue()
@@ -9614,6 +9710,7 @@ public class NetworkManager: ObservableObject {
             // An interrupted restore dial spends the existing rollback budget.
             // Retire its authority so the next dial must authenticate afresh.
             connectionSwitch.resetRollbackAttempt()
+            journal(.disconnect("connection_lost"))
             teardownCurrentSession()
             resetConnectionPresentationOnQueue()
             setState(.listening)
@@ -9638,6 +9735,7 @@ public class NetworkManager: ObservableObject {
             reconnectEnabled = false
             reconnectWorkItem?.cancel(); reconnectWorkItem = nil
             eraseConnectionProofOnQueue()
+            if connection != nil { journal(.disconnect("rollback")) }
             if connection != nil { teardownCurrentSession() }
             resetConnectionPresentationOnQueue()
             usbListenerExplicitlyStarted = true
@@ -9665,6 +9763,7 @@ public class NetworkManager: ObservableObject {
         eraseConnectionProofOnQueue(); closeRoutePreparationOnQueue()
         usbListenerExplicitlyStarted = false
         closeUSBListenerOnQueue()
+        if connection != nil { journal(.disconnect("rollback")) }
         if connection != nil { teardownCurrentSession() }
         resetConnectionPresentationOnQueue()
         setState(.disconnected(reason: "Reconnecting over Wi-Fi."))
@@ -9717,6 +9816,7 @@ public class NetworkManager: ObservableObject {
             // No automatic bounce or unproven replacement remains after Accepted.
             usbListenerExplicitlyStarted = false
             closeUSBListenerOnQueue()
+            if connection != nil { journal(.disconnect("handoff_failed")) }
             if connection != nil { teardownCurrentSession() } else { transportTelemetry.stopLogging() }
             setState(.disconnected(reason: "Connection change failed"))
         }

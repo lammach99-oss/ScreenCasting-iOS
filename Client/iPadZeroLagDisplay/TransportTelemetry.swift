@@ -1,5 +1,6 @@
 import Foundation
 import QuartzCore
+import Network
 
 struct ClientFreshFrameRateSample {
     let generation: UInt64
@@ -440,6 +441,156 @@ final class SequenceLatencyReporter {
     }
 }
 
+/// All managers (including the second Remote slot) share one writer and pruning queue.
+final class ConnectionJournal {
+    static let fileQueue = DispatchQueue(label: "com.iPadCasting.telemetry-file", qos: .utility)
+    static let shared = ConnectionJournal()
+    enum EndpointKind: String { case persistedTarget = "persisted_target", bonjour, recent, known, manual }
+    enum Event {
+        case connected
+        case disconnect(String)
+        case scheduled(Int, TimeInterval)
+        case skipped(StaticString, detail: StaticString? = nil)
+        case begin(EndpointKind, tailnet: Bool)
+        case failure(StaticString, StaticString)
+        case networkError(NWError)
+        case appState(StaticString)
+
+        static func dial(_ endpoint: NWEndpoint, kind: EndpointKind) -> Event {
+            if case .service = endpoint { return .begin(.bonjour, tailnet: false) }
+            let host = WifiReconnectTargetPolicy.target(from: endpoint)?.host
+            return .begin(kind, tailnet: host.flatMap(RemoteHostAddress.parse)?.isTailnet == true)
+        }
+
+        // Host refusals can contain arbitrary UTF-8. Only these local codes leave this boundary.
+        static func authRefusal(_ reason: String) -> Event {
+            switch reason {
+            case "EndedByHost": return .failure("refused", "host_ended")
+            case "Remote control is off.": return .failure("refused", "remote_disabled")
+            case "The PC's screen is busy.": return .failure("refused", "screen_busy")
+            case "This PC is casting. Stop casting on the PC to control it remotely.": return .failure("refused", "casting")
+            case "Pairing is closed on this PC.": return .failure("refused", "pairing_closed")
+            case "Incorrect PIN.": return .failure("auth", "incorrect_pin")
+            case "PIN required.": return .failure("auth", "pin_required")
+            case "Trusted device authentication failed.": return .failure("auth", "trusted_auth_denied")
+            default: return .failure("auth", "denied")
+            }
+        }
+
+        var fields: String {
+            switch self {
+            case .connected: return "connected"
+            case .disconnect(let code):
+                switch code {
+                case "local_stop", "host_ended", "network_failed", "network_cancelled", "peer_closed",
+                     "desktop_change", "invalid_secure_state", "invalid_first_picture", "missing_first_picture",
+                     "presentation_timeout", "timed_video_transition", "invalid_header", "receive_error",
+                     "pairing_removed", "remote_audio_reconnect", "manual_reconnect", "connection_lost",
+                     "handoff", "rollback", "handoff_failed":
+                    return "disconnect reason=\(code)"
+                default: return "disconnect reason=stream_error"
+                }
+            case .scheduled(let attempt, let delay): return "reconnect_scheduled attempt=\(attempt) delay=\(delay)"
+            case .skipped(let why, let detail): return "reconnect_skipped why=\(why)" + (detail.map { " detail=\($0)" } ?? "")
+            case .begin(let kind, let tailnet): return "reconnect_begin endpoint=\(kind.rawValue) tailnet=\(tailnet)"
+            case .failure(let stage, let code): return "connect_failed stage=\(stage) detail=\(code)"
+            case .networkError(let error):
+                switch error {
+                case .posix(let code):
+                    let stage = code == .ECONNREFUSED ? "refused" : "tcp"
+                    let name: String
+                    switch code {
+                    case .ECONNREFUSED: name = "ECONNREFUSED"
+                    case .ECONNRESET: name = "ECONNRESET"
+                    case .ETIMEDOUT: name = "ETIMEDOUT"
+                    case .ENETDOWN: name = "ENETDOWN"
+                    case .ENETUNREACH: name = "ENETUNREACH"
+                    case .EHOSTUNREACH: name = "EHOSTUNREACH"
+                    default: name = String(describing: code)
+                    }
+                    let detail = name.range(of: #"^E[A-Z0-9]+$"#, options: .regularExpression) != nil
+                        ? name : "posix_\(code.rawValue)"
+                    return "connect_failed stage=\(stage) detail=\(detail)"
+                case .tls(let status): return "connect_failed stage=tls detail=tls_\(status)"
+                case .dns(let code): return "connect_failed stage=tcp detail=dns_\(code)"
+                @unknown default: return "connect_failed stage=tcp detail=unknown"
+                }
+            case .appState(let state): return "app_state state=\(state)"
+            }
+        }
+    }
+
+    private let directory: URL?
+    private let byteLimit: Int
+    private lazy var timestamp: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
+    }()
+
+    init(directory: URL? = nil, byteLimit: Int = 512 * 1024) {
+        self.directory = directory
+        self.byteLimit = byteLimit
+    }
+
+    static func isJournal(_ url: URL) -> Bool {
+        url.lastPathComponent.range(of: #"^ScreenCasting-Connection-[0-9]{8}(-([2-9]|[1-9][0-9]+))?\.log$"#,
+                                    options: .regularExpression) != nil
+    }
+
+    func record(_ event: Event, generation: UInt64, role: StaticString?, at date: Date = Date()) {
+        Self.fileQueue.async {
+            do {
+                guard let directory = self.directory ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+                let stamp = self.timestamp.string(from: date)
+                let day = stamp.prefix(10).replacingOccurrences(of: "-", with: "")
+                let roleField = role.map { " role=\($0)" } ?? ""
+                let bytes = Data("\(stamp) \(event.fields) generation=\(generation)\(roleField)\n".utf8)
+                guard bytes.count <= self.byteLimit else { return }
+                let manager = FileManager.default
+                try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+                let keys: Set<URLResourceKey> = [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]
+                let entries = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))
+                var journals = try entries.filter { url in
+                    guard Self.isJournal(url) else { return false }
+                    let values = try url.resourceValues(forKeys: keys)
+                    return values.isRegularFile == true && values.isSymbolicLink != true
+                }.sorted {
+                    $0.deletingPathExtension().lastPathComponent.compare(
+                        $1.deletingPathExtension().lastPathComponent, options: .numeric) == .orderedAscending
+                }
+                let stem = "ScreenCasting-Connection-\(day)"
+                var url = directory.appendingPathComponent(stem + ".log")
+                if let last = journals.last(where: { $0.deletingPathExtension().lastPathComponent == stem ||
+                    $0.lastPathComponent.hasPrefix(stem + "-") }) {
+                    url = last
+                    let size = try last.resourceValues(forKeys: keys).fileSize ?? self.byteLimit
+                    if size > self.byteLimit - bytes.count {
+                        let suffix = last.deletingPathExtension().lastPathComponent.dropFirst(stem.count + 1)
+                        let (next, overflow) = (Int(suffix) ?? 1).addingReportingOverflow(1)
+                        guard !overflow else { return }
+                        url = directory.appendingPathComponent("\(stem)-\(next).log")
+                    }
+                }
+                if !journals.contains(url) {
+                    try Data().write(to: url, options: .withoutOverwriting)
+                    journals.append(url)
+                }
+                let handle = try FileHandle(forWritingTo: url)
+                defer { try? handle.close() }
+                try handle.seekToEnd()
+                try handle.write(contentsOf: bytes)
+                for old in journals.filter({ $0 != url }).prefix(max(0, journals.count - 7)) {
+                    try manager.removeItem(at: old)
+                }
+            } catch {
+                print("[ConnectionJournal] Unable to persist journal event")
+            }
+        }
+    }
+}
+
 final class TransportTelemetry {
     private enum PersistentLogError: Error {
         case documentsDirectoryUnavailable
@@ -594,7 +745,7 @@ final class TransportTelemetry {
         wrongEndpoint: 0)
     private var latestBitrateMbps: Double = 20
     private let pendingLimit = 8
-    private let fileQueue = DispatchQueue(label: "com.iPadCasting.telemetry-file", qos: .utility)
+    private let fileQueue = ConnectionJournal.fileQueue
     private var exportTimer: DispatchSourceTimer?
     private var exportFileURL: URL?
     private var exportStartedAt: TimeInterval = 0
@@ -1401,7 +1552,7 @@ final class TransportTelemetry {
 
     private static func isManagedPersistentLog(_ url: URL) -> Bool {
         let name = url.lastPathComponent
-        return (name.hasPrefix("ScreenCasting-Telemetry-") &&
+        return ConnectionJournal.isJournal(url) || (name.hasPrefix("ScreenCasting-Telemetry-") &&
                 url.pathExtension == "csv") ||
                (name.hasPrefix("ScreenCasting-Frame-Telemetry-") &&
                 url.pathExtension == "csv") ||
@@ -1418,7 +1569,7 @@ final class TransportTelemetry {
         var logs: [(url: URL, size: Int, modified: Date)] = []
         for url in candidates {
             // Automatic retention owns only the timestamped filenames generated by this logger.
-            guard url.lastPathComponent.range(
+            guard ConnectionJournal.isJournal(url) || url.lastPathComponent.range(
                 of: #"^ScreenCasting-((Frame-)?Telemetry-[0-9]{8}-[0-9]{6}-[0-9A-F]{8}\.csv|Diagnostics-[0-9]{8}-[0-9]{6}-[0-9A-F]{8}\.log)$"#,
                 options: .regularExpression) != nil else { continue }
             let values = try url.resourceValues(forKeys: keys)

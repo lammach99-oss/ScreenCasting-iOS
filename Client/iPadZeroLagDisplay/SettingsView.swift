@@ -694,7 +694,7 @@ private struct PhoneLogExport: View {
         let urls = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isRegularFileKey])) ?? []
         files = urls.filter { url in
             let name = url.lastPathComponent
-            return ((name.hasPrefix("ScreenCasting-Diagnostics-") && url.pathExtension == "log") ||
+            return (ConnectionJournal.isJournal(url) || (name.hasPrefix("ScreenCasting-Diagnostics-") && url.pathExtension == "log") ||
                 ((name.hasPrefix("ScreenCasting-Telemetry-") || name.hasPrefix("ScreenCasting-Frame-Telemetry-")) && url.pathExtension == "csv"))
                 && (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
         }.sorted { $0.lastPathComponent > $1.lastPathComponent }
