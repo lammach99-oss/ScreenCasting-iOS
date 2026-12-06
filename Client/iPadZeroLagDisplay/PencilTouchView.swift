@@ -164,6 +164,7 @@ struct LifetimeIdentityMap<Key: Hashable> {
 }
 
 struct DirectTouchGestureStateMachine {
+    var zoomLocked = false
     private struct Contact {
         let id: UInt64
         let beganAt: TimeInterval
@@ -177,6 +178,7 @@ struct DirectTouchGestureStateMachine {
         let first: UInt64
         let second: UInt64
         let beganAt: TimeInterval
+        var previousCenter: CGPoint
         let initialSpan: CGFloat
         var points: [UInt64: CGPoint]
         var completed: Set<UInt64> = []
@@ -289,7 +291,7 @@ struct DirectTouchGestureStateMachine {
             let span = distance(first.point, point)
             state = .twoFinger(TwoFingerGesture(
                 first: primary, second: id, beganAt: first.beganAt,
-                initialSpan: span,
+                previousCenter: midpoint(first.point, point), initialSpan: span,
                 points: [primary: first.point, id: point],
                 validTap: first.maxExcursion <= tapMovement))
         case .scrolling:
@@ -365,11 +367,22 @@ struct DirectTouchGestureStateMachine {
         case .horizontalScrolling(let primary) where primary == id:
             return wheel(action: .horizontalWheel, points: previousPoint.x - point.x, target: point)
         case .twoFinger(var pair):
-            guard pair.completed.isEmpty, !pair.pinching else { return [] }
+            guard pair.completed.isEmpty, zoomLocked || !pair.pinching else { return [] }
             pair.points[id] = point
             pair.validTap = pair.validTap && contact.maxExcursion <= tapMovement
             let first = pair.points[pair.first] ?? .zero
             let second = pair.points[pair.second] ?? .zero
+            let center = midpoint(first, second)
+            let previous = pair.previousCenter
+            pair.previousCenter = center
+            if zoomLocked {
+                state = .twoFinger(pair)
+                let dx = center.x - previous.x
+                let dy = center.y - previous.y
+                let horizontal = abs(dx) > abs(dy)
+                return wheel(action: horizontal ? .horizontalWheel : .verticalWheel,
+                             points: horizontal ? -dx : dy, target: center)
+            }
             let span = distance(first, second)
             if pair.initialSpan > 0, span > 0,
                abs(span - pair.initialSpan) >= 11 && abs(log(span / pair.initialSpan)) >= 0.05 {
@@ -1101,6 +1114,10 @@ public class PencilUIKitView: UIView, UIPencilInteractionDelegate {
     public var onOpenSettings: (() -> Void)?
     /// A right-click, drag, pinch or scroll was recognised; drives the first-use toasts.
     var onGestureHint: ((GestureHint) -> Void)?
+    var zoomLocked: Bool {
+        get { directGesture.zoomLocked }
+        set { directGesture.zoomLocked = newValue }
+    }
     var requiresVideoHit = false
     var localGestureOwnsInput = false
     private let directTouchAllowed: Bool
@@ -1437,7 +1454,8 @@ public class PencilUIKitView: UIView, UIPencilInteractionDelegate {
         session.clearTextHistory?()
         let id = session.engine.allocateContactID()
         v2IDs[key] = id
-        session.engine.begin(id: id, pencil: pencil, point: point, normalized: mapped, tapCount: tapCount)
+        session.engine.begin(id: id, pencil: pencil, point: point, normalized: mapped,
+                             tapCount: tapCount, zoomLocked: zoomLocked)
     }
 
     func endV2Contact(_ key: ObjectIdentifier, point: CGPoint, cancelled: Bool, session: IPadInputSession) {
@@ -1784,6 +1802,11 @@ public class PencilUIKitView: UIView, UIPencilInteractionDelegate {
     }
 
     @objc private func handleExternalPointerPinch(_ recognizer: UIPinchGestureRecognizer) {
+        if zoomLocked {
+            externalPinch.retire()
+            if inputSession?.engine.isExternalTransforming == true { inputSession?.engine.endExternalTransform() }
+            return
+        }
         if let session = inputSession {
             session.engine.withPointerCommand(recognizer.modifierFlags.contains(.command)) {
                 if recognizer.state == .began { v2PinchScale = recognizer.scale; session.clearTextHistory?(); session.engine.beginExternalTransform() }
@@ -1870,7 +1893,7 @@ public class PencilUIKitView: UIView, UIPencilInteractionDelegate {
     func emitDirectOutputs(_ outputs: [DirectTouchGestureOutput]) {
         // Hints count only what was actually sent, so a dropped gesture never spends a toast.
         var delivered: [DirectTouchGestureOutput] = []
-        defer { if let hint = GestureHint.from(delivered) { onGestureHint?(hint) } }
+        defer { if let hint = GestureHint.from(delivered, zoomLocked: zoomLocked) { onGestureHint?(hint) } }
         for output in outputs {
             switch output {
             case .directTouch(let phase, let id, let point, let pressure):

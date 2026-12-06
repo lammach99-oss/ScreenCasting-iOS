@@ -9,6 +9,60 @@ import UIKit
         e.physicalKeyIsDown = { _ in nil }
         return e
     }
+    func testZoomLockIsSampledOnFirstContactOfEachTrackpadGesture() {
+        let e = engine()
+        e.mode = .trackpad
+        e.zoomAvailable = true
+        e.inertiaEnabled = false
+        var events: [IPadInputEvent] = []
+        e.emit = { events.append($0) }
+
+        for locked in [true, false] {
+            events.removeAll()
+            e.begin(id: 1, pencil: false, point: .zero, normalized: .zero, zoomLocked: locked)
+            e.begin(id: 2, pencil: false, point: CGPoint(x: 20, y: 0), normalized: .zero,
+                    zoomLocked: !locked)
+            // Double the span while moving the centroid by (10, 12).
+            let first = CGPoint(x: 0, y: 12)
+            let second = CGPoint(x: 40, y: 12)
+            e.moveBatch([(1, first, .zero), (2, second, .zero)])
+            e.end(id: 1, point: first, normalized: .zero, cancelled: false)
+            e.end(id: 2, point: second, normalized: .zero, cancelled: false)
+            XCTAssertEqual(events, locked ? [.pointer(3, 0, 60, -50)] : [.pointer(4, 0, 1200, 0)])
+        }
+    }
+
+    func testZoomLockSuppressesInPlacePinchWithoutRightClick() {
+        let e = engine()
+        e.mode = .trackpad
+        e.zoomAvailable = true
+        e.inertiaEnabled = false
+        var events: [IPadInputEvent] = []
+        e.emit = { events.append($0) }
+
+        e.begin(id: 1, pencil: false, point: CGPoint(x: 40, y: 0), normalized: .zero, zoomLocked: true)
+        e.begin(id: 2, pencil: false, point: CGPoint(x: 60, y: 0), normalized: .zero, zoomLocked: true)
+        // Symmetric pinch around centroid (50, 0): span doubles without centroid translation.
+        let first = CGPoint(x: 30, y: 0)
+        let second = CGPoint(x: 70, y: 0)
+        e.moveBatch([(1, first, .zero), (2, second, .zero)])
+        e.end(id: 1, point: first, normalized: .zero, cancelled: false)
+        e.end(id: 2, point: second, normalized: .zero, cancelled: false)
+        XCTAssertTrue(events.isEmpty)
+    }
+
+    func testDefaultIPadTrackpadGestureZooms() {
+        let e = engine()
+        e.mode = .trackpad
+        e.zoomAvailable = true
+        var events: [IPadInputEvent] = []
+        e.emit = { events.append($0) }
+        e.begin(id: 1, pencil: false, point: .zero, normalized: .zero)
+        e.begin(id: 2, pencil: false, point: CGPoint(x: 20, y: 0), normalized: .zero)
+        e.moveBatch([(1, .zero, .zero), (2, CGPoint(x: 40, y: 0), .zero)])
+        XCTAssertEqual(events, [.pointer(4, 0, 1200, 0)])
+    }
+
     func testUncertaintyReleaseCannotRestoreCommandForAnUnmodifiedClick() {
         for command: UInt16 in [0xe3,0xe7] {
             var now: TimeInterval = 0; let e = engine { now }

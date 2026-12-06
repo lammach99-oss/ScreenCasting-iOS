@@ -12,6 +12,18 @@ final class GestureHelpTests: XCTestCase {
         XCTAssertEqual(GestureHint.from([.directTouch(.down, 7, p, 255), .directTouch(.update, 7, p, 255)]), .drag)
     }
 
+    func testPhoneGuideAndToastRespectZoomLock() {
+        XCTAssertEqual(PhoneGestureHelp.items(zoomLocked: true).first { $0.gesture == "Pinch" }?.result,
+                       "Zoom is locked")
+        XCTAssertEqual(PhoneGestureHelp.items(zoomLocked: false).first { $0.gesture == "Pinch" }?.result,
+                       "Zoom on the PC")
+        XCTAssertNil(GestureHint.from([.pointer(.zoomWheel, p, 120)], zoomLocked: true))
+        XCTAssertEqual(GestureHint.from([.pointer(.zoomWheel, p, 120)], zoomLocked: false), .zoom)
+        XCTAssertEqual(GestureHint.from([.pointer(.rightClick, p, 0)], zoomLocked: true), .rightClick)
+        XCTAssertEqual(GestureHint.from([.directTouch(.down, 7, p, 255), .directTouch(.update, 7, p, 255)],
+                                        zoomLocked: true), .drag)
+    }
+
     func testPlainTapsWheelsAndPanelOpenGetNoToast() {
         XCTAssertNil(GestureHint.from([.directTouch(.down, 7, p, 255), .directTouch(.up, 7, p, 255)]))
         XCTAssertNil(GestureHint.from([.pointer(.verticalWheel, p, 120)]), "scroll is reported once per swipe, not per wheel step")

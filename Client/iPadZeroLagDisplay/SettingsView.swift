@@ -10,6 +10,9 @@ import SwiftUI
 @MainActor public struct SettingsView: View {
 
     @State private var phoneForgetTarget: RecentRemoteHost?
+    @State private var phoneRenamePin: String?
+    @State private var phoneRenameDraft = ""
+    @State private var phoneCustomNames = PhonePCNameStore().all
     @State private var phoneHistory: [RecentRemoteHost] = []
     private var phone: Bool { networkManager.capabilities.family == .phone }
 
@@ -103,10 +106,23 @@ import SwiftUI
                         LabeledContent("PC identity code", value: code)
                     }
                     ForEach(phoneHistory) { host in
-                        DisclosureGroup(PhonePCNameStore().title(host: host.host, defaultTitle:
-                            PhonePCCard.name(host: host.host, advertised: PhonePCPreferences.names[host.host]))) {
-                            LabeledContent("Address", value: host.host)
+                        let pin = PhonePCNameStore().pin(host: host.host)
+                        let defaultTitle = PhonePCCard.name(host: host.host, advertised: PhonePCPreferences.names[host.host])
+                        let title = PhonePCNameStore.title(defaultTitle: defaultTitle, pin: pin, names: phoneCustomNames)
+                        DisclosureGroup {
                             Button("Forget saved PC", role: .destructive) { phoneForgetTarget = host }
+                        } label: {
+                            VStack(alignment: .leading) {
+                                Text(title)
+                                Text(host.host).font(.subheadline).foregroundStyle(.secondary)
+                            }
+                        }
+                        if let pin {
+                            Button {
+                                phoneRenameDraft = title
+                                phoneRenamePin = pin
+                            } label: { Label("Rename", systemImage: "pencil") }
+                            .accessibilityHint("Rename \(title) at \(host.host)")
                         }
                     }
                     .confirmationDialog("Forget this saved PC?", isPresented: Binding(
@@ -155,6 +171,9 @@ import SwiftUI
                     padSections
                 }
             }
+            .modifier(PhonePCRenameAlert(pin: $phoneRenamePin, draft: $phoneRenameDraft) {
+                phoneCustomNames = PhonePCNameStore().all
+            })
             .scrollContentBackground(.hidden)
             .background(phone ? Color(uiColor: .systemGroupedBackground) : Color(uiColor: SessionInk.canvas))
             .sheet(isPresented: $isTransferPresented) {

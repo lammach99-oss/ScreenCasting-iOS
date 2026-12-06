@@ -85,6 +85,20 @@ final class SessionPanelTests: XCTestCase {
         XCTAssertNil(PhoneRailLayout.screenReason([here, next]))
     }
 
+    func testZoomLockRoundTripsPerPC() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertFalse(PhonePCPreferences.zoomLocked(for: "first", defaults: defaults))
+        PhonePCPreferences.setZoomLocked(true, for: "first", defaults: defaults)
+        XCTAssertTrue(PhonePCPreferences.zoomLocked(for: "first", defaults: defaults))
+        XCTAssertFalse(PhonePCPreferences.zoomLocked(for: "second", defaults: defaults))
+        PhonePCPreferences.setZoomLocked(false, for: "first", defaults: defaults)
+        XCTAssertFalse(PhonePCPreferences.zoomLocked(for: "first", defaults: defaults))
+        PhonePCPreferences.setZoomLocked(true, for: "", defaults: defaults)
+        XCTAssertFalse(PhonePCPreferences.zoomLocked(for: "", defaults: defaults))
+    }
+
     func testCollapsePreferenceRoundTripsPerPC() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

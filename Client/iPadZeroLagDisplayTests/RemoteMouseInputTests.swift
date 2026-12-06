@@ -38,6 +38,85 @@ final class RemoteMouseInputTests: XCTestCase {
         XCTAssertTrue(surface.hitTest(center, with: nil) === surface.touchView)
     }
 
+    @MainActor func testZoomLockKeepsLocalTransformAllowsPanAndExplicitFit() throws {
+        let surface = ConnectedPresentationContainer(frame: CGRect(x: 0, y: 0, width: 400, height: 300),
+                                                    pencilInteractionsEnabled: false)
+        let controls = LocalViewportControls()
+        surface.configureLocalViewport(controls)
+        surface.layoutIfNeeded()
+        surface.setBaseViewport(VideoContentViewport(rect: CGRect(x: 0, y: 0, width: 1, height: 1)))
+        surface.setZoomLocked(true)
+        controls.beginZoom(locked: true)
+        XCTAssertGreaterThan(controls.scale, 1)
+        let center = CGPoint(x: 200, y: 150)
+        let gesture = try XCTUnwrap(surface.hitTest(center, with: nil) as? LocalViewportGestureView)
+        let first = NSObject(), second = NSObject()
+        let a = ObjectIdentifier(first), b = ObjectIdentifier(second)
+        var scroll: CGPoint?
+        gesture.scroll = { scroll = $0 }
+        let transform = surface.metalView.transform
+        gesture.update([a: center, b: CGPoint(x: 220, y: 150)], phase: .began)
+        gesture.update([b: CGPoint(x: 260, y: 150)], phase: .moved)
+        XCTAssertEqual(scroll, CGPoint(x: 20, y: 0))
+        XCTAssertEqual(surface.metalView.transform, transform)
+        gesture.update([b: .zero], phase: .ended)
+        gesture.update([a: CGPoint(x: 210, y: 150)], phase: .moved)
+        XCTAssertNotEqual(surface.metalView.transform.tx, transform.tx)
+        controls.fit()
+        XCTAssertEqual(controls.scale, 1)
+        controls.beginZoom(locked: false)
+        XCTAssertEqual(controls.scale, 1)
+        XCTAssertTrue(controls.isZoomMode)
+    }
+
+    @MainActor func testZoomLockContainerForwardsTwoFingerDragToEngineScroll() throws {
+        let surface = ConnectedPresentationContainer(frame: CGRect(x: 0, y: 0, width: 400, height: 300),
+                                                    pencilInteractionsEnabled: false)
+        let controls = LocalViewportControls()
+        surface.configureLocalViewport(controls)
+        surface.layoutIfNeeded()
+        surface.setBaseViewport(VideoContentViewport(rect: CGRect(x: 0, y: 0, width: 1, height: 1)))
+        let session = IPadInputSession.preview()
+        session.engine.reverseScroll = false
+        var events: [IPadInputEvent] = []
+        session.configure(identity: "zoom-lock-scroll", point: true, type: true, direct: false, zoom: true,
+                          reason: nil) { events.append($0) }
+        surface.touchView.inputSession = session
+        surface.setZoomLocked(true)
+        controls.beginZoom(locked: true)
+        let center = CGPoint(x: 200, y: 150)
+        let gesture = try XCTUnwrap(surface.hitTest(center, with: nil) as? LocalViewportGestureView)
+        let first = NSObject(), second = NSObject()
+        let a = ObjectIdentifier(first), b = ObjectIdentifier(second)
+        let transform = surface.metalView.transform
+        gesture.update([a: center, b: CGPoint(x: 220, y: 150)], phase: .began)
+        gesture.update([b: CGPoint(x: 260, y: 150)], phase: .moved)
+        XCTAssertEqual(surface.metalView.transform, transform)
+        XCTAssertEqual(events, [.pointer(3, 0, 0, -100)])
+    }
+
+    func testTwoFingerSpanChangeWithTranslationScrollsOnlyWhenLocked() {
+        for locked in [true, false] {
+            for horizontal in [true, false] {
+                var gesture = DirectTouchGestureStateMachine()
+                gesture.zoomLocked = locked
+                _ = gesture.begin(id: 1, point: .zero, timestamp: 0)
+                _ = gesture.begin(id: 2, point: CGPoint(x: 100, y: 0), timestamp: 0)
+                let x: CGFloat = horizontal ? 80 : 0
+                let y: CGFloat = horizontal ? 0 : 80
+                let output = gesture.moveBatch([(1, CGPoint(x: x - 10, y: y), 0.1),
+                                                (2, CGPoint(x: x + 110, y: y), 0.1)])
+                let center = CGPoint(x: x + 50, y: y)
+                if locked {
+                    XCTAssertEqual(output, [.pointer(horizontal ? .horizontalWheel : .verticalWheel,
+                                                     center, horizontal ? -120 : 120)])
+                } else {
+                    XCTAssertEqual(output, [.pointer(.zoomWheel, center, 120)])
+                }
+            }
+        }
+    }
+
     @MainActor func testPhoneSkipsPencilRegistrationsAndTabletKeepsDefaults() {
         for enabled in [false, true] {
             let view = enabled ? PencilUIKitView() : PencilUIKitView(frame: .zero, pencilInteractionsEnabled: false)

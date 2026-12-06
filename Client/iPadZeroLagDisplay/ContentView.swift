@@ -290,6 +290,7 @@ struct RemoteAddressField: View {
             .keyboardType(.URL)
             .textContentType(.URL)
             .padding(.horizontal, 12)
+            .padding(.vertical, 8)
             .frame(minHeight: 44)
             .background(Color.inkRaised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.inkHairline, lineWidth: 0.5))
@@ -447,8 +448,68 @@ struct RemoteAddressField: View {
     }
 }
 
+/// Display title, optional secondary address, and rename eligibility for a PC on the iPad dashboard.
+struct DashboardPCDisplay: Equatable {
+    let title: String
+    let addressSubtitle: String?
+    let pin: String?
+    var canRename: Bool { pin != nil }
+
+    static func resolve(host: String, defaultTitle: String? = nil,
+                        pin: String?, customNames: [String: String]) -> Self {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = defaultTitle ?? trimmedHost
+        let custom = pin.flatMap { customNames[$0] }
+        let title = custom ?? fallback
+        let addressSubtitle = (custom != nil && !trimmedHost.isEmpty && custom != trimmedHost) ? trimmedHost : nil
+        return Self(title: title, addressSubtitle: addressSubtitle, pin: pin)
+    }
+
+    static func resolve(host: String, defaultTitle: String? = nil,
+                        store: PhonePCNameStore, customNames: [String: String]? = nil) -> Self {
+        let pin = store.pin(host: host)
+        let names = customNames ?? store.all
+        return resolve(host: host, defaultTitle: defaultTitle, pin: pin, customNames: names)
+    }
+
+    func secondaryLine(detail: String) -> String {
+        if let addressSubtitle { return "\(addressSubtitle) · \(detail)" }
+        return detail
+    }
+
+    func accessibilityLabel(host: String, status: String) -> String {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        var parts = [title]
+        if !trimmedHost.isEmpty && trimmedHost != title {
+            parts.append(trimmedHost)
+        }
+        if !status.isEmpty {
+            parts.append(status)
+        }
+        return parts.joined(separator: ", ")
+    }
+}
+
+private struct DashboardRenameAccessibilityAction: ViewModifier {
+    let action: (() -> Void)?
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if let action {
+            content.accessibilityAction(named: "Rename", action)
+        } else {
+            content
+        }
+    }
+}
+
 @MainActor private struct SessionScreen: View {
+    private struct DashboardPCRename: Equatable {
+        let pin: String
+        let title: String
+    }
+
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     private static let geometryLogger = Logger(
         subsystem: Bundle.main.bundleIdentifier ?? "com.iPadZeroLagDisplay.client",
         category: "presentation")
@@ -465,6 +526,9 @@ struct RemoteAddressField: View {
     @State private var hostIP: String = ""
     @State private var showIPEntry = false
     @State private var recentRemoteHosts: [RecentRemoteHost] = []
+    @State private var customPCNames: [String: String] = PhonePCNameStore().all
+    @State private var renamingPC: DashboardPCRename?
+    @State private var renamePCDraft = ""
     @State private var copiedIP = false
     /// The current attempt is USB-C, so the status line never borrows the last Wi-Fi PC.
     @State private var usbChosen = false
@@ -553,6 +617,7 @@ struct RemoteAddressField: View {
             networkManager.setRemoteClipboardSceneActive(phase == .active)
             switch phase {
             case .active:
+                customPCNames = PhonePCNameStore().all
                 networkManager.applicationDidBecomeActive()
                 updateDisplayOrientation(for: rootSurfaceSize)
             case .inactive:
@@ -569,6 +634,7 @@ struct RemoteAddressField: View {
         }
         .onChange(of: isSheetPresented) { _, open in
             networkManager.setMirrorInputSettingsPresented(open)
+            if !open { customPCNames = PhonePCNameStore().all }
         }
         .onChange(of: streamManager.isConnected) { _, connected in
             if !connected { isSessionPanelOpen = false; showGestureGuide = false; gestureToast = nil }
@@ -754,7 +820,8 @@ struct RemoteAddressField: View {
     private var connectStatus: ConnectScreenStatus {
         if let operation = ConnectScreenStatus.connectionChange(networkManager.connectionSwitchState) { return operation }
         let hostLabel = lastHostLabel.isEmpty ? lastWifiHostLabel : lastHostLabel
-        return dashboardTab.status(state: networkManager.connectionState, pcName: hostLabel,
+        let shownHost = hostLabel.isEmpty ? hostLabel : pcDisplay(for: hostLabel).title
+        return dashboardTab.status(state: networkManager.connectionState, pcName: shownHost,
                                    discoveredCount: discoveryManager.discoveredHosts.count,
                                    reconnectAttempt: networkManager.autoReconnectAttempt, usb: usbChosen,
                                    savedTarget: WifiReconnectTargetStore.load(), available: networkManager.hasReconnectTarget,
@@ -783,10 +850,20 @@ struct RemoteAddressField: View {
         networkManager.startListening(port: 42042)
     }
 
-    /// Stacks a row vertically at accessibility text sizes so text is not squeezed beside its button.
+    /// Stacks a row vertically at accessibility text sizes or narrow Split View / Slide Over widths
+    /// so text is not squeezed beside its button.
+    private var stacksRowsVertically: Bool {
+        typeSize.isAccessibilitySize || horizontalSizeClass == .compact
+    }
+
     private var rowLayout: AnyLayout {
-        typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+        stacksRowsVertically ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
             : AnyLayout(HStackLayout(alignment: .center, spacing: 12))
+    }
+
+    private var actionRowLayout: AnyLayout {
+        typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: 4))
     }
 
     private var hasIPv4Address: Bool {
@@ -798,6 +875,38 @@ struct RemoteAddressField: View {
     private var isConnectBusy: Bool { connectStatus.action == .cancel || connectStatus.action == .stop }
 
     private var lastWifiName: String { lastWifiHostLabel.isEmpty ? "your PC" : lastWifiHostLabel }
+
+    private var reconnectTargetHost: String {
+        if let host = WifiReconnectTargetStore.load()?.host, !host.isEmpty { return host }
+        return lastWifiHostLabel
+    }
+
+    private var reconnectDisplay: DashboardPCDisplay {
+        let host = reconnectTargetHost
+        let fallback = lastWifiHostLabel.isEmpty ? (host.isEmpty ? "your PC" : host) : lastWifiHostLabel
+        guard !host.isEmpty else {
+            return DashboardPCDisplay(title: fallback, addressSubtitle: nil, pin: nil)
+        }
+        return pcDisplay(for: host, defaultTitle: fallback)
+    }
+
+    private func pcDisplay(for host: String, defaultTitle: String? = nil, pin overridePin: String? = nil) -> DashboardPCDisplay {
+        let pin = overridePin ?? PhonePCNameStore().pin(host: host)
+        return DashboardPCDisplay.resolve(host: host, defaultTitle: defaultTitle, pin: pin, customNames: customPCNames)
+    }
+
+    private func beginRename(pin: String?, currentTitle: String) {
+        guard let pin, !isConnectBusy else { return }
+        renamePCDraft = customPCNames[pin] ?? ""
+        renamingPC = DashboardPCRename(pin: pin, title: currentTitle)
+    }
+
+    private func commitRename() {
+        guard let renamingPC else { return }
+        PhonePCNameStore().rename(pin: renamingPC.pin, to: renamePCDraft)
+        customPCNames = PhonePCNameStore().all
+        self.renamingPC = nil
+    }
 
     private var disconnectedDashboard: DisconnectedDashboard {
         DisconnectedDashboard(owner: self)
@@ -814,7 +923,10 @@ struct RemoteAddressField: View {
                   systemImage: copiedIP ? "checkmark" : "doc.on.doc")
                 .font(.caption)
                 .foregroundStyle(Color.inkSecondary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 12)
+                .padding(.vertical, 6)
                 .frame(minHeight: 32)
                 .overlay(Capsule().stroke(Color.inkHairline, lineWidth: 0.5))
                 .frame(minHeight: 44)
@@ -831,7 +943,9 @@ struct RemoteAddressField: View {
     }
 
     private var reconnectButton: some View {
-        Button {
+        let display = reconnectDisplay
+        let targetHost = reconnectTargetHost
+        return Button {
             usbChosen = false
             enteredPIN = ""
             lastHostLabel = lastWifiHostLabel
@@ -840,20 +954,41 @@ struct RemoteAddressField: View {
             HStack(spacing: 12) {
                 Image(systemName: "arrow.clockwise").font(.title3).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Reconnect to \(lastWifiName)").font(.headline).lineLimit(2)
-                    Text("Wi-Fi · last used").font(.caption)
+                    Text("Reconnect to \(display.title)")
+                        .font(.headline)
+                        .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .multilineTextAlignment(.leading)
+                    Text(display.secondaryLine(detail: "Wi-Fi · last used"))
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .multilineTextAlignment(.leading)
                 }
                 Spacer(minLength: 8)
                 Image(systemName: "chevron.right").accessibilityHidden(true)
             }
             .foregroundStyle(Color.inkOnAccent)
             .padding(.horizontal, 16)
-            .frame(minHeight: 64)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
             .background(Color.inkAccent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(.plain)
         .disabled(isConnectBusy)
+        .accessibilityLabel("Reconnect to \(display.accessibilityLabel(host: targetHost, status: "Wi-Fi, last used"))")
         .accessibilityHint("Connects to the PC you used last")
+        .modifier(DashboardRenameAccessibilityAction(action: display.pin.map { pin in
+            { beginRename(pin: pin, currentTitle: display.title) }
+        }))
+        .contextMenu {
+            if let pin = display.pin {
+                Button {
+                    beginRename(pin: pin, currentTitle: display.title)
+                } label: {
+                    Label("Rename…", systemImage: "pencil")
+                }
+            }
+        }
     }
 
     private var discoveredPCs: DiscoveredPCs {
@@ -866,23 +1001,28 @@ struct RemoteAddressField: View {
             Image(systemName: "cable.connector").font(.title3).foregroundStyle(Color.inkAccent).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text("USB-C cable").font(.subheadline.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(ConnectScreenStatus.connectionRecommendation(networkManager.connectionSwitchState))
                     .font(.caption).foregroundStyle(Color.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(listening ? "Waiting. On the PC, pick USB-C Direct. This iPad shows as \(UIDevice.current.name)."
                      : "Plug in, tap Start, then pick USB-C Direct on the PC.")
                     .font(.caption)
                     .foregroundStyle(Color.inkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            if !typeSize.isAccessibilitySize { Spacer(minLength: 8) }
+            if !stacksRowsVertically { Spacer(minLength: 8) }
             Button(listening ? "Stop" : "Start") {
                 if listening { networkManager.stop() } else { startUSB() }
             }
             .buttonStyle(.bordered)
             .controlSize(.large)
+            .fixedSize()
             .tint(listening ? Color.inkText : Color.inkAccent)
             .disabled(isConnectBusy && !listening)
         }
         .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.inkSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
@@ -926,6 +1066,7 @@ struct RemoteAddressField: View {
                     owner.remoteInput.bind(owner.networkManager)
                     owner.remoteInput.configure(owner.remoteInputConfiguration)
                     owner.recentRemoteHosts = RecentRemoteHostStore.load()
+                    owner.customPCNames = PhonePCNameStore().all
                     UIApplication.shared.isIdleTimerDisabled = true
                     owner.setWifiBrowsing(true)
                     owner.networkManager.setDesiredPipelineMode(
@@ -1011,13 +1152,39 @@ struct RemoteAddressField: View {
                 Text("Recent").font(.footnote).foregroundStyle(Color.inkSecondary)
                 VStack(spacing: 0) {
                     ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                        let modeText = entry.remoteControl ? "Whole PC" : "Casting display"
                         if let address = entry.presenceAddress, !live.contains(address),
                            presence.states[address] == .offline, let wake = RemoteWakeTarget(address) {
-                            RemoteWakeRow(name: entry.host, address: address, target: wake.info, targetFingerprint: wake.credential.fingerprint,
-                                          candidates: entries.compactMap(\.presenceAddress), connected: live, presence: presence)
-                                .padding(.horizontal, 14)
-                                .disabled(owner.isConnectBusy)
-                                .contextMenu { forgetButton(entry) }
+                            let pin = PhonePCNameStore().pin(host: entry.host) ?? wake.credential.fingerprint
+                            let display = owner.pcDisplay(for: entry.host, pin: pin)
+                            RemoteWakeRow(
+                                name: display.title,
+                                address: address,
+                                target: wake.info,
+                                targetFingerprint: wake.credential.fingerprint,
+                                candidates: entries.compactMap(\.presenceAddress),
+                                connected: live,
+                                presence: presence,
+                                subtitle: display.secondaryLine(detail: "Offline · \(modeText)"),
+                                showIcon: true,
+                                accentColor: Color.inkAccent,
+                                secondaryColor: Color.inkSecondary,
+                                accessibilitySummary: display.accessibilityLabel(host: entry.host, status: "Offline"),
+                                onRename: display.canRename ? { owner.beginRename(pin: pin, currentTitle: display.title) } : nil,
+                                onForget: { forget(entry) }
+                            )
+                            .padding(.horizontal, 14)
+                            .disabled(owner.isConnectBusy)
+                            .contextMenu {
+                                if display.canRename {
+                                    Button {
+                                        owner.beginRename(pin: pin, currentTitle: display.title)
+                                    } label: {
+                                        Label("Rename…", systemImage: "pencil")
+                                    }
+                                }
+                                forgetButton(entry)
+                            }
                         } else {
                             recentConnect(entry, connected: live)
                         }
@@ -1029,52 +1196,126 @@ struct RemoteAddressField: View {
                 .modifier(PresenceTracking(monitor: presence, hosts: entries.compactMap(\.presenceAddress),
                                            excluded: live, enabled: owner.showIPEntry && !owner.isConnectBusy))
                 .background(Color.inkSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
         }
 
         private func recentConnect(_ entry: RecentRemoteHost, connected live: Set<RemoteHostAddress>) -> some View {
-            Button {
-                owner.usbChosen = false
-                owner.enteredPIN = ""
-                owner.hostIP = entry.host
-                owner.lastHostLabel = entry.host
-                owner.lastWifiHostLabel = entry.host
-                owner.recentRemoteHosts = RecentRemoteHostStore.record(host: entry.host, remoteControl: entry.remoteControl)
-                owner.networkManager.connect(to: entry.host, port: entry.port)
-            } label: {
-                owner.rowLayout {
-                    Image(systemName: "desktopcomputer").font(.title3).foregroundStyle(Color.inkAccent)
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(entry.host).font(.subheadline.weight(.semibold))
-                            .lineLimit(owner.typeSize.isAccessibilitySize ? nil : 2)
-                        Text(entry.remoteControl ? "Whole PC" : "Casting display")
-                            .font(.caption).foregroundStyle(Color.inkSecondary)
-                    }
-                    if !owner.typeSize.isAccessibilitySize { Spacer(minLength: 8) }
-                    if let host = entry.presenceAddress {
-                        if live.contains(host) { Text("Connected").font(.caption) }
-                        else { HostPresenceBadge(state: presence.states[host] ?? .checking) }
-                    }
-                    Image(systemName: "chevron.right").foregroundStyle(Color.inkSecondary).accessibilityHidden(true)
+            let display = owner.pcDisplay(for: entry.host)
+            let modeText = entry.remoteControl ? "Whole PC" : "Casting display"
+            let statusText: String = {
+                if let host = entry.presenceAddress {
+                    if live.contains(host) { return "Connected" }
+                    return (presence.states[host] ?? .checking).caption
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, owner.typeSize.isAccessibilitySize ? 10 : 0)
-                .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                .contentShape(Rectangle())
+                return modeText
+            }()
+            return owner.actionRowLayout {
+                Button {
+                    owner.usbChosen = false
+                    owner.enteredPIN = ""
+                    owner.hostIP = entry.host
+                    owner.lastHostLabel = entry.host
+                    owner.lastWifiHostLabel = entry.host
+                    owner.recentRemoteHosts = RecentRemoteHostStore.record(host: entry.host, remoteControl: entry.remoteControl)
+                    owner.networkManager.connect(to: entry.host, port: entry.port)
+                } label: {
+                    owner.rowLayout {
+                        HStack(alignment: .center, spacing: 12) {
+                            Image(systemName: "desktopcomputer").font(.title3).foregroundStyle(Color.inkAccent)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(display.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(owner.typeSize.isAccessibilitySize ? nil : 2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .multilineTextAlignment(.leading)
+                                Text(display.secondaryLine(detail: modeText))
+                                    .font(.caption)
+                                    .foregroundStyle(Color.inkSecondary)
+                                    .lineLimit(owner.typeSize.isAccessibilitySize ? nil : 2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .multilineTextAlignment(.leading)
+                            }
+                        }
+                        .layoutPriority(1)
+                        if !owner.stacksRowsVertically { Spacer(minLength: 8) }
+                        HStack(spacing: 8) {
+                            if let host = entry.presenceAddress {
+                                Group {
+                                    if live.contains(host) { Text("Connected").font(.caption) }
+                                    else { HostPresenceBadge(state: presence.states[host] ?? .checking) }
+                                }
+                                .lineLimit(2)
+                                .multilineTextAlignment(owner.stacksRowsVertically ? .leading : .trailing)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .layoutPriority(0)
+                            }
+                            Image(systemName: "chevron.right")
+                                .foregroundStyle(Color.inkSecondary)
+                                .fixedSize()
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .padding(.leading, 14)
+                    .padding(.trailing, (!owner.typeSize.isAccessibilitySize && display.canRename) ? 6 : 14)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(display.accessibilityLabel(host: entry.host, status: statusText))
+                .disabled(owner.isConnectBusy)
+                .accessibilityHint(entry.presenceAddress.map { !live.contains($0) && presence.states[$0] == .offline } == true
+                    ? "Connect once to enable wake." : "Connects to this PC using the saved mode")
+                .modifier(DashboardRenameAccessibilityAction(action: display.pin.map { pin in
+                    { owner.beginRename(pin: pin, currentTitle: display.title) }
+                }))
+                .contextMenu {
+                    if let pin = display.pin {
+                        Button {
+                            owner.beginRename(pin: pin, currentTitle: display.title)
+                        } label: {
+                            Label("Rename…", systemImage: "pencil")
+                        }
+                    }
+                    forgetButton(entry)
+                }
+
+                if let pin = display.pin {
+                    Menu {
+                        Button {
+                            owner.beginRename(pin: pin, currentTitle: display.title)
+                        } label: {
+                            Label("Rename…", systemImage: "pencil")
+                        }
+                        forgetButton(entry)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.title3)
+                            .foregroundStyle(Color.inkSecondary)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .padding(.leading, owner.typeSize.isAccessibilitySize ? 4 : 0)
+                    .padding(.trailing, owner.typeSize.isAccessibilitySize ? 0 : 4)
+                    .padding(.bottom, owner.typeSize.isAccessibilitySize ? 4 : 0)
+                    .disabled(owner.isConnectBusy)
+                    .accessibilityLabel("More actions for \(display.title)")
+                }
             }
-            .buttonStyle(.plain)
-            .accessibilityElement(children: .combine)
-            .disabled(owner.isConnectBusy)
-            .accessibilityHint(entry.presenceAddress.map { !live.contains($0) && presence.states[$0] == .offline } == true
-                ? "Connect once to enable wake." : "Connects to this PC using the saved mode")
-            .contextMenu { forgetButton(entry) }
+        }
+
+        private func forget(_ entry: RecentRemoteHost) {
+            owner.networkManager.forgetTrustedHost(host: entry.host, port: entry.port)
+            owner.recentRemoteHosts = RecentRemoteHostStore.remove(host: entry.host, remoteControl: entry.remoteControl)
+            owner.customPCNames = PhonePCNameStore().all
         }
 
         private func forgetButton(_ entry: RecentRemoteHost) -> some View {
             Button("Forget", role: .destructive) {
-                owner.networkManager.forgetTrustedHost(host: entry.host, port: entry.port)
-                owner.recentRemoteHosts = RecentRemoteHostStore.remove(host: entry.host, remoteControl: entry.remoteControl)
+                forget(entry)
             }
             .disabled(owner.isConnectBusy)
         }
@@ -1248,30 +1489,43 @@ struct RemoteAddressField: View {
         var body: some View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    owner.rowLayout {
-                        Label {
-                            Text("ScreenCasting").font(.headline)
-                        } icon: {
-                            Image(systemName: "rectangle.on.rectangle").foregroundStyle(Color.inkAccent)
+                    if owner.stacksRowsVertically {
+                        VStack(alignment: .leading, spacing: 10) {
+                            brandLabel
+                            owner.iPadAddressChip
                         }
-                        if !owner.typeSize.isAccessibilitySize { Spacer() }
-                        owner.iPadAddressChip
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(alignment: .center, spacing: 12) {
+                                brandLabel
+                                Spacer()
+                                owner.iPadAddressChip
+                            }
+                            VStack(alignment: .leading, spacing: 10) {
+                                brandLabel
+                                owner.iPadAddressChip
+                            }
+                        }
                     }
                     VStack(alignment: .leading, spacing: 16) {
                         if let focus = owner.focus {
                             PairSwitcherRow(focus: focus, scene: owner.scene)
                             if let failure = focus.model[focus.model.selected].lastError {
                                 Text(PairPanelModel.reason(failure))
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
                             if focus.model[focus.model.selected].phase == .offline {
                                 Button("Retry selected PC") { PairSession.shared.retry(focus.model.selected) }
+                                    .frame(minHeight: 44)
                             }
                             Button("Settings") { owner.isSettingsPresented = true }
+                                .frame(minHeight: 44)
                         } else {
                             ConnectionModePicker(remoteControlMode: owner.$remoteControlMode)
                             owner.statusLine
                             Text(ConnectScreenStatus.connectionRecommendation(owner.networkManager.connectionSwitchState))
                                 .font(.footnote).foregroundStyle(Color.inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .accessibilityIdentifier("connectionRecommendation")
                             if owner.dashboardTab.showsReconnect(WifiReconnectTargetStore.load(),
                                                                  available: owner.networkManager.hasReconnectTarget) {
@@ -1284,9 +1538,21 @@ struct RemoteAddressField: View {
                                     .frame(minHeight: 44)
                                 } else if !owner.isConnectBusy { owner.reconnectButton }
                                 if !owner.isConnectBusy {
-                                    Button("Forget last PC", role: .destructive) { owner.networkManager.forgetTrustedHost() }
-                                        .buttonStyle(.bordered).frame(minHeight: 44)
-                                        .accessibilityHint("Removes this PC's saved trust so you can pair again")
+                                    let reconnect = owner.reconnectDisplay
+                                    if owner.stacksRowsVertically {
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            reconnectActions(reconnect)
+                                        }
+                                    } else {
+                                        ViewThatFits(in: .horizontal) {
+                                            HStack(spacing: 10) {
+                                                reconnectActions(reconnect)
+                                            }
+                                            VStack(alignment: .leading, spacing: 8) {
+                                                reconnectActions(reconnect)
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             if owner.dashboardTab == .secondDisplay {
@@ -1303,6 +1569,7 @@ struct RemoteAddressField: View {
                                 set: { owner.networkManager.setRemoteClipboardEnabled($0) }))
                                 .font(.subheadline)
                                 .tint(Color.inkAccent)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .frame(minHeight: 44)
                                 .disabled(owner.isConnectBusy)
                                 .accessibilityHint("Applies to paired PCs that support clipboard sync.")
@@ -1311,12 +1578,58 @@ struct RemoteAddressField: View {
                     .frame(maxWidth: 520, alignment: .leading)
                     .frame(maxWidth: .infinity)
                 }
-                .padding(.horizontal, 24)
+                .padding(.horizontal, owner.horizontalSizeClass == .compact ? 16 : 24)
                 .padding(.vertical, 28)
             }
             .foregroundStyle(Color.inkText)
             .accessibilityHidden(owner.isPINPhase || owner.isHostIdentityPhase)
             .transition(.opacity)
+            .alert("Rename PC", isPresented: Binding(
+                get: { owner.renamingPC != nil },
+                set: { if !$0 { owner.renamingPC = nil } }
+            ), presenting: owner.renamingPC) { _ in
+                TextField("PC name", text: owner.$renamePCDraft)
+                    .textInputAutocapitalization(.words)
+                    .accessibilityLabel("PC name")
+                Button("Save") { owner.commitRename() }
+                Button("Cancel", role: .cancel) { owner.renamingPC = nil }
+            } message: { _ in
+                Text("Leave empty to use the default name. The name is saved only on this iPad.")
+            }
+        }
+
+        private var brandLabel: some View {
+            Label {
+                Text("ScreenCasting").font(.headline)
+            } icon: {
+                Image(systemName: "rectangle.on.rectangle").foregroundStyle(Color.inkAccent)
+            }
+        }
+
+        @ViewBuilder private func reconnectActions(_ reconnect: DashboardPCDisplay) -> some View {
+            if let pin = reconnect.pin {
+                Button {
+                    owner.beginRename(pin: pin, currentTitle: reconnect.title)
+                } label: {
+                    Label("Rename", systemImage: "pencil")
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityHint("Gives this PC a name on this iPad")
+            }
+            Button(role: .destructive) {
+                owner.networkManager.forgetTrustedHost()
+                owner.customPCNames = PhonePCNameStore().all
+            } label: {
+                Text("Forget last PC")
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: 44)
+            }
+            .buttonStyle(.bordered)
+            .accessibilityHint("Removes this PC's saved trust so you can pair again")
         }
     }
 
@@ -1324,52 +1637,59 @@ struct RemoteAddressField: View {
         let owner: SessionScreen
         var body: some View {
             let status = owner.connectStatus
-                    let color: Color = status.tone == .warning ? .inkWarning : status.tone == .danger ? .inkDanger : .inkText
-                    return owner.rowLayout {
-                        HStack(alignment: .center, spacing: 10) {
-                            Group {
-                                switch status.tone {
-                                case .busy: ProgressView().tint(Color.inkSecondary)
-                                case .warning: Image(systemName: "arrow.triangle.2.circlepath")
-                                case .danger: Image(systemName: "exclamationmark.triangle")
-                                case .ready: Image(systemName: "checkmark.circle")
-                                case .neutral: Image(systemName: "wifi")
-                                }
-                            }
-                            .foregroundStyle(color)
-                            .accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(status.text).font(.subheadline).foregroundStyle(color)
-                                if let detail = status.detail {
-                                    Text(detail).font(.caption).foregroundStyle(Color.inkSecondary).lineLimit(2)
-                                }
-                            }
-                            .accessibilityElement(children: .combine)
-                        }
-                        if !owner.typeSize.isAccessibilitySize { Spacer(minLength: 8) }
-                        // A USB wait is stopped from the USB-C card, so the status line does not repeat its Stop.
-                        if status.action != .none && !(status.action == .stop && owner.networkManager.connectionState == .listening) {
-                            Button(status.action == .connect ? "Connect" : status.action == .retry ? "Retry" : status.action == .restartUSB ? "Start again"
-                                   : status.action == .stop ? "Stop" : "Cancel") {
-                                switch status.action {
-                                case .connect, .retry:
-                                    owner.usbChosen = false
-                                    owner.enteredPIN = ""
-                                    owner.networkManager.reconnectLastPC()
-                                case .restartUSB:
-                                    owner.startUSB()
-                                case .cancel, .stop:
-                                    owner.enteredPIN = ""
-                                    owner.networkManager.stop()
-                                case .none:
-                                    break
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.large)
-                            .tint(Color.inkAccent)
+            let color: Color = status.tone == .warning ? .inkWarning : status.tone == .danger ? .inkDanger : .inkText
+            return owner.rowLayout {
+                HStack(alignment: .center, spacing: 10) {
+                    Group {
+                        switch status.tone {
+                        case .busy: ProgressView().tint(Color.inkSecondary)
+                        case .warning: Image(systemName: "arrow.triangle.2.circlepath")
+                        case .danger: Image(systemName: "exclamationmark.triangle")
+                        case .ready: Image(systemName: "checkmark.circle")
+                        case .neutral: Image(systemName: "wifi")
                         }
                     }
+                    .foregroundStyle(color)
+                    .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(status.text)
+                            .font(.subheadline)
+                            .foregroundStyle(color)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let detail = status.detail {
+                            Text(detail)
+                                .font(.caption)
+                                .foregroundStyle(Color.inkSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+                if !owner.stacksRowsVertically { Spacer(minLength: 8) }
+                // A USB wait is stopped from the USB-C card, so the status line does not repeat its Stop.
+                if status.action != .none && !(status.action == .stop && owner.networkManager.connectionState == .listening) {
+                    Button(status.action == .connect ? "Connect" : status.action == .retry ? "Retry" : status.action == .restartUSB ? "Start again"
+                           : status.action == .stop ? "Stop" : "Cancel") {
+                        switch status.action {
+                        case .connect, .retry:
+                            owner.usbChosen = false
+                            owner.enteredPIN = ""
+                            owner.networkManager.reconnectLastPC()
+                        case .restartUSB:
+                            owner.startUSB()
+                        case .cancel, .stop:
+                            owner.enteredPIN = ""
+                            owner.networkManager.stop()
+                        case .none:
+                            break
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                    .fixedSize()
+                    .tint(Color.inkAccent)
+                }
+            }
         }
     }
 
@@ -1383,19 +1703,93 @@ struct RemoteAddressField: View {
             VStack(alignment: .leading, spacing: 8) {
                 if !addresses.isEmpty {
                     Text("PCs on your tailnet").font(.footnote).foregroundStyle(Color.inkSecondary)
-                    ForEach(addresses, id: \.self) { address in
-                        PresenceButton(title: address.host, state: presence.states[address] ?? .checking) {
-                            owner.usbChosen = false
-                            owner.enteredPIN = ""
-                            owner.hostIP = address.host
-                            owner.lastHostLabel = address.host
-                            owner.lastWifiHostLabel = address.host
-                            owner.recentRemoteHosts = RecentRemoteHostStore.record(host: address.host, remoteControl: false)
-                            owner.networkManager.connect(to: address.host, port: 27015)
+                    VStack(spacing: 0) {
+                        ForEach(Array(addresses.enumerated()), id: \.element) { index, address in
+                            let display = owner.pcDisplay(for: address.host)
+                            let state = presence.states[address] ?? .checking
+                            owner.actionRowLayout {
+                                Button {
+                                    owner.usbChosen = false
+                                    owner.enteredPIN = ""
+                                    owner.hostIP = address.host
+                                    owner.lastHostLabel = address.host
+                                    owner.lastWifiHostLabel = address.host
+                                    owner.recentRemoteHosts = RecentRemoteHostStore.record(host: address.host, remoteControl: false)
+                                    owner.networkManager.connect(to: address.host, port: 27015)
+                                } label: {
+                                    owner.rowLayout {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(display.title)
+                                                .font(.subheadline.weight(.semibold))
+                                                .lineLimit(owner.typeSize.isAccessibilitySize ? nil : 2)
+                                                .fixedSize(horizontal: false, vertical: true)
+                                                .multilineTextAlignment(.leading)
+                                            if let subtitle = display.addressSubtitle {
+                                                Text(subtitle)
+                                                    .font(.caption)
+                                                    .foregroundStyle(Color.inkSecondary)
+                                                    .fixedSize(horizontal: false, vertical: true)
+                                            }
+                                        }
+                                        .layoutPriority(1)
+                                        if !owner.stacksRowsVertically { Spacer(minLength: 8) }
+                                        HostPresenceBadge(state: state)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(owner.stacksRowsVertically ? .leading : .trailing)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .layoutPriority(0)
+                                    }
+                                    .padding(.leading, 14)
+                                    .padding(.trailing, (!owner.typeSize.isAccessibilitySize && display.canRename) ? 6 : 14)
+                                    .padding(.vertical, 10)
+                                    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityElement(children: .combine)
+                                .accessibilityLabel(display.accessibilityLabel(host: address.host, status: state.caption))
+                                .disabled(owner.isConnectBusy)
+                                .modifier(DashboardRenameAccessibilityAction(action: display.pin.map { pin in
+                                    { owner.beginRename(pin: pin, currentTitle: display.title) }
+                                }))
+                                .contextMenu {
+                                    if let pin = display.pin {
+                                        Button {
+                                            owner.beginRename(pin: pin, currentTitle: display.title)
+                                        } label: {
+                                            Label("Rename…", systemImage: "pencil")
+                                        }
+                                    }
+                                }
+
+                                if let pin = display.pin {
+                                    Menu {
+                                        Button {
+                                            owner.beginRename(pin: pin, currentTitle: display.title)
+                                        } label: {
+                                            Label("Rename…", systemImage: "pencil")
+                                        }
+                                    } label: {
+                                        Image(systemName: "ellipsis.circle")
+                                            .font(.title3)
+                                            .foregroundStyle(Color.inkSecondary)
+                                            .frame(minWidth: 44, minHeight: 44)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .padding(.leading, owner.typeSize.isAccessibilitySize ? 4 : 0)
+                                    .padding(.trailing, owner.typeSize.isAccessibilitySize ? 0 : 4)
+                                    .padding(.bottom, owner.typeSize.isAccessibilitySize ? 4 : 0)
+                                    .disabled(owner.isConnectBusy)
+                                    .accessibilityLabel("More actions for \(display.title)")
+                                }
+                            }
+                            if index < addresses.count - 1 {
+                                Rectangle().fill(Color.inkHairline).frame(height: 0.5)
+                            }
                         }
-                        .frame(minHeight: 44)
-                        .disabled(owner.isConnectBusy)
                     }
+                    .background(Color.inkSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
             }
             .onAppear { paired = TailnetCastingDirectory.pairedHosts() }
@@ -1407,52 +1801,59 @@ struct RemoteAddressField: View {
         let owner: SessionScreen
         var body: some View {
             let hosts = owner.discoveryManager.discoveredHosts
-                    return VStack(alignment: .leading, spacing: 8) {
-                        Text("PCs on this Wi-Fi").font(.footnote).foregroundStyle(Color.inkSecondary)
-                        if hosts.isEmpty {
-                            Text("None found yet. Open ScreenCasting on the PC and make sure both are on the same Wi-Fi.")
-                                .font(.footnote)
-                                .foregroundStyle(Color.inkSecondary)
-                                .padding(14)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color.inkSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        } else {
-                            VStack(spacing: 0) {
-                                ForEach(Array(hosts.enumerated()), id: \.element.id) { index, host in
-                                    Button {
-                                        owner.usbChosen = false
-                                        owner.enteredPIN = ""
-                                        owner.lastHostLabel = host.name
-                                        owner.lastWifiHostLabel = host.name
-                                        owner.networkManager.connect(to: host.endpoint)
-                                    } label: {
-                                        HStack(spacing: 12) {
-                                            Image(systemName: "desktopcomputer").font(.title3).foregroundStyle(Color.inkAccent)
-                                                .accessibilityHidden(true)
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(host.name).font(.subheadline.weight(.semibold)).lineLimit(2)
-                                                if host.name == owner.lastWifiHostLabel {
-                                                    Text("Last used").font(.caption).foregroundStyle(Color.inkSecondary)
-                                                }
-                                            }
-                                            Spacer(minLength: 8)
-                                            Image(systemName: "chevron.right").foregroundStyle(Color.inkSecondary).accessibilityHidden(true)
+            return VStack(alignment: .leading, spacing: 8) {
+                Text("PCs on this Wi-Fi").font(.footnote).foregroundStyle(Color.inkSecondary)
+                if hosts.isEmpty {
+                    Text("None found yet. Open ScreenCasting on the PC and make sure both are on the same Wi-Fi.")
+                        .font(.footnote)
+                        .foregroundStyle(Color.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.inkSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(Array(hosts.enumerated()), id: \.element.id) { index, host in
+                            Button {
+                                owner.usbChosen = false
+                                owner.enteredPIN = ""
+                                owner.lastHostLabel = host.name
+                                owner.lastWifiHostLabel = host.name
+                                owner.networkManager.connect(to: host.endpoint)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "desktopcomputer").font(.title3).foregroundStyle(Color.inkAccent)
+                                        .accessibilityHidden(true)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(host.name)
+                                            .font(.subheadline.weight(.semibold))
+                                            .lineLimit(owner.typeSize.isAccessibilitySize ? nil : 2)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                            .multilineTextAlignment(.leading)
+                                        if host.name == owner.lastWifiHostLabel {
+                                            Text("Last used").font(.caption).foregroundStyle(Color.inkSecondary)
                                         }
-                                        .padding(.horizontal, 14)
-                                        .frame(minHeight: 56)
-                                        .contentShape(Rectangle())
                                     }
-                                    .buttonStyle(.plain)
-                                    .disabled(owner.isConnectBusy)
-                                    .accessibilityHint("Connects to this PC")
-                                    if index < hosts.count - 1 {
-                                        Rectangle().fill(Color.inkHairline).frame(height: 0.5)
-                                    }
+                                    Spacer(minLength: 8)
+                                    Image(systemName: "chevron.right").foregroundStyle(Color.inkSecondary).accessibilityHidden(true)
                                 }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+                                .contentShape(Rectangle())
                             }
-                            .background(Color.inkSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .buttonStyle(.plain)
+                            .disabled(owner.isConnectBusy)
+                            .accessibilityHint("Connects to this PC")
+                            if index < hosts.count - 1 {
+                                Rectangle().fill(Color.inkHairline).frame(height: 0.5)
+                            }
                         }
                     }
+                    .background(Color.inkSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+            }
         }
     }
 
@@ -1477,6 +1878,7 @@ struct RemoteAddressField: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.large)
+                        .fixedSize()
                         .tint(Color.inkAccent)
                         .disabled(owner.normalizedManualHost == nil || owner.isConnectBusy)
                     }
@@ -1484,11 +1886,13 @@ struct RemoteAddressField: View {
                         Text("Not on the same Wi-Fi? Enter the PC's Tailscale address.")
                             .font(.caption)
                             .foregroundStyle(Color.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     if !owner.hostIP.isEmpty && owner.normalizedManualHost == nil {
                         Text("Enter an IPv4 or IPv6 address, or a PC name. If you include an IPv6 port, use brackets and port \(owner.manualHostPort).")
                             .font(.caption)
                             .foregroundStyle(Color.inkWarning)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .padding(.top, 8)
@@ -1509,6 +1913,7 @@ struct SecurityScreenPreference: View {
         Toggle("Allow Windows security screens", isOn: $remoteSecureDesktopEnabled)
             .font(.subheadline)
             .tint(Color.inkAccent)
+            .fixedSize(horizontal: false, vertical: true)
             .frame(minHeight: 44)
             .accessibilityHint("Applies to whole-PC connections. The PC must grant permission.")
     }
@@ -1546,7 +1951,7 @@ struct SecureDesktopCover: View {
     @State private var displayName = "My PC"
     @State private var names = PhonePCPreferences.names
     @State private var customNames = PhonePCNameStore().all
-    @State private var renaming: PhonePCRename?
+    @State private var renamePin: String?
     @State private var renameDraft = ""
     @State private var selection: RemoteIntent?
     @State private var pin = ""
@@ -1593,6 +1998,8 @@ struct SecureDesktopCover: View {
                 discovery.stopBrowsing()
             } else if canChooseHost {
                 pin = ""
+                // A rename made from in-session Settings must show on My PCs after disconnect.
+                customNames = PhonePCNameStore().all
                 if phase == .active { discovery.startBrowsing() }
             }
         }
@@ -1615,14 +2022,7 @@ struct SecureDesktopCover: View {
     private func beginRename(pin: String?, title: String) {
         guard let pin, canChooseHost else { return }
         renameDraft = title
-        renaming = PhonePCRename(pin: pin, title: title)
-    }
-
-    private func commitRename() {
-        guard let renaming else { return }
-        PhonePCNameStore().rename(pin: renaming.pin, to: renameDraft)
-        customNames = PhonePCNameStore().all
-        self.renaming = nil
+        renamePin = pin
     }
 
     private var canChooseHost: Bool {
@@ -1675,16 +2075,9 @@ struct SecureDesktopCover: View {
             .navigationTitle("My PCs")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Settings") { settings = true }.disabled(!canChooseHost) }
-            .alert("Rename PC", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } }),
-                   presenting: renaming) { _ in
-                TextField("PC name", text: $renameDraft)
-                    .textInputAutocapitalization(.words)
-                    .accessibilityLabel("PC name")
-                Button("Save") { commitRename() }
-                Button("Cancel", role: .cancel) { renaming = nil }
-            } message: { _ in
-                Text("Leave empty to use the default name. The name is saved only on this iPhone.")
-            }
+            .modifier(PhonePCRenameAlert(pin: $renamePin, draft: $renameDraft) {
+                customNames = PhonePCNameStore().all
+            })
             .sheet(isPresented: $addingPC, onDismiss: {
                 defer { pendingManual = nil }
                 if phase == .active, let pendingManual,
@@ -1712,7 +2105,8 @@ struct SecureDesktopCover: View {
                     let defaultTitle = saved.map { PhonePCCard.name(host: $0, advertised: names[$0]) } ?? "Last paired PC"
                     let pin = saved.flatMap { nameStore.pin(host: $0) }
                     let title = PhonePCNameStore.title(defaultTitle: defaultTitle, pin: pin, names: customNames)
-                    PhonePCHeading(title: title, state: saved.flatMap { RemoteHostAddress.parse($0) }.flatMap { presence.states[$0] } ?? .checking)
+                    PhonePCHeading(title: title, address: pin.flatMap { customNames[$0] } == nil ? saved : nil,
+                                   state: saved.flatMap { RemoteHostAddress.parse($0) }.flatMap { presence.states[$0] } ?? .checking)
                         .modifier(PhonePCRenameActions(enabled: pin != nil) { beginRename(pin: pin, title: title) })
                     PhoneConnectButton(name: title) { resume(defaultTitle) }
                     if let saved { DisclosureGroup("PC info") { LabeledContent("Address", value: saved) } }
@@ -1722,7 +2116,7 @@ struct SecureDesktopCover: View {
                 let endpoint = RemoteHostAddress.parse(card.host)
                 let state = card.seen ? HostPresence.online : endpoint.flatMap { presence.states[$0] } ?? .checking
                 Section {
-                    PhonePCHeading(title: card.title, state: state)
+                    PhonePCHeading(title: card.title, address: card.customName == nil ? card.host : nil, state: state)
                         .modifier(PhonePCRenameActions(enabled: card.canRename) { beginRename(pin: card.pin, title: card.title) })
                     if !separateResume && card.id == primary?.id {
                         PhoneConnectButton(name: card.title) { connect(card, model: model) }
@@ -1820,9 +2214,26 @@ struct SecureDesktopCover: View {
     }
 }
 
-private struct PhonePCRename: Equatable {
-    let pin: String
-    let title: String
+struct PhonePCRenameAlert: ViewModifier {
+    @Binding var pin: String?
+    @Binding var draft: String
+    let didSave: () -> Void
+
+    func body(content: Content) -> some View {
+        content.alert("Rename PC", isPresented: Binding(get: { pin != nil }, set: { if !$0 { pin = nil } }),
+                      presenting: pin) { fingerprint in
+            TextField("PC name", text: $draft)
+                .textInputAutocapitalization(.words)
+                .accessibilityLabel("PC name")
+            Button("Save") {
+                PhonePCNameStore().rename(pin: fingerprint, to: draft)
+                didSave()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Leave empty to use the default name. The name is saved only on this iPhone.")
+        }
+    }
 }
 
 /// Rename from the PC's heading row: long-press menu or a swipe.
@@ -1838,6 +2249,7 @@ private struct PhonePCRenameActions: ViewModifier {
                     Button { rename() } label: { Label("Rename", systemImage: "pencil") }.tint(.accentColor)
                 }
                 .accessibilityAction(named: "Rename") { rename() }
+            Button(action: rename) { Label("Rename", systemImage: "pencil") }
         } else {
             content
         }
@@ -1859,6 +2271,7 @@ private struct PhoneConnectButton: View {
 
 private struct PhonePCHeading: View {
     let title: String
+    let address: String?
     let state: HostPresence
     @State private var checkingSeconds: TimeInterval = 0
 
@@ -1866,6 +2279,7 @@ private struct PhonePCHeading: View {
         let status = PhonePresence(state, checkingSeconds: checkingSeconds)
         VStack(alignment: .leading, spacing: 4) {
             Label(title, systemImage: "desktopcomputer").font(.headline)
+            if let address { Text(address).font(.subheadline).foregroundStyle(.secondary) }
             Label {
                 Text(status.rawValue).foregroundStyle(.secondary)
             } icon: {

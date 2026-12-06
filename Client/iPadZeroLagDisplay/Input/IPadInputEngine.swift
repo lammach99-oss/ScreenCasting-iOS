@@ -85,6 +85,7 @@ enum IPadInputEvent: Equatable {
     private var settingsCandidate = false
     private var twoOrigin: CGPoint?, twoPrevious: CGPoint?
     private var pinchDistance: CGFloat?, pinchPrevious: CGFloat?
+    private var gestureZoomLocked = false
     private var pinching = false, scrolling = false
     private var externalScrolling = false
     var isExternalScrolling: Bool { externalScrolling }
@@ -420,7 +421,7 @@ enum IPadInputEvent: Equatable {
     }
     private func cancelNative() { if let n = native { touch(.cancel, id: n.id, at: n.point, pressure: n.pressure) } }
 
-    func begin(id: UInt64, pencil isPencil: Bool, point: CGPoint, normalized p: CGPoint, tapCount: Int = 1, pressure: UInt8 = 255) {
+    func begin(id: UInt64, pencil isPencil: Bool, point: CGPoint, normalized p: CGPoint, tapCount: Int = 1, pressure: UInt8 = 255, zoomLocked: Bool = false) {
         guard enabled, id != 0, contacts[id] == nil else { return }
         cancelInertia()
         if isPencil { beginPencil(id: id, at: p); return }
@@ -430,7 +431,11 @@ enum IPadInputEvent: Equatable {
         guard mode != .direct || directAvailable else { return }
         if !externalButtons.isEmpty { quarantine.insert(id); return }
         hoverAnchor = nil
-        if contacts.isEmpty { resetGesture(); beginAction() }
+        if contacts.isEmpty {
+            resetGesture()
+            gestureZoomLocked = zoomLocked
+            beginAction()
+        }
         contacts[id] = Contact(pencil: isPencil, start: point, began: clock(), point: point, normalized: p)
         if !isPencil && gestureCancelled { return }
         maximumFingers = max(maximumFingers, contacts.count)
@@ -473,7 +478,10 @@ enum IPadInputEvent: Equatable {
             let (center, span) = geometry()
             let before = twoPrevious ?? center; twoPrevious = center
             if let baseline = pinchDistance, baseline > 0, !scrolling,
-               abs(span / baseline - 1) >= 0.05 { pinching = true; suppressedTap = true }
+               abs(span / baseline - 1) >= 0.05 {
+                suppressedTap = true
+                pinching = !gestureZoomLocked
+            }
             if pinching {
                 if let prior = pinchPrevious, prior > 0 { zoom(scale: span / prior, at: centroidNormalized()) }
                 pinchPrevious = span; return

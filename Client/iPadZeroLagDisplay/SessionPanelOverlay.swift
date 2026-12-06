@@ -1895,6 +1895,7 @@ enum PhonePanelSection: String, CaseIterable {
     @StateObject private var typingViewport = LocalViewportControls()
     @StateObject private var stream: StreamManager
     @State private var collapsed = false
+    @State private var zoomLocked = false
     @State private var showQuality = false
     @State private var confirmDisconnect = false
     let destination: String
@@ -1925,7 +1926,7 @@ enum PhonePanelSection: String, CaseIterable {
 
     private var configuration: RemoteSessionInputConfiguration {
         .init(remote: network.isRemoteControlSession, connected: network.connectionState == .streaming,
-              active: foreground && !panel && !guide && (keyboard.requested || !viewport.isZoomMode), generation: network.remoteKeyboardGeneration,
+              active: foreground && !panel && !guide && (keyboard.requested || zoomLocked || !viewport.isZoomMode), generation: network.remoteKeyboardGeneration,
               features: network.remoteInputFeatures, context: network.remoteInputContext,
               ready: network.remoteInputReady, revision: network.remoteInputRevision,
               monitorSelectionWhilePaused: foreground && (panel || guide || viewport.isZoomMode))
@@ -2000,7 +2001,8 @@ enum PhonePanelSection: String, CaseIterable {
     private var videoSurface: some View {
         let generation = configuration.generation
         return PhoneVideoSurface(surface: ConnectedPresentationSurface(networkManager: network, pencilInteractionsEnabled: false,
-            directTouchAllowed: false, localZoomEnabled: true, viewportControls: keyboard.requested ? typingViewport : viewport,
+            directTouchAllowed: false, localZoomEnabled: true, zoomLocked: zoomLocked,
+            viewportControls: keyboard.requested ? typingViewport : viewport,
             remoteKeyboardActive: inputReady, sessionInputActive: inputReady,
             onKeyboardInput: network.sendKeyboardInput, onTextCommit: network.sendTextCommit,
             onFrameRendered: {
@@ -2025,12 +2027,13 @@ enum PhonePanelSection: String, CaseIterable {
             }
             .onChange(of: pcIdentity, initial: true) { _, pc in
                 collapsed = PhonePCPreferences.railCollapsed(for: pc)
+                zoomLocked = PhonePCPreferences.zoomLocked(for: pc)
             }
             .sheet(isPresented: $panel, onDismiss: performPanelAction) {
                 sessionPanel.presentationDetents([.medium, .large]).modifier(PhonePrivacyCover())
             }
             .sheet(isPresented: $guide) {
-                PhoneGestureGuide {
+                PhoneGestureGuide(zoomLocked: zoomLocked) {
                     guide = false
                 } neverAgain: {
                     hideGuide = true
@@ -2139,6 +2142,16 @@ enum PhonePanelSection: String, CaseIterable {
                         perform(.rightClick)
                     } label: { icon("computermouse", "Right click") }
                     .disabled(!actions.pointer)
+                    Button {
+                        zoomLocked.toggle()
+                        PhonePCPreferences.setZoomLocked(zoomLocked, for: pcIdentity)
+                    } label: {
+                        icon(zoomLocked ? "lock.fill" : "lock.open", "Zoom lock")
+                            .background(zoomLocked ? Color.accentColor.opacity(0.25) : .clear,
+                                        in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .accessibilityValue(zoomLocked ? "On" : "Off")
+                    .accessibilityAddTraits(zoomLocked ? .isSelected : [])
                     Spacer(minLength: 0)
                     Button(action: openPanel) { icon("gearshape", "Settings") }
                     Button(role: .destructive) { confirmDisconnect = true } label: {
@@ -2288,13 +2301,13 @@ enum PhonePanelSection: String, CaseIterable {
                     .disabled(!actions.pointer || network.remoteInputFeatures & 2 == 0)
                 Button(viewport.isZoomMode || viewport.scale > 1 ? "Fit desktop" : "Zoom desktop") {
                     if viewport.isZoomMode || viewport.scale > 1 { viewport.fit() }
-                    else { input.releaseAll(); viewport.isZoomMode = true }
+                    else { input.releaseAll(); viewport.beginZoom(locked: zoomLocked) }
                     panel = false
                 }
                 if viewport.isZoomMode {
                     Button("Use trackpad at this zoom") { viewport.isZoomMode = false; panel = false }
                 }
-                NavigationLink("Help with trackpad gestures") { PhoneGestureInstructions() }
+                NavigationLink("Help with trackpad gestures") { PhoneGestureInstructions(zoomLocked: zoomLocked) }
             }
         case .monitors:
             NavigationLink("PC monitors") { List { monitorSection }.navigationTitle("PC monitors") }
@@ -2408,6 +2421,16 @@ enum PhonePanelSection: String, CaseIterable {
 }
 
 extension PhonePCPreferences {
+    private static func zoomKey(_ pc: String) -> String { "ScreenCasting.phone.zoomLocked.v1." + pc }
+
+    static func zoomLocked(for pc: String, defaults: UserDefaults = .standard) -> Bool {
+        !pc.isEmpty && defaults.bool(forKey: zoomKey(pc))
+    }
+
+    static func setZoomLocked(_ value: Bool, for pc: String, defaults: UserDefaults = .standard) {
+        if !pc.isEmpty { defaults.set(value, forKey: zoomKey(pc)) }
+    }
+
     private static func railKey(_ pc: String) -> String { "ScreenCasting.phone.railCollapsed.v1." + pc }
 
     static func railCollapsed(for pc: String, defaults: UserDefaults = .standard) -> Bool {

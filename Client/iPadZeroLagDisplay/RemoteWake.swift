@@ -209,23 +209,147 @@ enum RemoteWakeClient {
     let candidates: [RemoteHostAddress]
     let connected: Set<RemoteHostAddress>
     let presence: HostPresenceMonitor
+    let subtitle: String?
+    let showIcon: Bool
+    let accentColor: Color
+    let secondaryColor: Color
+    let accessibilitySummary: String?
+    let onRename: (() -> Void)?
+    let onForget: (() -> Void)?
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.isEnabled) private var isEnabled
     @State private var status = ""
     @State private var task: Task<Void, Never>?
 
+    init(name: String, address: RemoteHostAddress, target: RemoteWakeInfo,
+         targetFingerprint: String, candidates: [RemoteHostAddress],
+         connected: Set<RemoteHostAddress>, presence: HostPresenceMonitor,
+         subtitle: String? = nil, showIcon: Bool = false,
+         accentColor: Color = .accentColor, secondaryColor: Color = .secondary,
+         accessibilitySummary: String? = nil,
+         onRename: (() -> Void)? = nil, onForget: (() -> Void)? = nil) {
+        self.name = name
+        self.address = address
+        self.target = target
+        self.targetFingerprint = targetFingerprint
+        self.candidates = candidates
+        self.connected = connected
+        self.presence = presence
+        self.subtitle = subtitle
+        self.showIcon = showIcon
+        self.accentColor = accentColor
+        self.secondaryColor = secondaryColor
+        self.accessibilitySummary = accessibilitySummary
+        self.onRename = onRename
+        self.onForget = onForget
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(name)
-                Spacer()
-                Button(action: start) { Text("Wake").frame(minWidth: 44, minHeight: 44) }
-                    .buttonStyle(.bordered)
-                    .disabled(task != nil)
-                    .accessibilityLabel("Wake \(name)")
+            if typeSize.isAccessibilitySize || (showIcon && horizontalSizeClass == .compact) {
+                VStack(alignment: .leading, spacing: 8) {
+                    leadingInfo
+                    trailingControls
+                }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 12) {
+                        leadingInfo
+                        Spacer(minLength: 8)
+                        trailingControls
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        leadingInfo
+                        trailingControls
+                    }
+                }
             }
-            if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
+            if !status.isEmpty {
+                Text(status)
+                    .font(.caption)
+                    .foregroundStyle(secondaryColor)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
-        .frame(minHeight: 44)
+        .padding(.vertical, showIcon ? 8 : 4)
+        .frame(maxWidth: .infinity, minHeight: showIcon ? 56 : 44, alignment: .leading)
         .onDisappear { task?.cancel(); task = nil; status = "" }
+    }
+
+    private var leadingInfo: some View {
+        HStack(alignment: .center, spacing: 12) {
+            if showIcon {
+                Image(systemName: "desktopcomputer")
+                    .font(.title3)
+                    .foregroundStyle(accentColor)
+                    .accessibilityHidden(true)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name)
+                    .font(showIcon ? .subheadline.weight(.semibold) : .body)
+                    .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(secondaryColor)
+                        .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilitySummary ?? name)
+        .modifier(RemoteWakeRenameAction(action: onRename))
+    }
+
+    private var wakeButton: some View {
+        Button(action: start) {
+            Text("Wake")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(accentColor)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(accentColor.opacity(0.14),
+                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .opacity(isEnabled && task == nil ? 1 : 0.45)
+        .disabled(task != nil)
+        .accessibilityLabel("Wake \(name)")
+    }
+
+    private var trailingControls: some View {
+        HStack(spacing: 4) {
+            wakeButton
+            if onRename != nil || onForget != nil {
+                Menu {
+                    if let onRename {
+                        Button(action: onRename) {
+                            Label("Rename…", systemImage: "pencil")
+                        }
+                    }
+                    if let onForget {
+                        Button("Forget", role: .destructive, action: onForget)
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.title3)
+                        .foregroundStyle(secondaryColor)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("More actions for \(name)")
+            }
+        }
+        .fixedSize()
     }
 
     private func start() {
@@ -254,6 +378,18 @@ enum RemoteWakeClient {
                 presence.probeNow(address)
                 do { try await Task.sleep(nanoseconds: UInt64(min(remaining, 2) * 1_000_000_000)) } catch { return }
             }
+        }
+    }
+}
+
+private struct RemoteWakeRenameAction: ViewModifier {
+    let action: (() -> Void)?
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if let action {
+            content.accessibilityAction(named: "Rename", action)
+        } else {
+            content
         }
     }
 }

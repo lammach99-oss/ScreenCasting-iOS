@@ -24,12 +24,12 @@ enum GestureHint: String, Equatable {
 
     /// Right-click, pinch and the start of a drag each arrive as one batch per gesture. Scrolling is
     /// reported where the swipe is classified, so wheel steps here never count.
-    static func from(_ outputs: [DirectTouchGestureOutput]) -> GestureHint? {
+    static func from(_ outputs: [DirectTouchGestureOutput], zoomLocked: Bool = false) -> GestureHint? {
         var downs: Set<UInt64> = []
         for output in outputs {
             switch output {
             case .pointer(.rightClick, _, _): return .rightClick
-            case .pointer(.zoomWheel, _, _): return .zoom
+            case .pointer(.zoomWheel, _, _) where !zoomLocked: return .zoom
             case .directTouch(.down, let id, _, _): downs.insert(id)
             case .directTouch(.update, let id, _, _) where downs.contains(id): return .drag
             default: break
@@ -284,10 +284,11 @@ struct GestureToastView: View {
 }
 
 struct PhoneGestureInstructions: View {
+    var zoomLocked = false
     var body: some View {
         List {
             Section {
-                ForEach(PhoneGestureHelp.items, id: \.gesture) { item in
+                ForEach(PhoneGestureHelp.items(zoomLocked: zoomLocked), id: \.gesture) { item in
                     Label {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(item.gesture)
@@ -305,12 +306,13 @@ struct PhoneGestureInstructions: View {
 }
 
 struct PhoneGestureGuide: View {
+    var zoomLocked = false
     let done: () -> Void
     let neverAgain: () -> Void
 
     var body: some View {
         NavigationStack {
-            PhoneGestureInstructions()
+            PhoneGestureInstructions(zoomLocked: zoomLocked)
                 .safeAreaInset(edge: .bottom) {
                     VStack {
                         Button("Got it", action: done).buttonStyle(.borderedProminent)
@@ -322,6 +324,11 @@ struct PhoneGestureGuide: View {
 }
 
 enum PhoneGestureHelp {
+    static func items(zoomLocked: Bool) -> [GestureGuideItem] {
+        items + [GestureGuideItem(symbol: "hand.pinch", gesture: "Pinch",
+                                  result: zoomLocked ? "Zoom is locked" : "Zoom on the PC")]
+    }
+
     static let items = [
         GestureGuideItem(symbol: "hand.draw", gesture: "One-finger move", result: "Move the PC pointer"),
         GestureGuideItem(symbol: "hand.tap", gesture: "Tap", result: "Left click"),

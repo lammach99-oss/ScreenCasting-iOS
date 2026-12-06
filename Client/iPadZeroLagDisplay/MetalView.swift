@@ -299,6 +299,11 @@ struct ClientCursorState {
         get { state.editing }
         set { if newValue != state.editing { state.editing = newValue } }
     }
+    func beginZoom(locked: Bool) {
+        if locked && state.scale == 1 { state.scale = 2 }
+        isZoomMode = true
+    }
+
     public func fit() { state = State() }
 }
 
@@ -307,6 +312,8 @@ final class LocalViewportGestureView: UIView {
     private var contacts: [ObjectIdentifier: CGPoint] = [:]
     private var editing = false
     private var interrupted = false
+    var zoomLocked = false
+    var scroll: ((CGPoint) -> Void)?
     var adjust: ((CGFloat, CGPoint) -> Void)?
     var hasContacts: Bool { !contacts.isEmpty }
 
@@ -335,6 +342,11 @@ final class LocalViewportGestureView: UIView {
             adjust?(1, CGPoint(x: to.x - from.x, y: to.y - from.y))
         } else if contacts.count == 2, let other = contacts.keys.first(where: { $0 != id }),
                   let a = previous[other], let b = contacts[other] {
+            if zoomLocked {
+                scroll?(CGPoint(x: (to.x - from.x + b.x - a.x) / 2,
+                                y: (to.y - from.y + b.y - a.y) / 2))
+                return
+            }
             let oldDistance = hypot(a.x - from.x, a.y - from.y)
             if oldDistance > 0 { adjust?(hypot(b.x - to.x, b.y - to.y) / oldDistance, .zero) }
         }
@@ -368,6 +380,11 @@ public final class ConnectedPresentationContainer: UIView {
         touchView.requiresVideoHit = controls != nil
         viewportObservation = controls?.$state.sink { [weak self] state in self?.applyViewport(state) }
         if controls == nil { applyViewport(.init()) }
+    }
+
+    func setZoomLocked(_ locked: Bool) {
+        gestureSurface.zoomLocked = locked
+        touchView.zoomLocked = locked
     }
 
     fileprivate func configureViewportPolicy(enabled: Bool, controls: LocalViewportControls?) {
@@ -534,6 +551,9 @@ public final class ConnectedPresentationContainer: UIView {
         gestureSurface.isMultipleTouchEnabled = true
         gestureSurface.adjust = { [weak self] factor, translation in
             self?.adjustViewport(by: factor, translation: translation)
+        }
+        gestureSurface.scroll = { [weak self] delta in
+            self?.touchView.inputSession?.engine.fingerScroll(delta)
         }
         addSubview(gestureSurface)
         // UIButton owns only its 48pt target, above the unchanged remote touch surface.
@@ -903,6 +923,7 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
     var pencilInteractionsEnabled: Bool
     var directTouchAllowed: Bool
     var localZoomEnabled: Bool
+    var zoomLocked: Bool
     var viewportControls: LocalViewportControls?
     var gameModeEnabled: Bool
     public var onFrameRendered: (() -> Void)?
@@ -929,6 +950,7 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
         pencilInteractionsEnabled: Bool = true,
         directTouchAllowed: Bool = true,
         localZoomEnabled: Bool = false,
+        zoomLocked: Bool = false,
         viewportControls: LocalViewportControls? = nil,
         remoteKeyboardActive: Bool = false,
         sessionInputActive: Bool? = nil,
@@ -950,6 +972,7 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
         self.pencilInteractionsEnabled = pencilInteractionsEnabled
         self.directTouchAllowed = directTouchAllowed
         self.localZoomEnabled = localZoomEnabled
+        self.zoomLocked = zoomLocked
         self.viewportControls = viewportControls
         self.onFrameRendered = onFrameRendered
         self.onContentViewportChanged = onContentViewportChanged
@@ -1052,6 +1075,7 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
         container.setNeedsLayout()
 
         container.viewportChanged = { [weak coordinator] viewport in coordinator?.onContentViewportChanged?(viewport) }
+        container.setZoomLocked(zoomLocked)
         container.configureViewportPolicy(enabled: localZoomEnabled, controls: viewportControls)
         let touchView = container.touchView
         if let remoteInput, inputAllowed, networkManager.isRemoteControlSession {

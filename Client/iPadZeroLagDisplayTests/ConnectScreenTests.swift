@@ -438,4 +438,65 @@ final class PhonePCNameStoreTests: XCTestCase {
         XCTAssertEqual(PhonePCNameStore.title(defaultTitle: "Office-PC", pin: pinA, names: names.all), "Desk PC")
         XCTAssertEqual(PhonePCNameStore.title(defaultTitle: "Office-PC", pin: nil, names: names.all), "Office-PC")
     }
+
+    func testDashboardPCDisplayResolvesNamedUnnamedBlankAndUnpaired() {
+        let names = store()
+        names.rename(pin: pinA, to: "Desk PC")
+
+        // Named paired PC shows user name, address secondary text, and rename enabled.
+        let named = DashboardPCDisplay.resolve(host: "192.0.2.10", store: names)
+        XCTAssertEqual(named.title, "Desk PC")
+        XCTAssertEqual(named.addressSubtitle, "192.0.2.10")
+        XCTAssertEqual(named.pin, pinA)
+        XCTAssertTrue(named.canRename)
+        XCTAssertEqual(named.secondaryLine(detail: "Whole PC"), "192.0.2.10 · Whole PC")
+        XCTAssertEqual(named.secondaryLine(detail: "Offline · Whole PC"), "192.0.2.10 · Offline · Whole PC")
+        XCTAssertEqual(named.accessibilityLabel(host: "192.0.2.10", status: "Online"), "Desk PC, 192.0.2.10, Online")
+        let reconnectHost = "192.0.2.20"
+        let reconnectLabel = "Office-PC"
+        let reconnect = DashboardPCDisplay.resolve(host: reconnectHost, defaultTitle: reconnectLabel, store: names)
+        XCTAssertEqual(reconnect.title, named.title)
+        XCTAssertEqual(reconnect.addressSubtitle, reconnectHost)
+
+        // Unnamed paired PC falls back to address, keeps secondary detail unchanged, and allows rename.
+        let unnamed = DashboardPCDisplay.resolve(host: "192.0.2.30", store: names)
+        XCTAssertEqual(unnamed.title, "192.0.2.30")
+        XCTAssertNil(unnamed.addressSubtitle)
+        XCTAssertEqual(unnamed.pin, pinB)
+        XCTAssertTrue(unnamed.canRename)
+        XCTAssertEqual(unnamed.secondaryLine(detail: "Whole PC"), "Whole PC")
+        XCTAssertEqual(unnamed.accessibilityLabel(host: "192.0.2.30", status: "Offline"), "192.0.2.30, Offline")
+
+        // Blank name restores the default title (saved advertised label if present, otherwise address).
+        names.rename(pin: pinA, to: "   ")
+        let restored = DashboardPCDisplay.resolve(host: "192.0.2.10", store: names)
+        XCTAssertEqual(restored.title, "192.0.2.10")
+        XCTAssertNil(restored.addressSubtitle)
+        XCTAssertTrue(restored.canRename)
+        let restoredReconnect = DashboardPCDisplay.resolve(host: reconnectHost, defaultTitle: reconnectLabel, store: names)
+        XCTAssertEqual(restoredReconnect.title, reconnectLabel,
+                       "Clearing the name must restore the saved advertised label when present.")
+        XCTAssertNil(restoredReconnect.addressSubtitle)
+
+        // Unpaired PC cannot be renamed and ignores other pins' names.
+        names.rename(pin: pinB, to: "Other paired PC")
+        let unpaired = DashboardPCDisplay.resolve(host: "192.0.2.99", store: names)
+        XCTAssertEqual(unpaired.title, "192.0.2.99")
+        XCTAssertNil(unpaired.addressSubtitle)
+        XCTAssertNil(unpaired.pin)
+        XCTAssertFalse(unpaired.canRename)
+
+        // Custom name matching the host does not duplicate the address.
+        names.rename(pin: pinA, to: "192.0.2.10")
+        let sameAsHost = DashboardPCDisplay.resolve(host: "192.0.2.10", store: names)
+        XCTAssertEqual(sameAsHost.title, "192.0.2.10")
+        XCTAssertNil(sameAsHost.addressSubtitle)
+        XCTAssertEqual(sameAsHost.accessibilityLabel(host: "192.0.2.10", status: "Online"), "192.0.2.10, Online")
+
+        // Empty host with fallback title (e.g. legacy Reconnect card) stays unnamed and non-renameable.
+        let legacy = DashboardPCDisplay.resolve(host: "", defaultTitle: "your PC", pin: nil, customNames: names.all)
+        XCTAssertEqual(legacy.title, "your PC")
+        XCTAssertNil(legacy.addressSubtitle)
+        XCTAssertFalse(legacy.canRename)
+    }
 }
