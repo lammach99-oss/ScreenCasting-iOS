@@ -350,6 +350,13 @@ final class WireStreamParser {
         let fixedLength: Int?
         switch type {
         case .remoteFeaturesRequest, .remoteFeaturesResult, .remoteScanKey, .remoteInputReset: fixedLength = 16
+        case .remoteUdpLane:
+            guard RemoteUdpProtocol.validEnvelope(flags: flags, length: payloadLength) else {
+                state = .failed
+                onEvent(.failure(.invalidHeader))
+                return
+            }
+            fixedLength = nil
         case .remoteInputContext: fixedLength = 36
         case .wakeInfo: fixedLength = RemoteWakeInfo.size
         case .wakeRequest: fixedLength = 23

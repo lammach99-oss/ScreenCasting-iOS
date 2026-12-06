@@ -1,0 +1,382 @@
+import Network
+import XCTest
+@testable import iPadCasting
+
+private enum LaneFixtures {
+    // Generated and asserted independently by RemoteUdpGoldenVectors.Run().
+    static let vectors: [String: String] = [
+        "offer": "0101000033221100554477668899AABBCCDDEEFF98BADCFE5476103289ABCDEF0123456702000000000000008C69B0040200000000000000123456789ABCDEF0000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F202122232425262728292A2B2C2D2E2F30313233343536370807060504030201",
+        "probe": "806200000000000012345678801C0764E07F55A6A01E927368E5F4604A28F99BBA081EBFCF418C7EDED65A5C5F67B67C18AA5482DD0E4E6BC23CC44E60CEFAAC1884D2B022FFFA59F92DD89B148B645B44C15BAA",
+        "reply": "80630000000000009ABCDEF0CB05546E5D424486E3D09C35A00E2B8493CD20C0BD64035DFD08D98101466B5001D11EA3CAE7F8E3B5F25048CC7A5CF23E946B3DC19A992E50180A44C542D900CEAB6082993BFD2A",
+        "idr1": "9060000100015F9012345678BEDE000120A00000201253B483547DA201F92B1C48753117A09E23",
+        "idr2": "9060000200015F9012345678BEDE000120200000AB189F659D4C6DCB626BF57427DBBC46BCFBE2",
+        "idr3": "9060000300015F9012345678BEDE0001202000005FF05139EABD7C42B78DDBA5EC851FEC47B4EA",
+        "idr4": "9060000400015F9012345678BEDE00012020000041AEE2EFFEAE2F9300F7D6BDA7C87D6FC2A2CACCDBF173A3E4C3DDDF",
+        "idr5": "9060000500015F9012345678BEDE000120200000785D44F53572EA63608F3AECC0D0E35B64D417F7D1BE9A9081550851",
+        "idr6": "90E0000600015F9012345678BEDE000120600000621F1BBCEE590D96D300033BB9D0F3823336DEFD",
+        "idrAU": "000000034001AA000000034201BB000000034401CC000000152601000102030405060708090A0B0C0D0E0F101112",
+        "delta1": "90E0000700016B4812345678BEDE000120C00000FE34C391E56EC352DC66FDBC420077AC4CD715AF1A",
+        "deltaAU": "000000050201ABCDEF",
+    ]
+
+    static func vector(_ name: String) throws -> Data {
+        let hex = try XCTUnwrap(vectors[name])
+        guard hex.count.isMultiple(of: 2) else { throw FixtureError.invalidHex }
+        var result = Data()
+        var i = hex.startIndex
+        while i < hex.endIndex {
+            let end = hex.index(i, offsetBy: 2)
+            result.append(try XCTUnwrap(UInt8(hex[i..<end], radix: 16)))
+            i = end
+        }
+        return result
+    }
+
+    private enum FixtureError: Error { case invalidHex }
+
+}
+
+final class RemoteUdpLaneTests: XCTestCase {
+    private final class Socket: RemoteUdpTransport {
+        var receive: ((RemoteUdpSocketEvent) -> Void)?
+        var replies = [Data]()
+        var closed = false
+        func start(peer: NWEndpoint, event: @escaping (RemoteUdpSocketEvent) -> Void) {
+            receive = event
+            event(.listening(54321))
+        }
+        func send(_ data: Data) { replies.append(data) }
+        func close() { closed = true }
+    }
+
+    private final class Peer {
+        let socket = Socket()
+        let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: 27020)
+        let offer: RemoteUdpProtocol.Offer
+        var now: TimeInterval = 0
+        var writes = [Data]()
+        var units = [RemoteUdpHevcReceiver.AccessUnit]()
+        var busy = false
+        lazy var lane = RemoteUdpLane(offer: offer, peer: endpoint, transport: socket,
+            clock: { [unowned self] in self.now }, post: { [unowned self] data in
+                guard !self.busy else { return false }
+                self.writes.append(data)
+                return true
+            }, deliver: { [unowned self] in self.units.append($0) }, report: { _, _, _ in })
+        init() throws {
+            offer = try XCTUnwrap(RemoteUdpProtocol.Offer(LaneFixtures.vector("offer")))
+            lane.start()
+        }
+        func control(_ op: RemoteUdpProtocol.Opcode) throws {
+            lane.control(try XCTUnwrap(RemoteUdpProtocol.Control(op)).encode(for: offer))
+        }
+        func packet(_ name: String, from: NWEndpoint? = nil) throws {
+            socket.receive?(.datagram(try LaneFixtures.vector(name), from ?? endpoint))
+        }
+        var ops: [UInt8] { writes.map { $0[1] } }
+        func commit() throws {
+            try control(.prepare)
+            try packet("probe")
+            XCTAssertEqual(socket.replies, try [LaneFixtures.vector("reply")])
+            try control(.commit)
+        }
+        func activate() throws {
+            try commit()
+            for index in 1...5 { try packet("idr\(index)") }
+            XCTAssertEqual(lane.state, .committed)
+            try packet("idr6")
+            XCTAssertEqual(lane.state, .active)
+        }
+    }
+
+    func testOnlyCompleteAuthenticatedIDRAcquiresVideo() throws {
+        let p = try Peer()
+        try p.activate()
+        XCTAssertEqual(Array(p.ops.prefix(3)), [2, 5, 7])
+        XCTAssertEqual(p.units.map { $0.bytes }, try [LaneFixtures.vector("idrAU")])
+        try p.packet("delta1")
+        XCTAssertEqual(p.units.last?.bytes, try LaneFixtures.vector("deltaAU"))
+    }
+
+    func testProbeDeadlineClosesSocketAndKeepsOriginalTCP() throws {
+        let p = try Peer()
+        p.now = 2.99
+        p.lane.tick()
+        XCTAssertFalse(p.socket.closed)
+        p.now = 3
+        p.lane.tick()
+        XCTAssertTrue(p.socket.closed)
+        XCTAssertEqual(p.ops, [2, 10])
+        XCTAssertTrue(p.lane.admitTCP(Data(), flags: 0))
+        try p.packet("probe")
+        XCTAssertTrue(p.socket.replies.isEmpty)
+    }
+
+    func testForeignEndpointWrongIdentityAndEpochCannotPrepareOrCommit() throws {
+        let p = try Peer()
+        try p.packet("probe", from: .hostPort(host: "127.0.0.2", port: 27020))
+        try p.packet("probe", from: .hostPort(host: "127.0.0.1", port: 27021))
+        XCTAssertTrue(p.socket.replies.isEmpty)
+        try p.packet("probe")
+        let prepare = try XCTUnwrap(RemoteUdpProtocol.Control(.prepare)).encode(for: p.offer)
+        for index in [4, 20, 36] {
+            var stale = prepare
+            stale[index] ^= 1
+            p.lane.control(stale)
+        }
+        try p.control(.commit)
+        XCTAssertEqual(p.ops, [2])
+        p.lane.control(prepare)
+        XCTAssertEqual(p.ops, [2, 5])
+    }
+
+    func testAbortBeforeFirstUDPIDRKeepsTCPEpochOne() throws {
+        for committed in [false, true] {
+            let p = try Peer()
+            try p.packet("probe")
+            try p.control(.prepare)
+            if committed { try p.control(.commit) }
+            try p.control(.abort)
+            XCTAssertTrue(p.socket.closed)
+            XCTAssertEqual(p.lane.state, .aborted)
+            XCTAssertTrue(p.lane.admitTCP(try LaneFixtures.vector("deltaAU"), flags: 0))
+            try p.packet("idr1")
+            XCTAssertTrue(p.units.isEmpty)
+        }
+    }
+
+    func testFallbackEitherDirectionRequiresHostMarkerThenCompleteTCPIDR() throws {
+        let flags = WireProtocol.videoFlagIDR | WireProtocol.videoFlagLengthPrefixed
+        let idr = try LaneFixtures.vector("idrAU")
+        for local in [false, true] {
+            let p = try Peer()
+            try p.activate()
+            XCTAssertFalse(p.lane.admitTCP(idr, flags: flags))
+            if local { p.lane.retire(.background) } else { try p.control(.fallback) }
+            XCTAssertEqual(p.ops.last, local ? 8 : 9)
+            XCTAssertTrue(p.socket.closed)
+            XCTAssertFalse(p.lane.admitTCP(idr, flags: flags))
+            try p.packet("delta1")
+            XCTAssertEqual(p.units.count, 1)
+            try p.control(.restored)
+            XCTAssertFalse(p.lane.admitTCP(try LaneFixtures.vector("deltaAU"), flags: flags))
+            XCTAssertFalse(p.lane.admitTCP(idr.dropFirst(7), flags: flags))
+            XCTAssertTrue(p.lane.admitTCP(idr, flags: flags))
+            XCTAssertTrue(p.lane.admitTCP(try LaneFixtures.vector("deltaAU"), flags: 0))
+            XCTAssertEqual(p.lane.state, .tcpLocked)
+        }
+    }
+
+    func testOnlyScheduledRetryPermitsFreshLaneAndFreshDirectionalMaterial() throws {
+        let p = try Peer()
+        var history = RemoteUdpLane.Attempts()
+        var wire = try LaneFixtures.vector("offer")
+        XCTAssertTrue(history.admit(wire, offer: p.offer, previous: nil))
+        p.now = 3
+        p.lane.tick()
+        wire[20] ^= 1
+        var next = try XCTUnwrap(RemoteUdpProtocol.Offer(wire))
+        XCTAssertFalse(history.admit(wire, offer: next, previous: p.lane))
+        try p.control(.retryScheduled)
+        XCTAssertEqual(p.ops.last, 14)
+        XCTAssertFalse(history.admit(wire, offer: next, previous: p.lane))
+        wire[64] ^= 1
+        wire[92] ^= 1
+        next = try XCTUnwrap(RemoteUdpProtocol.Offer(wire))
+        XCTAssertTrue(history.admit(wire, offer: next, previous: p.lane))
+        let socket = Socket()
+        var records = [Data]()
+        let retry = RemoteUdpLane(offer: next, peer: p.endpoint, transport: socket,
+            clock: { p.now }, post: { records.append($0); return true }, deliver: { _ in },
+            report: { _, _, _ in })
+        retry.start()
+        XCTAssertEqual(records.first, try XCTUnwrap(RemoteUdpProtocol.Control(.accept, value: 54321)).encode(for: next))
+        socket.receive?(.datagram(try LaneFixtures.vector("probe"), p.endpoint))
+        XCTAssertTrue(socket.replies.isEmpty)
+    }
+
+    func testReadyCadenceAndSolicitedWindowAccountingUnderBackpressure() throws {
+        let p = try Peer()
+        try p.activate()
+        p.lane.tick()
+        XCTAssertEqual(p.ops.last, 3)
+        p.now = 0.195
+        p.lane.tick()
+        XCTAssertEqual(p.ops.filter { $0 == 3 }.count, 2)
+        XCTAssertFalse(p.ops.contains(12))
+        try p.control(.requestWindows)
+        p.busy = true
+        p.now = 0.4
+        p.lane.tick()
+        try p.packet("delta1")
+        p.busy = false
+        p.lane.tick()
+        var w = try XCTUnwrap(p.writes.last)
+        guard w.count == 80 else { return XCTFail("Expected an 80-byte Window") }
+        XCTAssertEqual(w[1], 12)
+        XCTAssertEqual(w.loadLittleEndian(UInt32.self, at: 52), 7)
+        XCTAssertEqual(w.loadLittleEndian(UInt32.self, at: 44), 93000)
+        p.now = 0.599
+        p.lane.tick()
+        XCTAssertEqual(p.ops.filter { $0 == 12 }.count, 1)
+        p.now = 0.601
+        p.lane.tick()
+        w = try XCTUnwrap(p.writes.last)
+        XCTAssertEqual(w.loadLittleEndian(UInt32.self, at: 48), 2)
+        XCTAssertEqual(w.loadLittleEndian(UInt32.self, at: 52), 0)
+    }
+
+    func testIncompleteIDRRequestsRecoveryAtMostTwicePerSecond() throws {
+        let p = try Peer()
+        try p.commit()
+        for index in [1, 2, 4, 5, 6] { try p.packet("idr\(index)") }
+        p.now = 0.061
+        p.lane.tick()
+        XCTAssertEqual(p.lane.state, .committed)
+        XCTAssertTrue(p.units.isEmpty)
+        XCTAssertEqual(p.ops.filter { $0 == 15 }.count, 1)
+        p.now = 0.56
+        p.lane.tick()
+        XCTAssertEqual(p.ops.filter { $0 == 15 }.count, 1)
+        p.now = 0.562
+        p.lane.tick()
+        XCTAssertEqual(p.ops.filter { $0 == 15 }.count, 2)
+    }
+
+    func testDefaultOnAndDisabledRequestIsLegacyWireImage() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertTrue(RemoteUdpLane.preferred(in: defaults))
+        defaults.set(false, forKey: RemoteUdpLane.preferenceKey)
+        var exchange = RemoteFeatureNegotiation(requestedFeatures: 0x201f)
+        XCTAssertTrue(exchange.begin(now: 0))
+        let request = exchange.pong(flags: 0x4000, now: 1, requestRealtimeVideo: RemoteUdpLane.preferred(in: defaults))
+        XCTAssertEqual(request, Data([1,0,0,0,0,0,0,0,0x1f,0x20,0,0,0,0,0,0]))
+    }
+
+    func testDescriptionsAndJournalAreRedacted() throws {
+        let p = try Peer()
+        XCTAssertEqual(String(describing: p.offer), "RemoteUdpProtocol.Offer(redacted)")
+        XCTAssertEqual(String(reflecting: p.offer), "RemoteUdpProtocol.Offer(redacted)")
+        XCTAssertEqual(ConnectionJournal.Event.udpLane(.fallback, .background).fields,
+                       "udp_lane state=fallback reason=background")
+    }
+
+    #if targetEnvironment(simulator)
+    func testNetworkManagerDecoderReceivesOnlyOwningEpochAndContinuesTCPSequence() throws {
+        let idr = try LaneFixtures.vector("idrAU")
+        let delta = try LaneFixtures.vector("deltaAU")
+        let wireOffer = try LaneFixtures.vector("offer")
+        let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(wireOffer))
+        for negotiated in [true, false] {
+            let suite = UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let network = NetworkManager(userDefaults: defaults)
+            let socket = Socket()
+            let peer = NWEndpoint.hostPort(host: "127.0.0.1", port: 27020)
+            var frames = [UInt32]()
+            var pictures = [Data]()
+            var decoders = [UInt64]()
+            network.remoteUdpPeerForTesting = peer
+            network.remoteUdpSocketForTesting = socket
+            network.captureTargetDecodeForTesting = { data, sequence, decoder in
+                frames.append(sequence)
+                pictures.append(data)
+                decoders.append(decoder)
+            }
+            network.controlSendForAudioTesting = { _, done in done(nil) }
+            let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+            defer { network.stopForTesting() }
+            network.beginTransferWriterForTesting()
+            network.beginRemoteMonitorForTesting(acceptedFeatures: 3 | (negotiated ? RemoteFeatureNegotiation.realtimeVideo : 0),
+                                                requestUDP: true)
+            network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: offer.contextToken,
+                desktopEpoch: 1, left: 0, top: 0, width: 8, height: 8), keyframe: true)
+            func tls(_ type: WireMessageType, _ bytes: Data, _ sequence: UInt32 = 0, _ flags: UInt16 = 0) {
+                network.receiveCaptureTargetWireForTesting(type: type, payload: bytes, flags: flags, sequence: sequence,
+                    generation: owner.generation, connection: owner.connection)
+            }
+            func udp(_ name: String) throws {
+                let data = try LaneFixtures.vector(name)
+                network.networkQueueForTesting.sync { socket.receive?(.datagram(data, peer)) }
+            }
+            let flags = WireProtocol.videoFlagIDR | WireProtocol.videoFlagLengthPrefixed
+            tls(.video, idr, 40, flags)
+            tls(.remoteUdpLane, wireOffer)
+            try udp("probe")
+            for op in [RemoteUdpProtocol.Opcode.prepare, .commit] {
+                tls(.remoteUdpLane, try XCTUnwrap(RemoteUdpProtocol.Control(op)).encode(for: offer))
+            }
+            for index in 1...6 { try udp("idr\(index)") }
+            tls(.video, delta, 55, WireProtocol.videoFlagLengthPrefixed)
+            try udp("delta1")
+            XCTAssertEqual(frames, negotiated ? [40, 41, 42] : [40, 55])
+            XCTAssertEqual(pictures, negotiated ? [idr, idr, delta] : [idr, delta])
+            XCTAssertEqual(socket.replies.count, negotiated ? 1 : 0)
+            if negotiated {
+                let first = try XCTUnwrap(decoders.first)
+                let udpDecoder = try XCTUnwrap(decoders.last)
+                XCTAssertNotEqual(first, udpDecoder)
+                tls(.remoteUdpLane, try XCTUnwrap(RemoteUdpProtocol.Control(.fallback)).encode(for: offer))
+                tls(.video, idr, 60, flags)
+                tls(.remoteUdpLane, try XCTUnwrap(RemoteUdpProtocol.Control(.restored)).encode(for: offer))
+                tls(.video, delta, 61, WireProtocol.videoFlagLengthPrefixed)
+                tls(.video, idr, 62, flags)
+                XCTAssertEqual(frames, [40, 41, 42, 62])
+                XCTAssertNotEqual(decoders.last, udpDecoder)
+            }
+        }
+    }
+    #endif
+
+    func testWindowReportsGapLateArrivalAndReorderThenClearsAcceptedCounters() throws {
+        let p = try Peer()
+        try p.activate()
+        try p.control(.requestWindows)
+        let offer = try LaneFixtures.vector("offer")
+        let host = try SrtpSession(key: offer.subdata(in: 64..<80), salt: offer.subdata(in: 80..<92),
+                                   ssrc: p.offer.hostSSRC)
+        // A complete delta at sequence 9 arrives ahead of missing sequences 7 and 8.
+        var packet = Data([0x90, 0xe0, 0, 9, 0, 1, 0x77, 0, 0x12, 0x34, 0x56, 0x78,
+                           0xbe, 0xde, 0, 1, 0x20, 0xc0, 0, 0, 2, 1, 0xab])
+        let length = packet.count
+        packet.append(Data(count: 16))
+        _ = try host.protectRtp(&packet, plaintextLength: length)
+        p.socket.receive?(.datagram(packet, p.endpoint))
+        p.busy = true
+        p.now = 0.020
+        p.lane.tick()
+        try p.packet("delta1") // Sequence 7 is now late.
+        p.busy = false
+        p.lane.tick()
+        let window = try XCTUnwrap(p.writes.last)
+        guard window.count == 80 else { return XCTFail("Expected an 80-byte Window") }
+        XCTAssertEqual(window[1], 12)
+        XCTAssertEqual(window.loadLittleEndian(UInt32.self, at: 52), 8)
+        XCTAssertEqual(window.loadLittleEndian(UInt32.self, at: 56), 2)
+        XCTAssertEqual(window.loadLittleEndian(UInt32.self, at: 60), 1)
+        XCTAssertEqual(window.loadLittleEndian(UInt32.self, at: 64), 1)
+        XCTAssertEqual(window.loadLittleEndian(UInt32.self, at: 68), 2)
+        p.now = 0.221
+        p.lane.tick()
+        let next = try XCTUnwrap(p.writes.last)
+        guard next.count == 80 else { return XCTFail("Expected the next Window") }
+        XCTAssertEqual(next[52..<72], Data(count: 20))
+    }
+
+    func testBusyRetryWriterRetainsPermissionUntilAcknowledged() throws {
+        let p = try Peer()
+        p.now = 3
+        p.lane.tick()
+        p.busy = true
+        try p.control(.retryScheduled)
+        XCTAssertFalse(p.lane.retryAccepted)
+        XCTAssertTrue(p.lane.needsTimer)
+        p.busy = false
+        p.lane.tick()
+        XCTAssertEqual(p.ops.last, 14)
+        XCTAssertFalse(p.lane.needsTimer)
+    }
+}

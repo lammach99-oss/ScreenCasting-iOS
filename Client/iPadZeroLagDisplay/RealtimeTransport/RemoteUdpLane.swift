@@ -1,0 +1,465 @@
+import CryptoKit
+import Foundation
+import Network
+
+enum RemoteUdpSocketEvent {
+    case listening(UInt16)
+    case datagram(Data, NWEndpoint)
+    case failed, interfaceChanged
+}
+
+// Deliver events serially on the authenticated connection's queue.
+protocol RemoteUdpTransport: AnyObject {
+    func start(peer: NWEndpoint, event: @escaping (RemoteUdpSocketEvent) -> Void)
+    func send(_ data: Data)
+    func close()
+}
+
+final class RemoteUdpSocket: RemoteUdpTransport {
+    private let io = DispatchQueue(label: "com.iPadCasting.remote-udp", qos: .userInitiated)
+    private let callbacks: DispatchQueue
+    private var primaryInterface: NWInterface?
+    private var monitor: NWPathMonitor?
+    private var listener: NWListener?
+    private var connection: NWConnection?
+    private var event: ((RemoteUdpSocketEvent) -> Void)?
+
+    init(callbacks: DispatchQueue) { self.callbacks = callbacks }
+
+    static func matches(_ source: NWEndpoint, _ peer: NWEndpoint) -> Bool {
+        guard case let .hostPort(a, p) = source, case let .hostPort(b, q) = peer, p == q else { return false }
+        switch (a, b) {
+        case let (.ipv4(x), .ipv4(y)): return x.rawValue == y.rawValue
+        case let (.ipv4(x), .ipv6(y)): return y.isIPv4Mapped && y.asIPv4?.rawValue == x.rawValue
+        case let (.ipv6(x), .ipv4(y)): return x.isIPv4Mapped && x.asIPv4?.rawValue == y.rawValue
+        case let (.ipv6(x), .ipv6(y)):
+            return x.rawValue == y.rawValue && (!y.isLinkLocal || x.interface == y.interface)
+        default: return false
+        }
+    }
+
+    func start(peer: NWEndpoint, event: @escaping (RemoteUdpSocketEvent) -> Void) {
+        io.async {
+            self.event = event
+            do {
+                let listener = try NWListener(using: .udp, on: .any)
+                self.listener = listener
+                listener.stateUpdateHandler = { [weak self, weak listener] state in
+                    guard let self, let listener, self.listener === listener else { return }
+                    switch state {
+                    case .ready:
+                        if let port = listener.port { self.emit(.listening(port.rawValue)) }
+                        else { self.fail() }
+                    case .failed: self.fail()
+                    default: break
+                    }
+                }
+                listener.newConnectionHandler = { [weak self, weak listener] candidate in
+                    guard let self, let listener, self.listener === listener, self.connection == nil,
+                          Self.matches(candidate.endpoint, peer) else { candidate.cancel(); return }
+                    self.connection = candidate
+                    candidate.stateUpdateHandler = { [weak self, weak candidate] state in
+                        guard let self, let candidate, self.connection === candidate else { return }
+                        if case .failed = state { self.fail() }
+                    }
+                    candidate.start(queue: self.io)
+                    self.read(candidate)
+                }
+                self.watchPrimaryInterface()
+                listener.start(queue: self.io)
+            } catch { self.fail() }
+        }
+    }
+
+    // A tunnel can retain its interface while the underlying Wi-Fi/cellular route changes.
+    private func watchPrimaryInterface() {
+        let monitor = NWPathMonitor()
+        self.monitor = monitor
+        monitor.pathUpdateHandler = { [weak self, weak monitor] path in
+            guard let self, let monitor, self.monitor === monitor else { return }
+            let current = path.availableInterfaces.first { interface in
+                [.wifi, .wiredEthernet, .cellular].contains(interface.type) && path.usesInterfaceType(interface.type)
+            } ?? path.availableInterfaces.first
+            if let previous = self.primaryInterface, path.status != .satisfied || current != previous {
+                self.emit(.interfaceChanged)
+                self.dispose()
+            }
+            self.primaryInterface = current
+        }
+        monitor.start(queue: io)
+    }
+
+    private func emit(_ value: RemoteUdpSocketEvent) {
+        if let event { callbacks.async { event(value) } }
+    }
+
+    private func read(_ source: NWConnection) {
+        source.receiveMessage { [weak self, weak source] data, _, _, error in
+            guard let self, let source, self.connection === source else { return }
+            guard error == nil else { self.fail(); return }
+            guard let data, data.count <= RemoteUdpProtocol.mtu, let event = self.event else {
+                self.read(source)
+                return
+            }
+            // Bound queued work even while the session is draining video.
+            self.callbacks.async {
+                event(.datagram(data, source.endpoint))
+                self.io.async {
+                    if self.connection === source { self.read(source) }
+                }
+            }
+        }
+    }
+
+    func send(_ data: Data) {
+        io.async {
+            guard let source = self.connection else { return }
+            source.send(content: data, completion: .contentProcessed { [weak self, weak source] error in
+                if let self, let source, self.connection === source, error != nil { self.fail() }
+            })
+        }
+    }
+
+    private func fail() { emit(.failed); dispose() }
+
+    private func dispose() {
+        event = nil
+        monitor?.cancel()
+        monitor = nil
+        listener?.cancel()
+        listener = nil
+        connection?.cancel()
+        connection = nil
+    }
+
+    func close() { io.async { self.dispose() } }
+}
+
+// One attempt on the session's serial networkQueue. Only the TLS peer can unlock TCP epoch 3.
+final class RemoteUdpLane {
+    typealias Op = RemoteUdpProtocol.Opcode
+    enum State { case probing, switchPending, committed, active, aborted, fallbackPending, waitingForIDR, tcpLocked }
+    enum JournalState: String { case offered, probing, active, fallback, aborted, failed }
+    enum Reason: String {
+        case offer, accept, idr, peer, timeout, socket, crypto, writer, background, interface
+        case standby, desktop, context, disconnect, timed, codec
+    }
+    static let preferenceKey = "ScreenCasting.client.remoteFasterVideoUDP"
+    static func preferred(in defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: preferenceKey) == nil || defaults.bool(forKey: preferenceKey)
+    }
+
+    struct Attempts {
+        private var keys = Set<Data>()
+        private var lanes = Set<Data>()
+        var mayRetry: Bool { lanes.count < 3 }
+        mutating func admit(_ payload: Data, offer: RemoteUdpProtocol.Offer, previous: RemoteUdpLane?) -> Bool {
+            guard mayRetry, lanes.isEmpty || previous?.retryAccepted == true,
+                  !lanes.contains(offer.laneID), payload.count == 128 else { return false }
+            let d = Data(payload)
+            let host = Data(SHA256.hash(data: d[64..<80]))
+            let viewer = Data(SHA256.hash(data: d[92..<108]))
+            guard !keys.contains(host), !keys.contains(viewer) else { return false }
+            keys.insert(host)
+            keys.insert(viewer)
+            lanes.insert(offer.laneID)
+            return true
+        }
+    }
+
+    private var offer: RemoteUdpProtocol.Offer
+    private let peer: NWEndpoint
+    private let transport: RemoteUdpTransport
+    private let clock: () -> TimeInterval
+    private let authorized: () -> Bool
+    private let post: (Data) -> Bool
+    private let deliver: (RemoteUdpHevcReceiver.AccessUnit) -> Void
+    private let report: (JournalState, Reason, String) -> Void
+    private var crypto: RemoteUdpCrypto?
+    private var receiver: RemoteUdpHevcReceiver?
+    private var proof = false, prepare = false, accepted = false, windows = false
+    private(set) var state: State = .probing
+    private(set) var retryAccepted = false
+    private var retryEligible = false, retryScheduled = false, peerFallback = false
+    private var deadline: TimeInterval = 0
+    private var seen: UInt32 = 0, windowID: UInt32 = 0
+    private var nextReport: TimeInterval = 0
+    private var nextIdr: TimeInterval = 0, needsIdr = false
+    private var idrRequests = 0
+    private var baseline = (received: 0, lost: 0, late: 0, reordered: 0)
+    private var transit: (stamp: UInt32, arrival: TimeInterval)?
+    private var jitter: Double = 0, trend: Double = 0
+
+    init(offer: RemoteUdpProtocol.Offer, peer: NWEndpoint, transport: RemoteUdpTransport,
+         clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         authorized: @escaping () -> Bool = { true }, post: @escaping (Data) -> Bool, deliver: @escaping (RemoteUdpHevcReceiver.AccessUnit) -> Void,
+         report: @escaping (JournalState, Reason, String) -> Void) {
+        self.offer = offer
+        self.peer = peer
+        self.transport = transport
+        self.clock = clock
+        self.authorized = authorized
+        self.post = post
+        self.deliver = deliver
+        self.report = report
+    }
+
+    func start() {
+        note(.offered, .offer)
+        do { crypto = try RemoteUdpCrypto(offer: offer, clock: clock) }
+        catch { abort(.crypto); return }
+        offer.eraseSecrets()
+        receiver = RemoteUdpHevcReceiver(ssrc: offer.hostSSRC, clock: clock)
+        deadline = clock() + 3
+        transport.start(peer: peer) { [weak self] event in self?.socketEvent(event) }
+    }
+
+    private func socketEvent(_ event: RemoteUdpSocketEvent) {
+        guard let crypto else { return }
+        guard authorized() else { retire(.context); return }
+        switch event {
+        case .interfaceChanged: retire(.interface)
+        case .failed: retire(.socket)
+        case .listening(let port):
+            guard state == .probing, !accepted else { return }
+            accepted = send(.accept, UInt32(port))
+            if accepted { note(.probing, .accept) } else { abort(.writer) }
+        case .datagram(let bytes, let source):
+            guard RemoteUdpSocket.matches(source, peer), !expireCutover(at: clock()) else { return }
+            if state == .probing, accepted, !proof, let reply = try? crypto.reply(toProbe: bytes) {
+                proof = true
+                transport.send(reply)
+                prepareIfReady()
+            } else if state == .committed || state == .active,
+                      let plain = try? crypto.unprotectVideo(bytes), let receiver {
+                consume(receiver.receive(plain, onFrameStart: observeTransit))
+            }
+        }
+    }
+
+    @discardableResult private func send(_ op: Op, _ value: UInt32 = 0) -> Bool {
+        guard let control = RemoteUdpProtocol.Control(op, value: value) else { return false }
+        return post(control.encode(for: offer))
+    }
+
+    func control(_ bytes: Data, mayRetry: Bool = true) {
+        guard let control = RemoteUdpProtocol.Control(bytes, for: offer) else { return }
+        if !authorized() { retire(.context) }
+        switch control.opcode {
+        case .prepare where state == .probing && accepted:
+            guard !expireCutover(at: clock()) else { return }
+            prepare = true
+            prepareIfReady()
+        case .commit where state == .switchPending:
+            guard !expireCutover(at: clock()) else { return }
+            if send(.committed) { state = .committed } else { retire(.writer) }
+        case .requestWindows where state == .committed || state == .active:
+            windows = true
+        case .abort where state == .probing || state == .switchPending || state == .committed:
+            abort(.peer, notify: false)
+        case .fallback:
+            if state != .tcpLocked && state != .waitingForIDR {
+                fallback(.peer)
+                peerFallback = true
+                retryEligible = true
+            }
+            send(.restored)
+        case .restored:
+            guard state != .waitingForIDR && state != .tcpLocked && state != .aborted else { return }
+            fallback(.peer)
+            retryEligible = true
+            state = .waitingForIDR
+        case .retryScheduled where mayRetry && retryEligible:
+            retryScheduled = true
+            acceptRetryIfReady()
+        default: break
+        }
+    }
+
+    private func acceptRetryIfReady() {
+        guard retryScheduled, !retryAccepted, authorized(), state == .aborted || state == .tcpLocked else { return }
+        retryAccepted = send(.retryAccepted)
+    }
+
+    // The shared TLS writer can have an older control queued across an authority change.
+    func permitsWrite(_ bytes: Data) -> Bool {
+        guard bytes.count >= 44, bytes[4..<20] == offer.sessionID, bytes[20..<36] == offer.laneID,
+              let op = Op(rawValue: bytes[1]) else { return false }
+        switch op {
+        case .fallback, .restored, .abort: return true
+        case .retryAccepted: return authorized() && retryScheduled && (state == .aborted || state == .tcpLocked)
+        default: return authorized() && (state == .probing || state == .switchPending || state == .committed || state == .active)
+        }
+    }
+
+    private func prepareIfReady() {
+        guard proof && prepare else { return }
+        guard send(.prepared) else { abort(.writer); return }
+        state = .switchPending
+        deadline = clock() + 3
+    }
+
+    private func consume(_ events: [RemoteUdpHevcReceiver.Event]) {
+        for event in events {
+            switch event {
+            case .requestKeyFrame: needsIdr = true
+            case .completed(let unit):
+                if state == .committed {
+                    guard unit.isIDR else { needsIdr = true; continue }
+                    state = .active
+                    note(.active, .idr)
+                }
+                guard state == .active else { continue }
+                if unit.isIDR { needsIdr = false }
+                seen = unit.timestamp
+                deliver(unit)
+            case .loss: break
+            }
+        }
+        if needsIdr, clock() >= nextIdr, send(.requestIdr) {
+            nextIdr = clock() + 0.5
+            idrRequests += 1
+        }
+    }
+
+    private func observeTransit(_ stamp: UInt32) {
+        let now = clock()
+        if let transit {
+            let ticks = Int32(bitPattern: stamp &- transit.stamp)
+            guard ticks > 0 else { return }
+            let delta = (now - transit.arrival) * 1_000_000 - Double(ticks) / 0.09
+            jitter += (abs(delta) - jitter) / 16
+            trend += (delta - trend) / 8
+        }
+        transit = (stamp, now)
+    }
+
+    var needsTimer: Bool {
+        switch state {
+        case .aborted, .tcpLocked: return retryScheduled && !retryAccepted && authorized()
+        case .waitingForIDR: return false
+        default: return true
+        }
+    }
+
+    private func expireCutover(at now: TimeInterval) -> Bool {
+        guard state == .probing || state == .switchPending || state == .committed, now >= deadline else { return false }
+        retire(.timeout)
+        return true
+    }
+
+    func tick() {
+        if !authorized() { retire(.context) }
+        acceptRetryIfReady()
+        let now = clock()
+        if expireCutover(at: now) { return }
+        if state == .fallbackPending, now >= deadline {
+            send(peerFallback ? .restored : .fallback)
+            deadline = now + 1
+        }
+        guard let receiver, state == .committed || state == .active else { return }
+        consume(receiver.tick())
+        guard state == .active, now >= nextReport else { return }
+        if !windows {
+            if send(.ready, seen) { nextReport = now + 0.15 }
+            return
+        }
+        let window = RemoteUdpProtocol.Window(timestamp: seen, id: windowID &+ 1,
+            received: UInt32(clamping: receiver.received - baseline.received),
+            lost: UInt32(clamping: receiver.lost - baseline.lost),
+            late: UInt32(clamping: receiver.late - baseline.late),
+            reordered: UInt32(clamping: receiver.reordered - baseline.reordered),
+            maxReorderDepth: UInt32(clamping: receiver.maxReorderDepth),
+            jitterUs: UInt32(clamping: Int64(jitter)), transitTrendUs: Int32(clamping: Int64(trend)))
+        if post(window.encode(for: offer)) {
+            nextReport = now + 0.2
+            windowID &+= 1
+            baseline = (receiver.received, receiver.lost, receiver.late, receiver.reordered)
+            receiver.maxReorderDepth = 0
+        }
+    }
+
+    func admitTCP(_ bytes: Data, flags: UInt16, codec: VideoDecoderCodec = .hevc) -> Bool {
+        switch state {
+        case .active, .fallbackPending: return false
+        case .waitingForIDR:
+            guard flags & WireProtocol.videoFlagIDR != 0 else { return false }
+            let prefixed = flags & WireProtocol.videoFlagLengthPrefixed != 0
+            guard Self.restoresDecoder(bytes, prefixed: prefixed, codec: codec) else { return false }
+            state = .tcpLocked
+            acceptRetryIfReady()
+            return true
+        default: return true
+        }
+    }
+
+    private static func restoresDecoder(_ bytes: Data, prefixed: Bool, codec: VideoDecoderCodec) -> Bool {
+        if codec == .hevc && prefixed {
+            return RemoteStandbyClient.isResumePicture(bytes, isIDR: true, lengthPrefixed: true)
+        }
+        guard let ranges = prefixed ? LengthPrefixedNALScanner.ranges(in: bytes) : AnnexBNALScanner.ranges(in: bytes)
+        else { return false }
+        var sets = Set<UInt8>()
+        var idr = false
+        for range in ranges {
+            guard range.count >= 2 else { return false }
+            let header = bytes[range.lowerBound]
+            if codec == .h264 {
+                // The negotiated AVC configuration already supplied SPS/PPS on TLS.
+                let kind = header & 31
+                if (1...4).contains(kind) { return false }
+                if kind == 5 { idr = true }
+            } else {
+                let kind = (header >> 1) & 63
+                if (32...34).contains(kind) { sets.insert(kind) }
+                if kind < 32 {
+                    guard sets.count == 3, kind == 19 || kind == 20 else { return false }
+                    idr = true
+                }
+            }
+        }
+        return idr
+    }
+
+    func retire(_ reason: Reason) {
+        switch state {
+        case .probing: abort(reason)
+        case .active, .switchPending, .committed:
+            fallback(reason)
+            send(.fallback)
+        default: break
+        }
+    }
+
+    private func fallback(_ reason: Reason) {
+        guard state != .fallbackPending else { return }
+        state = .fallbackPending
+        deadline = clock() + 1
+        note(.fallback, reason)
+        release()
+    }
+
+    private func abort(_ reason: Reason, notify: Bool = true) {
+        retryEligible = reason == .timeout || reason == .peer || reason == .socket
+        state = .aborted
+        if notify { send(.abort) }
+        note(reason == .socket || reason == .crypto || reason == .writer ? .failed : .aborted, reason)
+        release()
+    }
+
+    private func release() {
+        offer.eraseSecrets()
+        crypto = nil
+        receiver = nil
+        transport.close()
+    }
+
+    var diagnostic: String {
+        ConnectionJournal.udpCounters(packets: receiver?.received ?? 0, lost: receiver?.lost ?? 0,
+            late: receiver?.late ?? 0, reordered: receiver?.reordered ?? 0, idrRequests: idrRequests)
+    }
+
+    private func note(_ state: JournalState, _ reason: Reason) { report(state, reason, diagnostic) }
+
+    deinit { transport.close() }
+}

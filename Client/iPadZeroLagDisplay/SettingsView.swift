@@ -42,6 +42,7 @@ import SwiftUI
     @State private var isTransferPresented = false
     @State private var isDeletingClientLogs = false
     @State private var clientLogDeletionMessage: String?
+    @AppStorage(RemoteUdpLane.preferenceKey) private var fasterRemoteVideo = true
     @AppStorage(ClientPreferenceKeys.showPerformanceHUD)
     private var showPerformanceHUD: Bool = true
     @AppStorage(ClientPreferenceKeys.gameModeEnabled)
@@ -557,7 +558,7 @@ import SwiftUI
                 rows
             } else {
                 Section {
-                    DisclosureGroup("Connection details and logs", isExpanded: owner.$showAdvanced) { rows }
+                    DisclosureGroup("Advanced", isExpanded: owner.$showAdvanced) { rows }
                 } header: {
                     Text("Troubleshooting")
                 }
@@ -581,6 +582,9 @@ import SwiftUI
                                    value: String(format: "%.0f Mbps", owner.networkManager.effectiveBitrateMbps))
                     LabeledContent("Video received",
                                    value: String(format: "%.1f Mbps", owner.networkManager.hudTelemetry.videoRxMbps))
+                    Toggle("Faster video on weak networks (UDP)", isOn: owner.$fasterRemoteVideo)
+                        .tint(owner.switchTint)
+                        .accessibilityHint("Applies at the next Remote connection.")
                     Toggle("Debug logging", isOn: owner.$clientDebugLoggingEnabled).tint(owner.switchTint)
                     Button(role: .destructive) {
                         owner.showDeleteLogsConfirmation = true

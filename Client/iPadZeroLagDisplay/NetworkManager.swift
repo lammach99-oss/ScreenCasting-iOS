@@ -365,6 +365,7 @@ public class NetworkManager: ObservableObject {
         captureTargetRetireInput?()
         focusManaged = true
         networkQueue.sync {
+            remoteUdpLane?.retire(.standby)
             focusParked = true
             focusOutputAllowed = false
             updateRemoteAudioSuspensionOnQueue()
@@ -464,6 +465,7 @@ public class NetworkManager: ObservableObject {
         networkQueue.sync {
             focusMediaBinding = nil
             if park {
+                remoteUdpLane?.retire(.standby)
                 focusParked = true
                 resetRemoteTimedVideoOnQueue()
                 decoder.invalidate()
@@ -656,6 +658,20 @@ public class NetworkManager: ObservableObject {
     }
     var remoteKeyboardGeneration: UInt64 { connectionGenerationClock.current }
     private var remoteInputConnection = false
+    private var remoteUdpRequested = false
+    private var remoteUdpAVCGeneration: UInt64?
+    private var remoteUdpLane: RemoteUdpLane?
+    private var remoteUdpAttempts = RemoteUdpLane.Attempts()
+    private var remoteUdpTimer: DispatchSourceTimer?
+    private var remoteUdpInterface: NWInterface?
+    private var remoteUdpDecoderOwner: (network: UInt64, decoder: UInt64)? // mirrorDecoderLock
+    private var remoteUdpWrites = 0
+    private var remoteUdpFeedbackPending = false
+    private var remoteUdpLastSequence: UInt32 = 0
+    #if targetEnvironment(simulator)
+    var remoteUdpSocketForTesting: RemoteUdpTransport?
+    var remoteUdpPeerForTesting: NWEndpoint?
+    #endif
     private var standby = RemoteStandbyClient()
     @Published private(set) var videoStandby = RemoteStandbyStatus(generation: 0, negotiated: false, phase: .idle)
     private var remoteFeatures = RemoteFeatureNegotiation(requestedFeatures: 0x1f | RemoteFeatureNegotiation.remoteVideoStandby)
@@ -714,7 +730,8 @@ public class NetworkManager: ObservableObject {
     private var captureTargetRecoveryWork: [DispatchWorkItem] = []
     private struct CaptureTargetDecoderOwner: Equatable {
         let session: UUID
-        let generation: UInt64, transaction: UInt64, owner: UInt64, epoch: UInt64, source: UInt64, decoder: UInt64
+        let generation: UInt64, transaction: UInt64, owner: UInt64, epoch: UInt64, source: UInt64
+        var decoder: UInt64
         let kind: CaptureTargetKind
         let mirrorEpoch: UInt64
     }
@@ -747,7 +764,9 @@ public class NetworkManager: ObservableObject {
     private var mirrorCatalogueReceivedAt:TimeInterval=0
     @Published public private(set) var mirrorInputRevision: UInt64 = 0
     private struct MirrorDecoderOwner: Equatable {
-        let connection: UInt64, decoder: UInt64, epoch: UInt64, source: UInt64
+        let connection: UInt64
+        var decoder: UInt64
+        let epoch: UInt64, source: UInt64
     }
     private let mirrorDecoderLock = NSLock()
     private var mirrorDecoderOwner: MirrorDecoderOwner?
@@ -1245,12 +1264,8 @@ public class NetworkManager: ObservableObject {
                     self.focusSawDecode = true
                     self.publishFocusStageOnQueue(.decoded)
                 }
-                let networkGeneration: UInt64
-                if let owner = self.currentConnectionDecoder, owner.decoder == generation { networkGeneration = owner.network }
-                else if let owner = self.currentCaptureTargetDecoderOwner, owner.decoder == generation { networkGeneration = owner.generation }
-                else if let owner = self.currentMirrorDecoderOwner, owner.decoder == generation { networkGeneration = owner.connection }
-                else if generation & 0x8000_0000_0000_0000 == 0 { networkGeneration = generation }
-                else { return }
+                let networkGeneration = self.telemetryGeneration(forDecoder: generation)
+                guard networkGeneration & 0x8000_0000_0000_0000 == 0 else { return }
                 if succeeded {
                     self.observeCaptureContinuationOnQueue(sequence: sequence, decoder: generation, decoded: true, presented: false)
                 }
@@ -1493,6 +1508,7 @@ public class NetworkManager: ObservableObject {
         remoteInputConnection = isRemoteControl
         journal(.dial(endpoint, kind: journalKind))
         resetRemoteInputOnQueue()
+        remoteUdpRequested = isRemoteControl && RemoteUdpLane.preferred(in: streamSettingsDefaults)
 
         DispatchQueue.main.async {
             self.isRemoteControlSession = isRemoteControl
@@ -1707,6 +1723,7 @@ public class NetworkManager: ObservableObject {
         setMirrorInputForeground(false)
         networkQueue.async { [weak self] in
             guard let self else { return }
+            self.remoteUdpLane?.retire(.background)
             self.journal(.appState("background"))
             let diagnosticForegroundBefore = self.isForegroundActive
             self.recordAppAudioLifecycleDiagnostic(event: "did_enter_background", phase: "received", foregroundBefore: diagnosticForegroundBefore)
@@ -2155,6 +2172,7 @@ public class NetworkManager: ObservableObject {
         guard connectionGeneration == generation, standbyNegotiated else { return }
         guard standby.serial < UInt64.max else { handleStreamError("Standby serial exhausted."); return }
         guard let message = standby.request(park: park), let bytes = message.encode() else { return }
+        if park { remoteUdpLane?.retire(.standby) }
         resetRemoteTimedVideoOnQueue()
         decoder.fenceCaptureContinuation(requiringAuthorization: false)
         publishStandbyOnQueue()
@@ -2163,6 +2181,19 @@ public class NetworkManager: ObservableObject {
     }
 
     private func resetRemoteInputOnQueue() {
+        remoteUdpLane?.retire(.disconnect)
+        remoteUdpTimer?.cancel()
+        remoteUdpTimer = nil
+        remoteUdpLane = nil
+        remoteUdpInterface = nil
+        mirrorDecoderLock.lock()
+        remoteUdpDecoderOwner = nil
+        mirrorDecoderLock.unlock()
+        remoteUdpAttempts = RemoteUdpLane.Attempts()
+        remoteUdpWrites = 0
+        remoteUdpFeedbackPending = false
+        remoteUdpLastSequence = 0
+        remoteUdpRequested = false
         castingClipboardRoute = nil
         castingClipboardParserGeneration = nil
         resetRemoteClipboard()
@@ -2256,6 +2287,7 @@ public class NetworkManager: ObservableObject {
 
     private func fenceRemoteSecureDesktopOnQueue(_ change: RemoteSecureDesktopState.Change) {
         guard change != .unchanged else { return }
+        remoteUdpLane?.retire(.desktop)
         resetRemoteTimedVideoOnQueue()
         updateRemoteAudioSuspensionOnQueue()
         decoder.fenceCaptureContinuation()
@@ -2428,6 +2460,7 @@ public class NetworkManager: ObservableObject {
                     handleStreamError("Timed video started during a secure desktop transition.")
                     return
                 }
+                remoteUdpLane?.retire(.timed)
                 remoteTimedVideoLatched = true
                 recoverRemoteTimedVideoOnQueue()
             }
@@ -3053,6 +3086,9 @@ public class NetworkManager: ObservableObject {
 
     private func remoteInputPacketIsCurrent(_ data: Data) -> Bool {
         guard data.count >= 16, let type = WireMessageType(rawValue: data[5]) else { return true }
+        if type == .remoteUdpLane {
+            return remoteUdpLane?.permitsWrite(Data(data.dropFirst(WireProtocol.headerSize))) == true
+        }
         if type == .remoteAudioSet {
             guard mayReceiveRemoteAudio,
                   case let .set(operation, id)? = RemoteAudioProtocol.decode(type: type, payload: Data(data.dropFirst(16))),
@@ -3163,6 +3199,7 @@ public class NetworkManager: ObservableObject {
             guard let self, self.remoteInputConnection, self.connectionGeneration == expectedGeneration,
                   self.wireAuthenticatedGeneration == expectedGeneration, self.remoteFeatures.accepted != 0,
                   self.remoteFeatures.context?.token == command.token, let payload = command.encode() else { return }
+            self.remoteUdpLane?.retire(.context)
             self.remoteFeatures.invalidateInput(); self.publishRemoteInputOnQueue()
             self.sendWireMessage(type: .remoteInputReset, payload: payload, sequence: 0)
         }
@@ -4211,6 +4248,15 @@ public class NetworkManager: ObservableObject {
 
     private func setupStateHandler(for connection: NWConnection) {
         let generation = connectionGeneration
+        if remoteUdpRequested {
+            connection.pathUpdateHandler = { [weak self, weak connection] path in
+                guard let self, let connection, self.connection === connection,
+                      self.connectionGeneration == generation, let previous = self.remoteUdpInterface else { return }
+                if path.status != .satisfied || path.availableInterfaces.first != previous {
+                    self.remoteUdpLane?.retire(.interface)
+                }
+            }
+        }
         connection.stateUpdateHandler = { [weak self, weak connection] state in
             guard let self, let connection else { return }
             let ownsCurrentGeneration =
@@ -5858,6 +5904,20 @@ public class NetworkManager: ObservableObject {
             }
         }
     }
+    private func wirePacket(type: WireMessageType, payload: Data, sequence: UInt32, flags: UInt16) -> Data {
+        var message = Data(count: WireProtocol.headerSize)
+        message.withUnsafeMutableBytes { bytes in
+            bytes.storeBytes(of: WireProtocol.magic.littleEndian, toByteOffset: 0, as: UInt32.self)
+            bytes.storeBytes(of: WireProtocol.version, toByteOffset: 4, as: UInt8.self)
+            bytes.storeBytes(of: type.rawValue, toByteOffset: 5, as: UInt8.self)
+            bytes.storeBytes(of: flags.littleEndian, toByteOffset: 6, as: UInt16.self)
+            bytes.storeBytes(of: UInt32(payload.count).littleEndian, toByteOffset: 8, as: UInt32.self)
+            bytes.storeBytes(of: sequence.littleEndian, toByteOffset: 12, as: UInt32.self)
+        }
+        message.append(payload)
+        return message
+    }
+
     private func sendWireMessage(
         type: WireMessageType,
         payload: Data,
@@ -5886,16 +5946,7 @@ public class NetworkManager: ObservableObject {
         let sendGeneration = connectionGeneration
         let sendConnection = connection
         let sendTransport = activeTransportKind
-        var message = Data(count: WireProtocol.headerSize)
-        message.withUnsafeMutableBytes { bytes in
-            bytes.storeBytes(of: WireProtocol.magic.littleEndian, toByteOffset: 0, as: UInt32.self)
-            bytes.storeBytes(of: WireProtocol.version, toByteOffset: 4, as: UInt8.self)
-            bytes.storeBytes(of: type.rawValue, toByteOffset: 5, as: UInt8.self)
-            bytes.storeBytes(of: flags.littleEndian, toByteOffset: 6, as: UInt16.self)
-            bytes.storeBytes(of: UInt32(payload.count).littleEndian, toByteOffset: 8, as: UInt32.self)
-            bytes.storeBytes(of: sequence.littleEndian, toByteOffset: 12, as: UInt32.self)
-        }
-        message.append(payload)
+        let message = wirePacket(type: type, payload: payload, sequence: sequence, flags: flags)
         enqueueControlData(
             message,
             telemetry: coalesceFeedback && type == .videoFeedback && flags != CaptureTargetProtocol.recoveryFlag,
@@ -6551,6 +6602,7 @@ public class NetworkManager: ObservableObject {
                configuration.parameterSets.count == 2,
                configuration.width.isMultiple(of: 2),
                configuration.height.isMultiple(of: 2) {
+                remoteUdpLane?.retire(.codec)
                 accepted = decoder.configureH264(
                     sps: configuration.parameterSets[0],
                     pps: configuration.parameterSets[1])
@@ -6560,6 +6612,7 @@ public class NetworkManager: ObservableObject {
                 errorCode = 1
             }
             if accepted {
+                remoteUdpAVCGeneration = generation
                 activeVideoCodec = configuration.codec
                 captureTargetH264ParameterSets=configuration.parameterSets
             }
@@ -6596,7 +6649,8 @@ public class NetworkManager: ObservableObject {
                                                      requestRemoteFiles: capabilities.allowsFileTransfer, requestSecureDesktop: remoteSecureDesktopEnabled,
                                                      requestRemoteAudio: audioPreferred,
                                                      requestWake: pairedControlGeneration == generation,
-                                                      requestClipboard: clipboardProbe && wantsRemoteClipboard) {
+                                                     requestClipboard: clipboardProbe && wantsRemoteClipboard,
+                                                     requestRealtimeVideo: remoteUdpRequested && activeTransportKind == .wifi) {
                     remoteAudioRequested = audioPreferred
                     sendWireMessage(type: .remoteFeaturesRequest, payload: request, sequence: 0)
                 } else if remoteSecureDesktopEnabled {
@@ -6919,6 +6973,7 @@ public class NetworkManager: ObservableObject {
             guard remoteInputConnection, remoteFeatures.receiveContext(flags: header.flags, payload: payload) else {
                 handleStreamError("Invalid remote input context."); return
             }
+            remoteUdpLane?.retire(.context)
             if remoteTimedVideoLatched, let previousDesktopEpoch, previousDesktopEpoch != remoteFeatures.context?.desktopEpoch {
                 recoverRemoteTimedVideoOnQueue()
             }
@@ -6958,6 +7013,8 @@ public class NetworkManager: ObservableObject {
             handleStreamError("Unexpected client-direction remote input.")
         case .remoteCommandResult, .sessionInfo:
             return   // remote host replies; the toolbar does not show them yet
+        case .remoteUdpLane:
+            receiveRemoteUdpControlOnQueue(payload, flags: header.flags, generation: generation)
         case .remoteCommand, .sessionInfoRequest:
             handleStreamError("Unexpected client-direction remote command.")
         case .clientCapabilities, .transportReady, .usbLaneBind,
@@ -6971,9 +7028,160 @@ public class NetworkManager: ObservableObject {
     }
 
 
+    private var remoteUdpAuthorized: Bool {
+        remoteUdpRequested && remoteInputConnection && activeTransportKind == .wifi &&
+            remoteFeatures.accepted & RemoteFeatureNegotiation.realtimeVideo != 0 &&
+            remoteFeatures.context?.state == 1 && remoteFeatures.context?.desktop == 1 &&
+            !remoteSecureDesktop.restrictsFeatures && !remoteTimedVideoLatched && remoteUdpAVCGeneration != connectionGeneration &&
+            committedTransportGeneration == connectionGeneration && committedRealtimeMode == RealtimeTransportMode.legacyTLS &&
+            !focusParked && standby.phase == .idle
+    }
+
+    private func receiveRemoteUdpControlOnQueue(_ payload: Data, flags: UInt16, generation: UInt64) {
+        guard flags == 0, generation == connectionGeneration, wireAuthenticatedGeneration == generation,
+              remoteUdpRequested, remoteInputConnection, activeTransportKind == .wifi,
+              remoteFeatures.accepted & RemoteFeatureNegotiation.realtimeVideo != 0 else { return }
+        guard payload.count == 128 else {
+            if let lane = remoteUdpLane {
+                lane.control(payload, mayRetry: isForegroundActive && remoteUdpAuthorized && remoteUdpAttempts.mayRetry)
+                monitorRemoteUdpOnQueue(lane, generation: generation)
+            }
+            return
+        }
+        guard isForegroundActive, remoteUdpAuthorized, let offer = RemoteUdpProtocol.Offer(payload),
+              offer.contextToken != 0, offer.contextToken == remoteFeatures.context?.token,
+              let port = NWEndpoint.Port(rawValue: offer.hostPort) else { return }
+        let path = connection?.currentPath
+        var remote = path?.remoteEndpoint
+        var socket: RemoteUdpTransport = RemoteUdpSocket(callbacks: networkQueue)
+        #if targetEnvironment(simulator)
+        if let override = remoteUdpPeerForTesting { remote = override }
+        if let override = remoteUdpSocketForTesting { socket = override }
+        #endif
+        guard case let .hostPort(host, _)? = remote else { return }
+        switch host {
+        case .ipv4, .ipv6: break
+        default: return
+        }
+        guard remoteUdpAttempts.admit(payload, offer: offer, previous: remoteUdpLane) else { return }
+        let revision = remoteFeatures.revision
+        let lane = RemoteUdpLane(offer: offer, peer: .hostPort(host: host, port: port), transport: socket,
+            authorized: { [weak self] in
+                guard let self else { return false }
+                return self.connectionGeneration == generation && self.wireAuthenticatedGeneration == generation &&
+                    self.remoteFeatures.revision == revision && self.remoteUdpAuthorized
+            }, post: { [weak self] bytes in
+                guard let self, self.connectionGeneration == generation else { return false }
+                return self.postRemoteUdpOnQueue(bytes, generation: generation)
+            }, deliver: { [weak self] unit in
+                guard let self, self.connectionGeneration == generation,
+                      self.wireAuthenticatedGeneration == generation, self.committedTransportGeneration == generation,
+                      self.remoteUdpLane?.state == .active else { return }
+                guard self.remoteFeatures.revision == revision, self.remoteUdpAuthorized else {
+                    self.remoteUdpLane?.retire(.context)
+                    return
+                }
+                self.receiveRemoteUdpVideoOnQueue(unit, generation: generation)
+            }, report: { [weak self] state, reason, counters in
+                guard let self, self.connectionGeneration == generation else { return }
+                self.journal(.udpLane(state, reason))
+                self.recordDiagnosticLine(counters + " state=\(state.rawValue) reason=\(reason.rawValue)")
+                if state == .active { self.activeVideoCodec = .hevc }
+                if state == .active || (state == .fallback && reason != .disconnect) {
+                    self.resetRemoteUdpDecoderOnQueue()
+                }
+            })
+        remoteUdpLane = lane
+        remoteUdpInterface = path?.availableInterfaces.first
+        remoteUdpTimer?.cancel()
+        remoteUdpTimer = nil
+        lane.start()
+        monitorRemoteUdpOnQueue(lane, generation: generation)
+    }
+
+    private func monitorRemoteUdpOnQueue(_ lane: RemoteUdpLane, generation: UInt64) {
+        guard remoteUdpTimer == nil, lane.needsTimer else { return }
+        let timer = DispatchSource.makeTimerSource(queue: networkQueue)
+        remoteUdpTimer = timer
+        var nextDiagnostic = ProcessInfo.processInfo.systemUptime + 10
+        timer.schedule(deadline: .now(), repeating: .milliseconds(10))
+        timer.setEventHandler { [weak self, weak lane] in
+            guard let self, let lane, self.connectionGeneration == generation, self.remoteUdpLane === lane else { return }
+            lane.tick()
+            if !lane.needsTimer {
+                self.remoteUdpTimer?.cancel()
+                self.remoteUdpTimer = nil
+            } else if lane.state == .active {
+                let now = ProcessInfo.processInfo.systemUptime
+                if now >= nextDiagnostic {
+                    self.recordDiagnosticLine(lane.diagnostic)
+                    nextDiagnostic = now + 10
+                }
+            }
+        }
+        timer.resume()
+    }
+
+    private func postRemoteUdpOnQueue(_ payload: Data, generation: UInt64) -> Bool {
+        guard remoteUdpWrites < 8, wireAuthenticatedGeneration == generation, let lane = remoteUdpLane else { return false }
+        let feedback = payload[1] == RemoteUdpProtocol.Opcode.window.rawValue || payload[1] == RemoteUdpProtocol.Opcode.ready.rawValue
+        guard !feedback || !remoteUdpFeedbackPending else { return false }
+        let message = wirePacket(type: .remoteUdpLane, payload: payload, sequence: 0, flags: 0)
+        let accepted = controlChannelWriter.enqueue(message) { [weak self, weak lane] error in
+            guard let self, self.connectionGeneration == generation else { return }
+            self.remoteUdpWrites -= 1
+            if feedback { self.remoteUdpFeedbackPending = false }
+            if error != nil, let lane, self.remoteUdpLane === lane { lane.retire(.writer) }
+        }
+        if accepted {
+            remoteUdpWrites += 1
+            if feedback { remoteUdpFeedbackPending = true }
+        }
+        return accepted
+    }
+
+    private func resetRemoteUdpDecoderOnQueue() {
+        // A queued Metal completion from the previous epoch must not acknowledge a new frame.
+        guard nextMirrorDecoder < UInt64.max else { handleStreamError("Decoder identity exhausted."); return }
+        let previous = decoder.currentSessionGeneration
+        nextMirrorDecoder += 1
+        let successor = nextMirrorDecoder
+        mirrorDecoderLock.lock()
+        remoteUdpDecoderOwner = (connectionGeneration, successor)
+        if connectionDecoder?.decoder == previous { connectionDecoder?.decoder = successor }
+        if mirrorDecoderOwner?.decoder == previous { mirrorDecoderOwner?.decoder = successor }
+        if captureTargetDecoderOwner?.decoder == previous { captureTargetDecoderOwner?.decoder = successor }
+        mirrorDecoderLock.unlock()
+        if focusDecoder == previous { focusDecoder = successor }
+        resetConnectionVideoOnQueue()
+        captureTargetVideo.reset()
+        decoder.fenceCaptureContinuation(requiringAuthorization: false)
+        decoder.invalidate(waitForCompletion: false)
+        decoder.beginSession(generation: successor)
+    }
+
+    private func receiveRemoteUdpVideoOnQueue(_ unit: RemoteUdpHevcReceiver.AccessUnit, generation: UInt64) {
+        remoteUdpLastSequence &+= 1
+        let flags = WireProtocol.videoFlagLengthPrefixed | (unit.isIDR ? WireProtocol.videoFlagIDR : 0)
+        let header = WireHeader(type: .video, flags: flags, payloadLength: unit.bytes.count, sequence: remoteUdpLastSequence)
+        let message = WireMessage(header: header, payload: unit.bytes, firstByteAt: CACurrentMediaTime() - unit.latency)
+        receiveSessionVideoOnQueue(message, generation: generation)
+    }
+
     private func receiveWireVideoOnQueue(_ message: WireMessage, generation: UInt64, timedCaptureUs: UInt64? = nil) {
-        let header = message.header, payload = message.payload
         guard committedTransportGeneration == generation else { return }
+        if remoteInputConnection {
+            if let lane = remoteUdpLane {
+                guard lane.admitTCP(message.payload, flags: message.header.flags, codec: activeVideoCodec) else { return }
+                if lane.state == .tcpLocked { monitorRemoteUdpOnQueue(lane, generation: generation) }
+            }
+            remoteUdpLastSequence = message.header.sequence
+        }
+        receiveSessionVideoOnQueue(message, generation: generation, timedCaptureUs: timedCaptureUs)
+    }
+
+    private func receiveSessionVideoOnQueue(_ message: WireMessage, generation: UInt64, timedCaptureUs: UInt64? = nil) {
+        let header = message.header, payload = message.payload
         if committedRealtimeMode == RealtimeTransportMode.wifiRTP {
             // A legacy payload cannot authorize its own transition. The
             // exact host commit must arrive first on authenticated TLS.
@@ -8247,12 +8455,14 @@ public class NetworkManager: ObservableObject {
             self.sendWireMessage(type: .remoteMonitorSelectRequest, payload: payload, sequence: 0)
         }
     }
-    func beginRemoteMonitorForTesting(acceptedFeatures: UInt64, requestRemoteFiles: Bool = false) {
+    func beginRemoteMonitorForTesting(acceptedFeatures: UInt64, requestRemoteFiles: Bool = false, requestUDP: Bool = false) {
         networkQueue.sync {
             remoteInputConnection = true
             resetRemoteInputOnQueue()
             _ = remoteFeatures.begin(now: 0)
-            _ = remoteFeatures.pong(flags: 0x4000, now: 1, requestRemoteFiles: requestRemoteFiles)
+            remoteUdpRequested = requestUDP && RemoteUdpLane.preferred(in: streamSettingsDefaults)
+            _ = remoteFeatures.pong(flags: 0x4000, now: 1, requestRemoteFiles: requestRemoteFiles,
+                                    requestRealtimeVideo: remoteUdpRequested)
             let payload = RemoteFeaturesMessage(features: acceptedFeatures).encode()
             handleWireMessage(WireMessage(header: WireHeader(type: .remoteFeaturesResult, flags: 0,
                 payloadLength: payload.count, sequence: 0), payload: payload, firstByteAt: 0), generation: connectionGeneration)
@@ -8968,6 +9178,7 @@ public class NetworkManager: ObservableObject {
     private func telemetryGeneration(forDecoder generation: UInt64) -> UInt64 {
         mirrorDecoderLock.lock()
         defer { mirrorDecoderLock.unlock() }
+        if let owner = remoteUdpDecoderOwner, owner.decoder == generation { return owner.network }
         if let owner = connectionDecoder, owner.decoder == generation { return owner.network }
         if let owner = captureTargetDecoderOwner, owner.decoder == generation { return owner.generation }
         if let owner = mirrorDecoderOwner, owner.decoder == generation { return owner.connection }
@@ -10965,6 +11176,7 @@ public class NetworkManager: ObservableObject {
     public func recordRenderCompletion(sequence: UInt32, generation: UInt64) {
         mirrorDecoderLock.lock()
         let routeDecoder = connectionDecoder
+        let udpOwner = remoteUdpDecoderOwner
         let typed = captureTargetDecoderOwner
         let captured = mirrorDecoderOwner
         mirrorDecoderLock.unlock()
@@ -11030,7 +11242,9 @@ public class NetworkManager: ObservableObject {
                     self.publishMirrorStateOnQueue()
                 }
             }
-        } else if routeDecoder == nil, typed == nil, captured == nil, generation == connectionGenerationClock.current {
+        } else if let udpOwner, udpOwner.decoder == generation, generation == decoder.currentSessionGeneration {
+            transportTelemetry.recordRenderCompletion(sequence: sequence, generation: udpOwner.network)
+        } else if udpOwner == nil, routeDecoder == nil, typed == nil, captured == nil, generation == connectionGenerationClock.current {
             transportTelemetry.recordRenderCompletion(sequence: sequence, generation: generation)
         }
     }

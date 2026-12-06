@@ -120,16 +120,18 @@ struct RemoteFeatureNegotiation {
     private static let pongTimeout: TimeInterval = 2
     static let phaseAFeaturesEnabled = false
     static let remoteFileFeature: UInt64 = 0x100
+    static let realtimeVideo: UInt64 = 0x40000
     static let remoteVideoStandby: UInt64 = 0x2000
     static let remoteAudioFeature: UInt64 = 0x200
     static let remoteSecureDesktopFeature: UInt64 = 0x400
     static let remoteSasAvailabilityFeature: UInt64 = 0x800
     static let phaseAFeatures = remoteFileFeature | remoteAudioFeature | remoteSecureDesktopFeature | remoteSasAvailabilityFeature
-    static let knownFeatures: UInt64 = 0x1f | remoteVideoStandby | RemoteWakeInfo.feature | phaseAFeatures | RemoteClipboardProtocol.features
+    static let knownFeatures: UInt64 = 0x1f | realtimeVideo | remoteVideoStandby | RemoteWakeInfo.feature | phaseAFeatures | RemoteClipboardProtocol.features
     private var requestedFeatures: UInt64
     // Input-only callers retain their mask; remote sessions explicitly request 0x1f.
     init(requestedFeatures: UInt64 = 3) {
-        self.requestedFeatures = Self.phaseAFeaturesEnabled ? requestedFeatures & ~RemoteClipboardProtocol.features : requestedFeatures & ~(Self.phaseAFeatures | RemoteClipboardProtocol.features)
+        let deferred = RemoteClipboardProtocol.features | Self.realtimeVideo
+        self.requestedFeatures = requestedFeatures & ~(Self.phaseAFeaturesEnabled ? deferred : deferred | Self.phaseAFeatures)
     }
     private enum Phase { case initial, pong, result, legacy, complete }
     private var phase: Phase = .initial
@@ -180,12 +182,14 @@ struct RemoteFeatureNegotiation {
         return true
     }
     mutating func pong(flags: UInt16, now: TimeInterval, requestRemoteFiles: Bool = false,
-                       requestSecureDesktop: Bool = false, requestRemoteAudio: Bool = false, requestWake: Bool = false, requestClipboard: Bool = false) -> Data? {
+                       requestSecureDesktop: Bool = false, requestRemoteAudio: Bool = false, requestWake: Bool = false, requestClipboard: Bool = false,
+                       requestRealtimeVideo: Bool = false) -> Data? {
         guard phase == .pong else { return nil }
         guard now < deadline, flags & Self.supportedFlag != 0 else { phase = .legacy; return nil }
         if requestRemoteFiles, requestedFeatures & 3 == 3 { requestedFeatures |= Self.remoteFileFeature }
         if requestSecureDesktop { requestedFeatures |= Self.remoteSecureDesktopFeature | Self.remoteSasAvailabilityFeature }
         if requestRemoteAudio { requestedFeatures |= Self.remoteAudioFeature }
+        if requestRealtimeVideo { requestedFeatures |= Self.realtimeVideo }
         if requestWake { requestedFeatures |= RemoteWakeInfo.feature }
         if requestClipboard, flags & RemoteClipboardProtocol.marker == RemoteClipboardProtocol.marker, requestedFeatures & 3 == 3 {
             requestedFeatures |= RemoteClipboardProtocol.features

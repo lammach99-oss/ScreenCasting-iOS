@@ -1,0 +1,427 @@
+import Foundation
+
+/// TLS records retain the GUIDs in .NET wire order. Only the two SSRCs use network byte order.
+enum RemoteUdpProtocol {
+    static let mtu = 1200
+    static let tagSize = 16
+
+    static func validEnvelope(flags: UInt16, length: Int) -> Bool {
+        flags == 0 && (length == 48 || length == 80 || length == 128)
+    }
+
+    enum Opcode: UInt8, CaseIterable {
+        case offer = 1, accept, ready, prepare, prepared, commit, committed, fallback, restored
+        case abort, requestWindows, window, retryScheduled, retryAccepted, requestIdr, preference
+
+        fileprivate var epoch: UInt64 { self == .fallback || self == .restored ? 3 : 2 }
+
+        fileprivate func admits(_ value: UInt32) -> Bool {
+            switch self {
+            case .accept: return (1...65535).contains(value)
+            case .ready: return true
+            case .preference, .requestIdr: return value <= 1
+            default: return value == 0
+            }
+        }
+    }
+
+    struct Offer: CustomStringConvertible, CustomDebugStringConvertible {
+        var description: String { "RemoteUdpProtocol.Offer(redacted)" }
+        var debugDescription: String { description }
+        let sessionID: Data
+        let laneID: Data
+        let epoch: UInt64
+        let hostPort: UInt16
+        let hostSSRC: UInt32
+        let viewerSSRC: UInt32
+        private(set) var contextToken: UInt64
+        fileprivate var hostKey, hostSalt, viewerKey, viewerSalt: Data
+
+        init?(_ payload: Data, flags: UInt16 = 0) {
+            guard flags == 0, payload.count == 128 else { return nil }
+            let d = Data(payload)
+            guard d[0] == 1, d[1] == Opcode.offer.rawValue, d[2] == 0, d[3] == 0,
+                  d[4..<20].contains(where: { $0 != 0 }), d[20..<36].contains(where: { $0 != 0 }),
+                  d.loadLittleEndian(UInt64.self, at: 36) == 2,
+                  d.loadLittleEndian(UInt16.self, at: 44) != 0,
+                  d.loadLittleEndian(UInt16.self, at: 46) == 1200, d[48] == 2,
+                  d[49..<56].allSatisfy({ $0 == 0 }), d[56..<60] != d[60..<64],
+                  d[64..<92] != d[92..<120] else { return nil }
+            sessionID = d.subdata(in: 4..<20)
+            laneID = d.subdata(in: 20..<36)
+            epoch = d.loadLittleEndian(UInt64.self, at: 36)
+            hostPort = d.loadLittleEndian(UInt16.self, at: 44)
+            hostSSRC = d.remoteNetworkUInt32(at: 56)
+            viewerSSRC = d.remoteNetworkUInt32(at: 60)
+            hostKey = d.subdata(in: 64..<80)
+            hostSalt = d.subdata(in: 80..<92)
+            viewerKey = d.subdata(in: 92..<108)
+            viewerSalt = d.subdata(in: 108..<120)
+            contextToken = d.loadLittleEndian(UInt64.self, at: 120)
+        }
+
+        mutating func eraseSecrets() {
+            contextToken = 0
+            hostKey.resetBytes(in: 0..<hostKey.count)
+            hostSalt.resetBytes(in: 0..<hostSalt.count)
+            viewerKey.resetBytes(in: 0..<viewerKey.count)
+            viewerSalt.resetBytes(in: 0..<viewerSalt.count)
+        }
+
+        fileprivate func record(_ op: Opcode, value: UInt32, length: Int) -> Data {
+            var d = Data(count: length)
+            d[0] = 1
+            d[1] = op.rawValue
+            d.replaceSubrange(4..<20, with: sessionID)
+            d.replaceSubrange(20..<36, with: laneID)
+            d.storeLittleEndian(op.epoch, at: 36)
+            d.storeLittleEndian(value, at: 44)
+            return d
+        }
+    }
+
+    struct Control: Equatable {
+        let opcode: Opcode
+        let value: UInt32
+
+        init?(_ opcode: Opcode, value: UInt32 = 0) {
+            guard opcode.admits(value) else { return nil }
+            self.opcode = opcode
+            self.value = value
+        }
+
+        init?(_ payload: Data, for offer: Offer, flags: UInt16 = 0) {
+            guard flags == 0, payload.count == 48 else { return nil }
+            let d = Data(payload)
+            guard d[0] == 1, let op = Opcode(rawValue: d[1]), d[2] == 0, d[3] == 0,
+                  d[4..<20] == offer.sessionID, d[20..<36] == offer.laneID,
+                  d.loadLittleEndian(UInt64.self, at: 36) == op.epoch else { return nil }
+            self.init(op, value: d.loadLittleEndian(UInt32.self, at: 44))
+        }
+
+        func encode(for offer: Offer) -> Data { offer.record(opcode, value: value, length: 48) }
+    }
+
+    struct Window {
+        let timestamp, id, received, lost, late, reordered, maxReorderDepth, jitterUs: UInt32
+        let transitTrendUs: Int32
+
+        func encode(for offer: Offer) -> Data {
+            var d = offer.record(.window, value: timestamp, length: 80)
+            d.storeLittleEndian(id, at: 48)
+            d.storeLittleEndian(received, at: 52)
+            d.storeLittleEndian(lost, at: 56)
+            d.storeLittleEndian(late, at: 60)
+            d.storeLittleEndian(reordered, at: 64)
+            d.storeLittleEndian(maxReorderDepth, at: 68)
+            d.storeLittleEndian(jitterUs, at: 72)
+            d.storeLittleEndian(transitTrendUs, at: 76)
+            return d
+        }
+    }
+}
+
+private extension Data {
+    func remoteNetworkUInt32(at index: Int) -> UInt32 {
+        withUnsafeBytes { UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: index, as: UInt32.self)) }
+    }
+}
+
+/// Viewer-side SRTP for one offer, used serially. The caller pins the source endpoint.
+final class RemoteUdpCrypto: CustomStringConvertible, CustomDebugStringConvertible {
+    var description: String { "RemoteUdpCrypto(redacted)" }
+    var debugDescription: String { description }
+    enum Failure: Error { case invalidProbe, invalidMedia }
+    private let host: SrtpSession
+    private let viewer: SrtpSession
+    private let hostSSRC, viewerSSRC: UInt32
+    private let proofIdentity: Data
+    private let now: () -> TimeInterval
+    private let created: TimeInterval
+    private var replied = false
+
+    init(offer: RemoteUdpProtocol.Offer,
+         clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) throws {
+        host = try SrtpSession(key: offer.hostKey, salt: offer.hostSalt, ssrc: offer.hostSSRC)
+        viewer = try SrtpSession(key: offer.viewerKey, salt: offer.viewerSalt, ssrc: offer.viewerSSRC)
+        hostSSRC = offer.hostSSRC
+        viewerSSRC = offer.viewerSSRC
+        proofIdentity = offer.record(.offer, value: 0, length: 48).subdata(in: 4..<44)
+        now = clock
+        created = clock()
+    }
+
+    /// Reply at viewer sequence zero only after authenticating the full host proof.
+    func reply(toProbe datagram: Data) throws -> Data {
+        guard !replied, now() - created < 3, datagram.count == 84 else { throw Failure.invalidProbe }
+        var d = Data(datagram)
+        guard d[0] == 0x80, d[1] == 98, d[2] == 0, d[3] == 0,
+              d.remoteNetworkUInt32(at: 8) == hostSSRC else { throw Failure.invalidProbe }
+        defer { d.resetBytes(in: 12..<68) }
+        guard try host.unprotectRtp(&d, protectedLength: 84) == 68,
+              d[12..<52] == proofIdentity else { throw Failure.invalidProbe }
+        // Keep the authenticated identity and challenge. The reply has its own RTP header.
+        d.replaceSubrange(0..<12, with: Data(count: 12))
+        d[0] = 0x80
+        d[1] = 99
+        d.storeLittleEndian(viewerSSRC.byteSwapped, at: 8)
+        replied = true
+        guard try viewer.protectRtp(&d, plaintextLength: 68) == 84 else { throw Failure.invalidProbe }
+        return d
+    }
+
+    func unprotectVideo(_ datagram: Data) throws -> Data {
+        guard (36...RemoteUdpProtocol.mtu).contains(datagram.count) else { throw Failure.invalidMedia }
+        var d = Data(datagram)
+        guard d[0] == 0x90, d[1] & 0x7f == 96, d.remoteNetworkUInt32(at: 8) == hostSSRC
+        else { throw Failure.invalidMedia }
+        let length = try host.unprotectRtp(&d, protectedLength: datagram.count)
+        guard length == datagram.count - RemoteUdpProtocol.tagSize else { throw Failure.invalidMedia }
+        d.removeSubrange(length..<d.count)
+        return d
+    }
+}
+
+struct RemoteUdpRtpPacket {
+    let sequence: UInt16
+    let timestamp, ssrc: UInt32
+    let start, end, independent: Bool
+    let payload: Data
+
+    init?(_ plaintext: Data) {
+        guard (20...(RemoteUdpProtocol.mtu - RemoteUdpProtocol.tagSize)).contains(plaintext.count) else { return nil }
+        let d = Data(plaintext)
+        guard d[0] == 0x90, d[1] & 0x7f == 96, d[12] == 0xbe, d[13] == 0xde,
+              d[14] == 0, d[15] == 1, d[16] == 0x20, d[17] & 0x1f == 0,
+              (d[17] & 0x40 != 0) == (d[1] & 0x80 != 0), d[18] == 0, d[19] == 0 else { return nil }
+        sequence = UInt16(d[2]) << 8 | UInt16(d[3])
+        timestamp = d.remoteNetworkUInt32(at: 4)
+        ssrc = d.remoteNetworkUInt32(at: 8)
+        start = d[17] & 0x80 != 0
+        end = d[17] & 0x40 != 0
+        independent = d[17] & 0x20 != 0
+        payload = d.subdata(in: 20..<d.count)
+    }
+}
+
+/// Single caller per epoch. Feed authenticated plaintext and tick during silence.
+final class RemoteUdpHevcReceiver {
+    struct AccessUnit: Equatable {
+        let bytes: Data
+        let timestamp: UInt32
+        let isKeyFrame, isIDR: Bool
+        let latency: TimeInterval
+    }
+
+    enum Loss: Equatable { case gap, expired, invalidPayload, capacity, needsIrap, leadingRasl }
+    enum Event: Equatable { case completed(AccessUnit), loss(Loss), requestKeyFrame }
+
+    private struct Pending {
+        let packet: RemoteUdpRtpPacket
+        let arrival: TimeInterval
+    }
+
+    private let ssrc: UInt32
+    private let clock: () -> TimeInterval
+    private var next: Int64
+    private var pending: [Int64: Pending] = [:]
+    // A modulo slot identifies the full extended sequence, even after RTP rollover.
+    private var recent = [Int64?](repeating: nil, count: 128)
+    private var frame: UInt32?
+    private var active = false, discard = false, waiting = true, requested = false
+    private var independent = false, irap = false, suppressRasl = false
+    private var lastRequest: TimeInterval?
+    private var first: TimeInterval = 0, lastProgress: TimeInterval = 0, interval: TimeInterval = 0
+    private var bytes = Data()
+    private var count = 0, sets = 0
+    private var pictureType: Int?
+    private var fuOffset: Int?
+    private var fuType = 0, fuTid: UInt8 = 0
+    private(set) var received = 0, lost = 0, late = 0, reordered = 0, duplicates = 0, invalid = 0
+    var maxReorderDepth = 0
+
+    init(ssrc: UInt32, initialSequence: UInt16 = 1,
+         clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.ssrc = ssrc
+        next = Int64(initialSequence)
+        self.clock = clock
+    }
+
+    private var hardCap: TimeInterval { independent || irap ? 1 : 0.150 }
+
+    func receive(_ plaintext: Data, onFrameStart: ((UInt32) -> Void)? = nil) -> [Event] {
+        let now = clock()
+        var events = expire(at: now)
+        received += 1
+        guard let p = RemoteUdpRtpPacket(plaintext), p.ssrc == ssrc else {
+            invalid += 1
+            return events
+        }
+        let offset = Int16(bitPattern: p.sequence &- UInt16(truncatingIfNeeded: next))
+        let seq = next + Int64(offset)
+        if recent[Int(seq & 127)] == seq || pending[seq] != nil {
+            duplicates += 1
+            return events
+        }
+        guard seq >= next else { late += 1; return events }
+        if p.start { onFrameStart?(p.timestamp) }
+        if active, !discard, let frame, Int32(bitPattern: p.timestamp &- frame) >= 0 {
+            let elapsed = now - lastProgress
+            if elapsed > 0 { interval = interval == 0 ? elapsed : 0.875 * interval + 0.125 * elapsed }
+            lastProgress = now
+        }
+        if seq != next {
+            reordered += 1
+            maxReorderDepth = max(maxReorderDepth, Int(seq - next))
+            while seq > next, let earliest = pending.keys.min(),
+                  seq - next >= 128 || Set(pending.values.map { $0.packet.timestamp }).union([p.timestamp]).count > 3 {
+                skip(to: min(seq, earliest), at: now, events: &events)
+            }
+            if seq - next >= 128 { skip(to: seq, at: now, events: &events) }
+        }
+        let entry = Pending(packet: p, arrival: now)
+        if seq == next {
+            consume(entry, at: now, events: &events)
+            drain(at: now, events: &events)
+        } else {
+            pending[seq] = entry
+        }
+        return events
+    }
+
+    func tick() -> [Event] { expire(at: clock()) }
+
+    private func expire(at now: TimeInterval) -> [Event] {
+        var events: [Event] = []
+        let timeout = min(0.060, max(0.030, 3 * interval))
+        if active, !discard, now - first >= hardCap || now - lastProgress >= timeout {
+            drop(.expired, at: now, events: &events)
+        }
+        while pending.values.contains(where: { now - $0.arrival >= 0.012 }), let seq = pending.keys.min() {
+            // While the missing fragment can still complete this AU, wait for progress.
+            if active, !discard, let frame,
+               !pending.values.contains(where: { Int32(bitPattern: $0.packet.timestamp &- frame) > 0 }) { break }
+            skip(to: seq, at: now, events: &events)
+        }
+        if waiting, lastRequest != nil { request(at: now, events: &events) }
+        return events
+    }
+
+    private func request(at now: TimeInterval, events: inout [Event]) {
+        guard !requested else { return }
+        if let lastRequest, now - lastRequest < 0.100 { return }
+        requested = true
+        lastRequest = now
+        events.append(.requestKeyFrame)
+    }
+
+    private func drop(_ reason: Loss, at now: TimeInterval, events: inout [Event]) {
+        if active && !discard && independent && waiting { requested = false }
+        discard = true
+        waiting = true
+        bytes.removeAll(keepingCapacity: true)
+        events.append(.loss(reason))
+        request(at: now, events: &events)
+    }
+
+    private func skip(to seq: Int64, at now: TimeInterval, events: inout [Event]) {
+        lost += Int(seq - next)
+        next = seq
+        drop(.gap, at: now, events: &events)
+        drain(at: now, events: &events)
+    }
+
+    private func drain(at now: TimeInterval, events: inout [Event]) {
+        while let entry = pending.removeValue(forKey: next) { consume(entry, at: now, events: &events) }
+    }
+
+    private func consume(_ entry: Pending, at now: TimeInterval, events: inout [Event]) {
+        let p = entry.packet
+        recent[Int(next & 127)] = next
+        next += 1
+        if !active || frame != p.timestamp {
+            if active && !discard { drop(.invalidPayload, at: now, events: &events) }
+            if let frame, Int32(bitPattern: p.timestamp &- frame) <= 0 {
+                invalid += 1
+                drop(.invalidPayload, at: now, events: &events)
+                return
+            }
+            active = true
+            discard = false
+            first = entry.arrival
+            lastProgress = now
+            frame = p.timestamp
+            independent = p.independent
+            irap = false
+            sets = 0
+            count = 0
+            fuOffset = nil
+            pictureType = nil
+            bytes.removeAll(keepingCapacity: true)
+            if !p.start { drop(.gap, at: now, events: &events) }
+        } else if p.start || independent != p.independent {
+            drop(.invalidPayload, at: now, events: &events)
+        }
+        first = min(first, entry.arrival)
+        if !discard && now - first >= hardCap { drop(.expired, at: now, events: &events) }
+        if !discard {
+            count += 1
+            let failure: Loss? = count > 8192 ? .capacity : append(p)
+            if let failure {
+                invalid += 1
+                drop(failure, at: now, events: &events)
+            }
+        }
+        guard p.end else { return }
+        let idr = pictureType == 19 || pictureType == 20
+        if !discard && (pictureType == nil || fuOffset != nil || (irap && sets != 7) || independent != idr) {
+            drop(.invalidPayload, at: now, events: &events)
+        }
+        if !discard && waiting && !irap { drop(.needsIrap, at: now, events: &events) }
+        if !discard, suppressRasl, pictureType == 8 || pictureType == 9 {
+            discard = true
+            events.append(.loss(.leadingRasl))
+        }
+        if !discard, let pictureType {
+            if !(6...9).contains(pictureType) { suppressRasl = pictureType == 21 && waiting }
+            waiting = false
+            requested = false
+            events.append(.completed(AccessUnit(bytes: bytes, timestamp: p.timestamp, isKeyFrame: irap,
+                                                isIDR: idr, latency: now - first)))
+        }
+        active = false
+        bytes.removeAll(keepingCapacity: true)
+    }
+
+    private func append(_ packet: RemoteUdpRtpPacket) -> Loss? {
+        let p = packet.payload
+        guard p.count >= 3, p[0] & 0x81 == 0, (1...7).contains(p[1]) else { return .invalidPayload }
+        let fu = p[0] >> 1 == 49
+        let type = Int(fu ? p[2] & 63 : p[0] >> 1)
+        let start = !fu || p[2] & 128 != 0
+        let end = !fu || p[2] & 64 != 0
+        guard type <= 40, !(10...18).contains(type), !(22...31).contains(type),
+              !fu || (p.count >= 4 && !(start && end)), !packet.end || end,
+              start == (fuOffset == nil), start || (type == fuType && p[1] == fuTid) else { return .invalidPayload }
+        let body = p.dropFirst(fu ? 3 : 2)
+        guard bytes.count + body.count + (start ? 6 : 0) <= 4 * 1024 * 1024 else { return .capacity }
+        if start {
+            if (32...34).contains(type), pictureType == nil { sets |= 1 << (type - 32) }
+            if type <= 31 {
+                if let pictureType, pictureType != type { return .invalidPayload }
+                pictureType = type
+                irap = (19...21).contains(type)
+            }
+            fuOffset = bytes.count
+            fuType = type
+            fuTid = p[1]
+            bytes.append(contentsOf: [0, 0, 0, 0, UInt8(type << 1), p[1]])
+        }
+        bytes.append(contentsOf: body)
+        if end, let offset = fuOffset {
+            bytes.storeLittleEndian(UInt32(bytes.count - offset - 4).byteSwapped, at: offset)
+            fuOffset = nil
+        }
+        return nil
+    }
+}

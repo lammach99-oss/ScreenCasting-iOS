@@ -445,6 +445,9 @@ final class SequenceLatencyReporter {
 final class ConnectionJournal {
     static let fileQueue = DispatchQueue(label: "com.iPadCasting.telemetry-file", qos: .utility)
     static let shared = ConnectionJournal()
+    static func udpCounters(packets: Int, lost: Int, late: Int, reordered: Int, idrRequests: Int) -> String {
+        "[REMOTE_UDP] packets=\(packets) lost=\(lost) late=\(late) reordered=\(reordered) idr_requests=\(idrRequests)"
+    }
     enum EndpointKind: String { case persistedTarget = "persisted_target", bonjour, recent, known, manual }
     enum Event {
         case connected
@@ -455,6 +458,7 @@ final class ConnectionJournal {
         case failure(StaticString, StaticString)
         case networkError(NWError)
         case appState(StaticString)
+        case udpLane(RemoteUdpLane.JournalState, RemoteUdpLane.Reason)
 
         static func dial(_ endpoint: NWEndpoint, kind: EndpointKind) -> Event {
             if case .service = endpoint { return .begin(.bonjour, tailnet: false) }
@@ -515,6 +519,7 @@ final class ConnectionJournal {
                 case .dns(let code): return "connect_failed stage=tcp detail=dns_\(code)"
                 @unknown default: return "connect_failed stage=tcp detail=unknown"
                 }
+            case .udpLane(let state, let reason): return "udp_lane state=\(state.rawValue) reason=\(reason.rawValue)"
             case .appState(let state): return "app_state state=\(state)"
             }
         }
