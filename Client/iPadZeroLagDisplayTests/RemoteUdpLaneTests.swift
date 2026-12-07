@@ -466,7 +466,7 @@ final class RemoteUdpLaneTests: XCTestCase {
         _ = try host.protectRtp(&packet, plaintextLength: length)
         p.socket.receive?(.datagram(packet, p.endpoint))
         p.busy = true
-        p.now = 0.020
+        p.now = 0.040
         p.lane.tick()
         try p.packet("delta1") // Sequence 7 is now late.
         p.busy = false
@@ -479,7 +479,7 @@ final class RemoteUdpLaneTests: XCTestCase {
         XCTAssertEqual(window.loadLittleEndian(UInt32.self, at: 60), 1)
         XCTAssertEqual(window.loadLittleEndian(UInt32.self, at: 64), 1)
         XCTAssertEqual(window.loadLittleEndian(UInt32.self, at: 68), 2)
-        p.now = 0.221
+        p.now = 0.241
         p.lane.tick()
         let next = try XCTUnwrap(p.writes.last)
         guard next.count == 80 else { return XCTFail("Expected the next Window") }

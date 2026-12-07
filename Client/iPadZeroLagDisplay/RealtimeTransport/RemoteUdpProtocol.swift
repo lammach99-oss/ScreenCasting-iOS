@@ -279,6 +279,9 @@ final class RemoteUdpHevcReceiver {
     }
 
     private var hardCap: TimeInterval { independent || irap ? 1 : 0.150 }
+    // Tailnet bursts can deliver a packet behind the next 64; wait 36 ms before
+    // counting it lost (matches the Windows marked-lane receiver).
+    static let gapWait: TimeInterval = 0.036
 
     func receive(_ plaintext: Data, onFrameStart: ((UInt32) -> Void)? = nil) -> [Event] {
         let now = clock()
@@ -329,11 +332,11 @@ final class RemoteUdpHevcReceiver {
 
     private func expire(at now: TimeInterval) -> [Event] {
         var events: [Event] = []
-        let timeout = min(0.060, max(0.030, 3 * interval))
+        let timeout = min(0.060, max(Self.gapWait, 3 * interval))
         if active, !discard, now - first >= hardCap || now - lastProgress >= timeout {
             drop(.expired, at: now, events: &events)
         }
-        while pending.values.contains(where: { now - $0.arrival >= 0.012 }), let seq = pending.keys.min() {
+        while pending.values.contains(where: { now - $0.arrival >= Self.gapWait }), let seq = pending.keys.min() {
             // While the missing fragment can still complete this AU, wait for progress.
             if active, !discard, let frame,
                !pending.values.contains(where: { Int32(bitPattern: $0.packet.timestamp &- frame) > 0 }) { break }

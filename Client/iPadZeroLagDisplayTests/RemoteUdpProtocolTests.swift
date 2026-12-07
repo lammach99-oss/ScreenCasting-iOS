@@ -350,9 +350,9 @@ final class RemoteUdpProtocolTests: XCTestCase {
         let crypto = try RemoteUdpCrypto(offer: offer(), clock: { now })
         let first = try crypto.unprotectVideo(vector("idr1"))
         XCTAssertTrue(r.receive(first).isEmpty)
-        now = 0.029
+        now = 0.035
         XCTAssertTrue(r.tick().isEmpty)
-        now = 0.031
+        now = 0.037
         XCTAssertEqual(r.tick(), [.loss(.expired), .requestKeyFrame])
         for name in ["idr2", "idr3", "idr4", "idr5", "idr6"] {
             XCTAssertTrue(r.receive(try crypto.unprotectVideo(vector(name))).isEmpty)
@@ -548,6 +548,28 @@ final class RemoteUdpProtocolTests: XCTestCase {
         XCTAssertThrowsError(try peer.unprotectVideo(badHeader))
     }
 
+    func testPacketReorderedBehindNextFrameWithinGapWaitIsNotLost() {
+        // Tailnet bursts deliver a packet behind the next AU; 30 ms late is reorder, not loss.
+        var now: TimeInterval = 0
+        let r = RemoteUdpHevcReceiver(ssrc: 0x12345678, clock: { now })
+        _ = r.receive(packet(1, stamp: 100, flags: 0x80, payload: Data([64, 1, 1])))
+        now = 0.005
+        let types: [UInt8] = [64, 66, 68, 38]
+        for offset in 0..<4 {
+            let flags: UInt8 = offset == 0 ? 0xa0 : (offset == 3 ? 0x60 : 0x20)
+            _ = r.receive(packet(UInt16(3 + offset), stamp: 200, flags: flags,
+                                 payload: Data([types[offset], 1, 42])))
+        }
+        now = 0.030
+        XCTAssertFalse(r.tick().contains(.loss(.gap)))
+        let events = r.receive(packet(2, stamp: 100, flags: 0x40, payload: Data([2, 1, 1])))
+        XCTAssertEqual(r.lost, 0)
+        XCTAssertTrue(events.contains { event in
+            if case let .completed(unit) = event { return unit.timestamp == 200 && unit.isIDR }
+            return false
+        })
+    }
+
     func testGapWaitLaterFrameRecoveryStaleTimestampAndRequestInterval() {
         var now: TimeInterval = 0
         let r = RemoteUdpHevcReceiver(ssrc: 0x12345678, clock: { now })
@@ -559,9 +581,9 @@ final class RemoteUdpProtocolTests: XCTestCase {
             XCTAssertTrue(r.receive(packet(UInt16(3 + offset), stamp: 200, flags: flags,
                                            payload: Data([types[offset], 1, 42]))).isEmpty)
         }
-        now = 0.016
+        now = 0.040
         XCTAssertTrue(r.tick().isEmpty)
-        now = 0.018
+        now = 0.042
         let recovered = r.tick()
         XCTAssertEqual(r.lost, 1)
         XCTAssertTrue(recovered.contains(.loss(.gap)))
@@ -572,13 +594,13 @@ final class RemoteUdpProtocolTests: XCTestCase {
 
         XCTAssertEqual(r.receive(packet(7, stamp: 200, flags: 0xc0, payload: Data([2, 1, 1]))), [.loss(.invalidPayload)])
         XCTAssertEqual(r.invalid, 1)
-        now = 0.119
+        now = 0.143
         XCTAssertEqual(r.tick(), [.requestKeyFrame])
 
         XCTAssertTrue(r.receive(packet(8, stamp: 300, flags: 0xa0, payload: Data([64, 1, 1]))).isEmpty)
-        now = 0.150
+        now = 0.180
         XCTAssertEqual(r.tick(), [.loss(.expired)])
-        now = 0.220
+        now = 0.244
         XCTAssertEqual(r.tick(), [.requestKeyFrame])
     }
 }
