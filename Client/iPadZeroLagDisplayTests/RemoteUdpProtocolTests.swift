@@ -21,6 +21,8 @@ final class RemoteUdpProtocolTests: XCTestCase {
         "control14": "010E000033221100554477668899AABBCCDDEEFF98BADCFE5476103289ABCDEF01234567020000000000000000000000",
         "control15": "010F000033221100554477668899AABBCCDDEEFF98BADCFE5476103289ABCDEF01234567020000000000000001000000",
         "control16": "0110000033221100554477668899AABBCCDDEEFF98BADCFE5476103289ABCDEF01234567020000000000000001000000",
+        "nack": "80640001000000009ABCDEF0FC858554A3DCB80FD410E77A6BD206CDA429FBC9D8274417",
+        "control17": "0111000033221100554477668899AABBCCDDEEFF98BADCFE5476103289ABCDEF012345670200000000000000010A0000",
         "window": "010C000033221100554477668899AABBCCDDEEFF98BADCFE5476103289ABCDEF012345670200000000000000486B0100010000000400000002000000010000000300000004000000D430000066EFFFFF",
         "probe": "806200000000000012345678801C0764E07F55A6A01E927368E5F4604A28F99BBA081EBFCF418C7EDED65A5C5F67B67C18AA5482DD0E4E6BC23CC44E60CEFAAC1884D2B022FFFA59F92DD89B148B645B44C15BAA",
         "reply": "80630000000000009ABCDEF0CB05546E5D424486E3D09C35A00E2B8493CD20C0BD64035DFD08D98101466B5001D11EA3CAE7F8E3B5F25048CC7A5CF23E946B3DC19A992E50180A44C542D900CEAB6082993BFD2A",
@@ -70,6 +72,7 @@ final class RemoteUdpProtocolTests: XCTestCase {
             let expected: UInt32
             switch op {
             case .accept: expected = 54321
+            case .repairCapabilities: expected = 0x0a01
             case .ready: expected = 93000
             case .requestIdr, .preference: expected = 1
             default: expected = 0
@@ -193,6 +196,7 @@ final class RemoteUdpProtocolTests: XCTestCase {
         let probe = try vector("probe")
         XCTAssertEqual(try crypto.reply(toProbe: probe), try vector("reply"))
         XCTAssertThrowsError(try crypto.reply(toProbe: probe))
+        XCTAssertEqual(try crypto.nack(first: 0xfffe, mask: 0x80000007, budgetMs: 60), try vector("nack"))
         let receiver = RemoteUdpHevcReceiver(ssrc: o.hostSSRC, clock: { 0 })
         var completed: [RemoteUdpHevcReceiver.AccessUnit] = []
         // Deliver the middle FU before its start and the next AU before the end FU.
@@ -254,6 +258,97 @@ final class RemoteUdpProtocolTests: XCTestCase {
         d.storeLittleEndian(stamp.byteSwapped, at: 4)
         d.append(payload)
         return d
+    }
+
+    func testRepairAtTenMillisecondsAcrossRollover() {
+        for loss in [1, 5, 20] {
+            var now: TimeInterval = 0
+            var seq: UInt16 = 65400
+            let receiver = RemoteUdpHevcReceiver(ssrc: 0x12345678, initialSequence: seq, clock: { now })
+            var cache = [UInt16: Data]()
+            var delayed = [(TimeInterval, Data)]()
+            var dropped = 0, completed = [Data](), requests = 0
+            var random: UInt32 = 121
+            var firstNack = true
+            receiver.enableRepair(rttMs: 10) { base, mask, _ in
+                if firstNack { firstNack = false; return }
+                for bit in 0..<32 where mask & (UInt32(1) << bit) != 0 {
+                    if let wire = cache[base &+ UInt16(bit)] { delayed.append((now + 0.010, wire)) }
+                }
+            }
+            func observe(_ events: [RemoteUdpHevcReceiver.Event]) {
+                for event in events {
+                    switch event {
+                    case .completed(let unit): completed.append(unit.bytes)
+                    case .requestKeyFrame: requests += 1
+                    case .loss(let reason): XCTFail("Unexpected loss \(reason)")
+                    }
+                }
+            }
+            func advance(_ end: TimeInterval) {
+                while now < end {
+                    let tick = min(end, now + 0.005)
+                    if let item = delayed.first, item.0 <= tick {
+                        delayed.removeFirst()
+                        now = item.0
+                        observe(receiver.receive(item.1))
+                    } else {
+                        now = tick
+                        observe(receiver.tick())
+                    }
+                }
+            }
+            var expected = [Data]()
+            for frame in 0..<31 {
+                let key = frame == 0
+                let start = key ? 0 : 0.2 + Double(frame - 1) / 60
+                advance(start)
+                var index = 0
+                var au = Data()
+                func send(_ flags: UInt8, _ payload: Data) {
+                    advance(start + Double(index) * 0.00035)
+                    let plain = packet(seq, stamp: UInt32(frame + 1), flags: flags, payload: payload)
+                    cache[seq] = plain
+                    random = random &* 1664525 &+ 1013904223
+                    let omit = loss == 20 ? (frame < 2 && (2..<22).contains(index)) : random % 100 < UInt32(loss)
+                    if omit { dropped += 1 } else { observe(receiver.receive(plain)) }
+                    seq &+= 1
+                    index += 1
+                }
+                if key {
+                    for kind: UInt8 in [32, 33, 34] {
+                        let nal = Data([kind << 1, 1, 42])
+                        au.append(contentsOf: [0, 0, 0, 3])
+                        au.append(nal)
+                        send(kind == 32 ? 0xa0 : 0x20, nal)
+                    }
+                }
+                let bodySize = (key ? 400_000 : 26_000) - au.count - 6
+                let kind: UInt8 = key ? 19 : 1
+                var prefix = Data(count: 4)
+                prefix.storeLittleEndian(UInt32(bodySize + 2).bigEndian, at: 0)
+                au.append(prefix)
+                au.append(contentsOf: [kind << 1, 1])
+                au.append(Data(repeating: UInt8(frame), count: bodySize))
+                for offset in stride(from: 0, to: bodySize, by: 1150) {
+                    let n = min(1150, bodySize - offset)
+                    let last = offset + n == bodySize
+                    var fu = Data([98, 1, kind | (offset == 0 ? 128 : 0) | (last ? 64 : 0)])
+                    fu.append(Data(repeating: UInt8(frame), count: n))
+                    let flags: UInt8 = (key ? 32 : 0) | (index == 0 ? 128 : 0) | (last ? 64 : 0)
+                    send(flags, fu)
+                }
+                expected.append(au)
+                // Keep ticking during inter-frame silence, including a missing final FU.
+                for _ in 0..<4 { advance(now + 0.001) }
+            }
+            for _ in 0..<80 { advance(now + 0.001) }
+            XCTAssertEqual(completed, expected)
+            XCTAssertEqual(requests, 0)
+            XCTAssertGreaterThan(dropped, 0)
+            XCTAssertEqual(receiver.repaired, dropped)
+            XCTAssertEqual(receiver.lost, 0)
+        }
     }
 
     func testTimedStartGoldenVectorAndGenericExtensions() throws {

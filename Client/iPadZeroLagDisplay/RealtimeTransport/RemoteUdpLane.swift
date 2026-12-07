@@ -186,6 +186,7 @@ final class RemoteUdpLane {
     private var seen: UInt32 = 0, windowID: UInt32 = 0
     private var nextReport: TimeInterval = 0
     private var nextIdr: TimeInterval = 0, needsIdr = false
+    private var nacksSent = 0, replays = 0
     private var idrRequests = 0
     private var baseline = (received: 0, lost: 0, late: 0, reordered: 0)
     private var transit: (stamp: UInt32, arrival: TimeInterval)?
@@ -232,9 +233,13 @@ final class RemoteUdpLane {
                 proof = true
                 transport.send(reply)
                 prepareIfReady()
-            } else if state == .committed || state == .active,
-                      let plain = try? crypto.unprotectVideo(bytes), let receiver {
-                consume(receiver.receive(plain, onFrameStart: observeTransit))
+            } else if state == .committed || state == .active, let receiver {
+                do {
+                    let plain = try crypto.unprotectVideo(bytes)
+                    consume(receiver.receive(plain, onFrameStart: observeTransit))
+                } catch RealtimeCryptoError.nativeFailure(let code) where UInt32(bitPattern: code) == 0x8004a002 {
+                    replays += 1
+                } catch { return }
             }
         }
     }
@@ -252,6 +257,14 @@ final class RemoteUdpLane {
             guard !expireCutover(at: clock()) else { return }
             prepare = true
             prepareIfReady()
+        case .repairCapabilities where state == .switchPending:
+            guard send(.repairCapabilities, control.value) else { return }
+            receiver?.enableRepair(rttMs: Int(control.value >> 8)) { [weak self] first, mask, budget in
+                guard let self, self.authorized(), let crypto = self.crypto,
+                      let wire = try? crypto.nack(first: first, mask: mask, budgetMs: budget) else { return }
+                self.transport.send(wire)
+                self.nacksSent += 1
+            }
         case .commit where state == .switchPending:
             guard !expireCutover(at: clock()) else { return }
             if send(.committed) { state = .committed } else { retire(.writer) }
@@ -458,7 +471,8 @@ final class RemoteUdpLane {
 
     var diagnostic: String {
         ConnectionJournal.udpCounters(packets: receiver?.received ?? 0, lost: receiver?.lost ?? 0,
-            late: receiver?.late ?? 0, reordered: receiver?.reordered ?? 0, idrRequests: idrRequests)
+            late: receiver?.late ?? 0, reordered: receiver?.reordered ?? 0, idrRequests: idrRequests) +
+            " repaired=\(receiver?.repaired ?? 0) nack_sent=\(nacksSent) dup=\(replays + (receiver?.duplicates ?? 0))"
     }
 
     private func note(_ state: JournalState, _ reason: Reason) { report(state, reason, diagnostic) }

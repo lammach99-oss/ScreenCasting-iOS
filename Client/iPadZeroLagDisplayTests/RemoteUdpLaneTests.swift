@@ -98,6 +98,43 @@ final class RemoteUdpLaneTests: XCTestCase {
         XCTAssertEqual(p.units.last?.bytes, try LaneFixtures.vector("deltaAU"))
     }
 
+    func testNegotiatedRepairAndLegacyDeadline() throws {
+        for rtt in [0, 10, 200] {
+            let p = try Peer()
+            try p.control(.prepare)
+            try p.packet("probe")
+            if rtt != 0 {
+                let flags = UInt32(rtt << 8 | 1)
+                p.lane.control(try XCTUnwrap(RemoteUdpProtocol.Control(.repairCapabilities, value: flags)).encode(for: p.offer))
+                XCTAssertEqual(p.ops.last, 17)
+            }
+            try p.control(.commit)
+            try p.packet("idr1")
+            for i in 3...6 { try p.packet("idr\(i)") }
+            if rtt == 10 {
+                XCTAssertEqual(p.socket.replies.map { $0.count }, [84, 36])
+                p.now = 0.010
+                try p.packet("idr2")
+                try p.packet("idr2")
+                XCTAssertEqual(p.units.map { $0.bytes }, try [LaneFixtures.vector("idrAU")])
+                XCTAssertTrue(p.lane.diagnostic.contains(" repaired=1 "))
+                XCTAssertTrue(p.lane.diagnostic.contains(" dup=1"))
+                try p.control(.requestWindows)
+                p.lane.tick()
+                let window = try XCTUnwrap(p.writes.last)
+                XCTAssertEqual(window.count, 80)
+                XCTAssertEqual(window.loadLittleEndian(UInt32.self, at: 56), 0)
+                XCTAssertFalse(p.ops.contains(15))
+            } else {
+                p.now = 0.037
+                p.lane.tick()
+                XCTAssertEqual(p.socket.replies.count, 1)
+                XCTAssertTrue(p.ops.contains(15))
+                XCTAssertTrue(p.units.isEmpty)
+            }
+        }
+    }
+
     func testProbeDeadlineClosesSocketAndKeepsOriginalTCP() throws {
         let p = try Peer()
         p.now = 2.99

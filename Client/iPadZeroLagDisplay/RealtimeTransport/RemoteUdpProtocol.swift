@@ -11,13 +11,14 @@ enum RemoteUdpProtocol {
 
     enum Opcode: UInt8, CaseIterable {
         case offer = 1, accept, ready, prepare, prepared, commit, committed, fallback, restored
-        case abort, requestWindows, window, retryScheduled, retryAccepted, requestIdr, preference
+        case abort, requestWindows, window, retryScheduled, retryAccepted, requestIdr, preference, repairCapabilities
 
         fileprivate var epoch: UInt64 { self == .fallback || self == .restored ? 3 : 2 }
 
         fileprivate func admits(_ value: UInt32) -> Bool {
             switch self {
             case .accept: return (1...65535).contains(value)
+            case .repairCapabilities: return value & 0xff == 1 && (1...3000).contains(value >> 8)
             case .ready: return true
             case .preference, .requestIdr: return value <= 1
             default: return value == 0
@@ -170,6 +171,23 @@ final class RemoteUdpCrypto: CustomStringConvertible, CustomDebugStringConvertib
         return d
     }
 
+    private var feedbackIndex: UInt64 = 1 // Probe reply owns index zero.
+
+    func nack(first: UInt16, mask: UInt32, budgetMs: UInt16) throws -> Data {
+        guard replied, feedbackIndex < (1 << 48) else { throw Failure.invalidMedia }
+        var d = Data(count: 36)
+        d[0] = 0x80
+        d[1] = 100
+        d.storeLittleEndian(UInt16(truncatingIfNeeded: feedbackIndex).bigEndian, at: 2)
+        feedbackIndex += 1
+        d.storeLittleEndian(viewerSSRC.bigEndian, at: 8)
+        d.storeLittleEndian(first.bigEndian, at: 12)
+        d.storeLittleEndian(mask.bigEndian, at: 14)
+        d.storeLittleEndian(budgetMs.bigEndian, at: 18)
+        guard try viewer.protectRtp(&d, plaintextLength: 20) == 36 else { throw Failure.invalidMedia }
+        return d
+    }
+
     func unprotectVideo(_ datagram: Data) throws -> Data {
         guard (36...RemoteUdpProtocol.mtu).contains(datagram.count) else { throw Failure.invalidMedia }
         var d = Data(datagram)
@@ -252,6 +270,47 @@ final class RemoteUdpHevcReceiver {
     private let ssrc: UInt32
     private let requiresCaptureTime: Bool
     private let clock: () -> TimeInterval
+    private struct Hole {
+        let observed: TimeInterval
+        var retryAt: TimeInterval = 0
+        var attempts = 0
+    }
+    private var holes = [Int64: Hole]()
+    private var highest: Int64
+    private var retrySpacing: TimeInterval = 0, repairWait: TimeInterval = 0
+    private var nack: ((UInt16, UInt32, UInt16) -> Void)?
+    private(set) var repaired = 0
+
+    func enableRepair(rttMs: Int, send: @escaping (UInt16, UInt32, UInt16) -> Void) {
+        retrySpacing = Double(max(4, rttMs + 2)) / 1000
+        repairWait = Double(min(80, max(60, 4 * rttMs + 20))) / 1000
+        if retrySpacing < repairWait { nack = send }
+    }
+
+    private func requestMissing(at now: TimeInterval) {
+        guard let nack, !holes.isEmpty else { return }
+        var base: Int64 = 0
+        var mask: UInt32 = 0
+        var budget: TimeInterval = 0
+        for seq in holes.keys.sorted() {
+            guard var hole = holes[seq] else { continue }
+            var remaining = hole.observed + repairWait - now
+            if active && !discard { remaining = min(remaining, first + hardCap - now) }
+            guard remaining > retrySpacing, hole.attempts < 3, now >= hole.retryAt else { continue }
+            if mask != 0 && seq - base >= 32 {
+                nack(UInt16(truncatingIfNeeded: base), mask, UInt16(budget * 1000))
+                mask = 0
+            }
+            if mask == 0 { base = seq; budget = remaining }
+            budget = min(budget, remaining)
+            mask |= UInt32(1) << Int(seq - base)
+            hole.attempts += 1
+            hole.retryAt = now + retrySpacing
+            holes[seq] = hole
+        }
+        if mask != 0 { nack(UInt16(truncatingIfNeeded: base), mask, UInt16(budget * 1000)) }
+    }
+
     private var next: Int64
     private var pending: [Int64: Pending] = [:]
     // A modulo slot identifies the full extended sequence, even after RTP rollover.
@@ -274,6 +333,7 @@ final class RemoteUdpHevcReceiver {
          clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.ssrc = ssrc
         self.requiresCaptureTime = requiresCaptureTime
+        highest = Int64(initialSequence) - 1
         next = Int64(initialSequence)
         self.clock = clock
     }
@@ -318,12 +378,21 @@ final class RemoteUdpHevcReceiver {
             }
             if seq - next >= 128 { skip(to: seq, at: now, events: &events) }
         }
+        if nack != nil {
+            if let hole = holes.removeValue(forKey: seq), hole.attempts > 0 { repaired += 1 }
+            let begin = max(highest + 1, next)
+            if begin < seq {
+                for missing in begin..<seq where holes[missing] == nil { holes[missing] = Hole(observed: now) }
+            }
+            highest = max(highest, seq)
+        }
         let entry = Pending(packet: p, arrival: now)
         if seq == next {
             consume(entry, at: now, events: &events)
             drain(at: now, events: &events)
         } else {
             pending[seq] = entry
+            requestMissing(at: now)
         }
         return events
     }
@@ -333,15 +402,32 @@ final class RemoteUdpHevcReceiver {
     private func expire(at now: TimeInterval) -> [Event] {
         var events: [Event] = []
         let timeout = min(0.060, max(Self.gapWait, 3 * interval))
-        if active, !discard, now - first >= hardCap || now - lastProgress >= timeout {
+        if nack != nil, active, !discard, pending.isEmpty, holes[next] == nil,
+           now - lastProgress >= retrySpacing, now - lastProgress < timeout {
+            holes[next] = Hole(observed: lastProgress)
+        }
+        func repairPending() -> Bool {
+            guard let hole = holes[next] else { return false }
+            return hole.attempts > 0 && now - hole.observed < repairWait && (!active || now - first < hardCap)
+        }
+        if active, !discard, now - first >= hardCap || (now - lastProgress >= timeout && !repairPending()) {
+            if nack != nil && pending.isEmpty && now - lastProgress >= timeout {
+                holes.removeValue(forKey: next)
+                lost += 1
+                next += 1
+            }
             drop(.expired, at: now, events: &events)
         }
-        while pending.values.contains(where: { now - $0.arrival >= Self.gapWait }), let seq = pending.keys.min() {
+        while !pending.isEmpty,
+              (nack != nil && active && now - first >= hardCap) || pending.values.contains(where: { now - $0.arrival >= Self.gapWait }),
+              let seq = pending.keys.min() {
             // While the missing fragment can still complete this AU, wait for progress.
-            if active, !discard, let frame,
+            if repairPending() { break }
+            if nack == nil, active, !discard, let frame,
                !pending.values.contains(where: { Int32(bitPattern: $0.packet.timestamp &- frame) > 0 }) { break }
             skip(to: seq, at: now, events: &events)
         }
+        requestMissing(at: now)
         if waiting, lastRequest != nil { request(at: now, events: &events) }
         return events
     }
@@ -365,6 +451,7 @@ final class RemoteUdpHevcReceiver {
 
     private func skip(to seq: Int64, at now: TimeInterval, events: inout [Event]) {
         lost += Int(seq - next)
+        if !holes.isEmpty { holes = holes.filter { $0.key >= seq } }
         next = seq
         drop(.gap, at: now, events: &events)
         drain(at: now, events: &events)
