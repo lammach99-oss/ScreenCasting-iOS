@@ -264,6 +264,126 @@ final class RemoteUdpLaneTests: XCTestCase {
     }
 
     #if targetEnvironment(simulator)
+    func testStreamingOnActiveLaneKeepsTimedUDPAndRetiresLegacyUDP() throws {
+        try checkStreamingCutover(timed: true, streamBeforeCommit: false)
+        try checkStreamingCutover(timed: false, streamBeforeCommit: false)
+    }
+
+    func testStreamingDuringPrepareStillCommitsTimedUDP() throws {
+        try checkStreamingCutover(timed: true, streamBeforeCommit: true)
+    }
+
+    private func checkStreamingCutover(timed: Bool, streamBeforeCommit: Bool) throws {
+        let wireOffer = try LaneFixtures.vector("offer")
+        let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(wireOffer))
+        let peer = NWEndpoint.hostPort(host: "127.0.0.1", port: 27020)
+        let socket = Socket()
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let network = NetworkManager(userDefaults: defaults)
+        network.remoteUdpPeerForTesting = peer
+        network.remoteUdpSocketForTesting = socket
+        network.controlSendForAudioTesting = { _, done in done(nil) }
+        var frames = [UInt32]()
+        var decoders = [UInt64]()
+        network.captureTargetDecodeForTesting = { _, sequence, decoder in
+            frames.append(sequence)
+            decoders.append(decoder)
+        }
+        let features: UInt64 = timed ? 0x240000 : 0x40000
+        let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        defer { network.stopForTesting() }
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: features | 0x203, requestUDP: true, requestRemoteAudio: true)
+        network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: offer.contextToken,
+            desktopEpoch: 1, left: 0, top: 0, width: 8, height: 8), keyframe: true)
+        func tls(_ type: WireMessageType, _ bytes: Data, _ sequence: UInt32 = 0, _ flags: UInt16 = 0) {
+            network.receiveCaptureTargetWireForTesting(type: type, payload: bytes, flags: flags, sequence: sequence,
+                generation: owner.generation, connection: owner.connection)
+        }
+        func control(_ op: RemoteUdpProtocol.Opcode) throws {
+            tls(.remoteUdpLane, try XCTUnwrap(RemoteUdpProtocol.Control(op)).encode(for: offer))
+        }
+        let host = try SrtpSession(key: wireOffer.subdata(in: 64..<80), salt: wireOffer.subdata(in: 80..<92),
+                                   ssrc: offer.hostSSRC)
+        let fixtureCrypto = try RemoteUdpCrypto(offer: offer)
+        func udp(_ name: String, captureUs: UInt64? = nil) throws {
+            var bytes = try LaneFixtures.vector(name)
+            if timed, let captureUs {
+                var plain = try fixtureCrypto.unprotectVideo(bytes)
+                plain[15] = 3
+                plain.replaceSubrange(18..<20, with: Data(count: 10))
+                plain[18] = 0x37
+                plain.storeLittleEndian(captureUs.byteSwapped, at: 19)
+                let length = plain.count
+                plain.append(Data(count: 16))
+                _ = try host.protectRtp(&plain, plaintextLength: length)
+                bytes = plain
+            }
+            network.networkQueueForTesting.sync { socket.receive?(.datagram(bytes, peer)) }
+        }
+        func streaming() throws {
+            let state = RemoteAudioProtocol.Message.state(phase: .streaming, reason: .none, requestId: 0,
+                                                          audioEpoch: 1, startUs: 1_000_000)
+            tls(.remoteAudioState, try XCTUnwrap(RemoteAudioProtocol.encode(state)))
+        }
+        let flags = WireProtocol.videoFlagIDR | WireProtocol.videoFlagLengthPrefixed
+        let idr = try LaneFixtures.vector("idrAU")
+        let delta = try LaneFixtures.vector("deltaAU")
+        func timedTCP(_ sequence: UInt32, idrFrame: Bool) throws {
+            let bytes = idrFrame ? idr : delta
+            let marking = UInt8(idrFrame ? flags : WireProtocol.videoFlagLengthPrefixed)
+            let split = bytes.count / 2
+            for offset in [0, split] {
+                let end = offset == 0 ? split : bytes.count
+                let wireSequence = offset == 0 ? sequence : sequence + 1
+                let unit = RemoteAudioProtocol.Message.timedVideo(videoFlags: marking, frameSequence: sequence,
+                    totalBytes: UInt32(bytes.count), offset: UInt32(offset), captureUs: 1_030_000,
+                    fragment: bytes.subdata(in: offset..<end))
+                tls(.remoteTimedVideo, try XCTUnwrap(RemoteAudioProtocol.encode(unit, sequence: wireSequence)), wireSequence)
+            }
+        }
+
+        tls(.video, idr, 40, flags)
+        tls(.remoteUdpLane, wireOffer)
+        try udp("probe")
+        try control(.prepare)
+        if streamBeforeCommit { try streaming() }
+        try control(.commit)
+        try udp("idr1", captureUs: 1_010_000)
+        for index in 2...6 { try udp("idr\(index)") }
+        XCTAssertEqual(frames, [40, 41])
+        if !streamBeforeCommit { try streaming() }
+        XCTAssertEqual(socket.closed, !timed)
+        // A deterministic playout clock also lets us check the metadata lookup by decoder generation.
+        network.setRemoteAudioClockForTesting(.init(captureUs: 1_000_000, playoutAt: 0))
+        let udpDecoder = try XCTUnwrap(decoders.last)
+        let firstDeadline = network.remoteVideoPresentationDeadline(sequence: 41, generation: udpDecoder, now: 0)
+        XCTAssertEqual(firstDeadline, timed ? 0.010 : 0, accuracy: 0.000001)
+        try udp("delta1", captureUs: 1_020_000)
+        if timed {
+            XCTAssertEqual(frames, [40, 41, 42])
+            XCTAssertEqual(decoders.last, udpDecoder)
+            XCTAssertEqual(network.remoteVideoPresentationDeadline(sequence: 42, generation: udpDecoder, now: 0),
+                           0.020, accuracy: 0.000001)
+            try control(.fallback)
+        } else {
+            XCTAssertEqual(frames, [40, 41])
+        }
+        let beforeRestore = frames
+        try timedTCP(60, idrFrame: true)
+        try control(.restored)
+        try timedTCP(62, idrFrame: false)
+        XCTAssertEqual(frames, beforeRestore)
+        try timedTCP(64, idrFrame: true)
+        XCTAssertEqual(frames, beforeRestore + [64])
+        let tcpDecoder = try XCTUnwrap(decoders.last)
+        XCTAssertNotEqual(tcpDecoder, udpDecoder)
+        XCTAssertEqual(network.remoteVideoPresentationDeadline(sequence: 64, generation: tcpDecoder, now: 0),
+                       0.030, accuracy: 0.000001)
+    }
+
     func testNetworkManagerDecoderReceivesOnlyOwningEpochAndContinuesTCPSequence() throws {
         let idr = try LaneFixtures.vector("idrAU")
         let delta = try LaneFixtures.vector("deltaAU")

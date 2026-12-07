@@ -162,7 +162,7 @@ final class RemoteUdpProtocolTests: XCTestCase {
     func testRealtimeNegotiationIsExplicitAndLegacyBytesAreStable() {
         let legacy = Data([1, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0])
         var enabled = legacy
-        enabled[10] = 4
+        enabled[10] = 0x24
         var original = RemoteFeatureNegotiation()
         XCTAssertTrue(original.begin(now: 0))
         XCTAssertEqual(original.pong(flags: 0x4000, now: 1), legacy)
@@ -177,7 +177,14 @@ final class RemoteUdpProtocolTests: XCTestCase {
         XCTAssertTrue(requested.begin(now: 0))
         XCTAssertEqual(requested.pong(flags: 0x4000, now: 1, requestRealtimeVideo: true), enabled)
         XCTAssertTrue(requested.result(flags: 0, payload: enabled))
-        XCTAssertEqual(requested.accepted, 0x40003)
+        XCTAssertEqual(requested.accepted, 0x240003)
+        for (mask, valid): (UInt64, Bool) in [(0x40003, true), (0x200003, false)] {
+            var partial = RemoteFeatureNegotiation()
+            XCTAssertTrue(partial.begin(now: 0))
+            XCTAssertNotNil(partial.pong(flags: 0x4000, now: 1, requestRealtimeVideo: true))
+            XCTAssertEqual(partial.result(flags: 0, payload: RemoteFeaturesMessage(features: mask).encode()), valid)
+            XCTAssertEqual(partial.accepted, valid ? mask : 0)
+        }
     }
 
     func testAuthenticatedProbeAndMediaMatchHost() throws {
@@ -247,6 +254,74 @@ final class RemoteUdpProtocolTests: XCTestCase {
         d.storeLittleEndian(stamp.byteSwapped, at: 4)
         d.append(payload)
         return d
+    }
+
+    func testTimedStartGoldenVectorAndGenericExtensions() throws {
+        let header = Data([
+            0x90, 0x60, 0x12, 0x34, 0x89, 0xab, 0xcd, 0xef, 1, 2, 3, 4,
+            0xbe, 0xde, 0, 3, 0x20, 0xa0, 0x37, 0, 1, 2, 3, 4, 5, 6, 7, 0
+        ])
+        let nal = Data([64, 1, 42])
+        let parsed = try XCTUnwrap(RemoteUdpRtpPacket(header + nal))
+        XCTAssertEqual(parsed.sequence, 0x1234)
+        XCTAssertEqual(parsed.timestamp, 0x89abcdef)
+        XCTAssertEqual(parsed.ssrc, 0x01020304)
+        XCTAssertTrue(parsed.start)
+        XCTAssertTrue(parsed.independent)
+        XCTAssertFalse(parsed.end)
+        XCTAssertEqual(parsed.captureUs, 0x0001020304050607)
+        XCTAssertEqual(parsed.payload, nal)
+        let full = header + Data(count: 1156)
+        XCTAssertNotNil(RemoteUdpRtpPacket(full))
+        XCTAssertNil(RemoteUdpRtpPacket(full + Data([0])))
+
+        var reordered = Data(header.prefix(16))
+        reordered[15] = 4
+        reordered.append(contentsOf: [0x41, 0xee, 0xff, 0, 0x37, 0, 1, 2, 3, 4, 5, 6, 7, 0x20, 0xa0, 0xf0] as [UInt8])
+        XCTAssertEqual(RemoteUdpRtpPacket(reordered + nal)?.captureUs, parsed.captureUs)
+        reordered[20] = 0xf0
+        XCTAssertNil(RemoteUdpRtpPacket(reordered + nal)) // Frame marking follows the stop ID.
+        var overrun = header
+        overrun[18] = 0x3f
+        XCTAssertNil(RemoteUdpRtpPacket(overrun + nal))
+    }
+
+    func testTimedStartRequiresEightCaptureBytesAndRequestsIDR() throws {
+        let crypto = try RemoteUdpCrypto(offer: offer())
+        let start = try crypto.unprotectVideo(vector("idr1"))
+        let continuations = try (2...6).map { try crypto.unprotectVideo(vector("idr\($0)")) }
+        var short = start
+        short[18] = 0x30 // One byte, inside the extension block.
+        var stopped = start
+        stopped[18] = 0xf7
+        var overrun = start
+        overrun[18] = 0x37 // Eight bytes would run into the payload.
+        for bad in [start, short, stopped, overrun] {
+            let receiver = RemoteUdpHevcReceiver(ssrc: 0x12345678, requiresCaptureTime: true, clock: { 0 })
+            XCTAssertTrue(receiver.receive(bad).contains(.requestKeyFrame))
+            XCTAssertEqual(receiver.invalid, 1)
+            for packet in continuations {
+                XCTAssertTrue(receiver.receive(packet).isEmpty)
+            }
+        }
+
+        var timed = start
+        timed[15] = 3
+        timed.replaceSubrange(18..<20, with: [0x37, 0, 1, 2, 3, 4, 5, 6, 7, 0] as [UInt8])
+        for required in [true, false] {
+            let receiver = RemoteUdpHevcReceiver(ssrc: 0x12345678, requiresCaptureTime: required, clock: { 0 })
+            XCTAssertTrue(receiver.receive(continuations[0]).isEmpty)
+            XCTAssertTrue(receiver.receive(timed).isEmpty)
+            let events = continuations.dropFirst().flatMap { receiver.receive($0) }
+            guard case let .completed(unit)? = events.first else { return XCTFail("Expected complete IDR") }
+            XCTAssertEqual(unit.bytes, try vector("idrAU"))
+            XCTAssertEqual(unit.captureUs, required ? 0x0001020304050607 : nil)
+            if required {
+                let delta = try crypto.unprotectVideo(vector("delta1"))
+                XCTAssertEqual(receiver.receive(delta), [.loss(.invalidPayload), .requestKeyFrame])
+                XCTAssertEqual(receiver.invalid, 1)
+            }
+        }
     }
 
     func testHeaderMarkingAndPayloadRejections() {
@@ -445,7 +520,7 @@ final class RemoteUdpProtocolTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(RemoteUdpProtocol.Control(.restored)).encode(for: o).loadLittleEndian(UInt64.self, at: 36), 3)
         XCTAssertEqual(try XCTUnwrap(RemoteUdpProtocol.Control(.abort)).encode(for: o).loadLittleEndian(UInt64.self, at: 36), 2)
 
-        var stripped = RemoteFeatureNegotiation(requestedFeatures: 0x1f | RemoteFeatureNegotiation.realtimeVideo)
+        var stripped = RemoteFeatureNegotiation(requestedFeatures: 0x24001f)
         XCTAssertTrue(stripped.begin(now: 0))
         let strippedRequest = try XCTUnwrap(stripped.pong(flags: 0x4000, now: 1))
         XCTAssertEqual(RemoteFeaturesMessage.decode(strippedRequest)?.features, 0x1f)

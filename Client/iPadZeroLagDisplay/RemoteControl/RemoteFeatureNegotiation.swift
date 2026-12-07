@@ -121,16 +121,18 @@ struct RemoteFeatureNegotiation {
     static let phaseAFeaturesEnabled = false
     static let remoteFileFeature: UInt64 = 0x100
     static let realtimeVideo: UInt64 = 0x40000
+    static let realtimeTimedVideo: UInt64 = 0x200000
+    private static let realtimeFeatures = realtimeVideo | realtimeTimedVideo
     static let remoteVideoStandby: UInt64 = 0x2000
     static let remoteAudioFeature: UInt64 = 0x200
     static let remoteSecureDesktopFeature: UInt64 = 0x400
     static let remoteSasAvailabilityFeature: UInt64 = 0x800
     static let phaseAFeatures = remoteFileFeature | remoteAudioFeature | remoteSecureDesktopFeature | remoteSasAvailabilityFeature
-    static let knownFeatures: UInt64 = 0x1f | realtimeVideo | remoteVideoStandby | RemoteWakeInfo.feature | phaseAFeatures | RemoteClipboardProtocol.features
+    static let knownFeatures: UInt64 = 0x1f | realtimeFeatures | remoteVideoStandby | RemoteWakeInfo.feature | phaseAFeatures | RemoteClipboardProtocol.features
     private var requestedFeatures: UInt64
     // Input-only callers retain their mask; remote sessions explicitly request 0x1f.
     init(requestedFeatures: UInt64 = 3) {
-        let deferred = RemoteClipboardProtocol.features | Self.realtimeVideo
+        let deferred = RemoteClipboardProtocol.features | Self.realtimeFeatures
         self.requestedFeatures = requestedFeatures & ~(Self.phaseAFeaturesEnabled ? deferred : deferred | Self.phaseAFeatures)
     }
     private enum Phase { case initial, pong, result, legacy, complete }
@@ -189,7 +191,7 @@ struct RemoteFeatureNegotiation {
         if requestRemoteFiles, requestedFeatures & 3 == 3 { requestedFeatures |= Self.remoteFileFeature }
         if requestSecureDesktop { requestedFeatures |= Self.remoteSecureDesktopFeature | Self.remoteSasAvailabilityFeature }
         if requestRemoteAudio { requestedFeatures |= Self.remoteAudioFeature }
-        if requestRealtimeVideo { requestedFeatures |= Self.realtimeVideo }
+        if requestRealtimeVideo { requestedFeatures |= Self.realtimeFeatures }
         if requestWake { requestedFeatures |= RemoteWakeInfo.feature }
         if requestClipboard, flags & RemoteClipboardProtocol.marker == RemoteClipboardProtocol.marker, requestedFeatures & 3 == 3 {
             requestedFeatures |= RemoteClipboardProtocol.features
@@ -200,6 +202,7 @@ struct RemoteFeatureNegotiation {
         guard phase == .result else { return false }; phase = .legacy
         guard flags == 0, let message = RemoteFeaturesMessage.decode(payload),
               message.features & ~Self.knownFeatures == 0, message.features & ~requestedFeatures == 0,
+              message.features & Self.realtimeTimedVideo == 0 || message.features & Self.realtimeVideo != 0,
               message.features & Self.remoteSasAvailabilityFeature == 0 || message.features & Self.remoteSecureDesktopFeature != 0,
               message.features & (4 | Self.remoteFileFeature) == 0 || message.features & 3 == 3 else { return false }
         accepted = message.features

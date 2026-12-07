@@ -170,6 +170,7 @@ final class RemoteUdpLane {
     private var offer: RemoteUdpProtocol.Offer
     private let peer: NWEndpoint
     private let transport: RemoteUdpTransport
+    private let requiresCaptureTime: Bool
     private let clock: () -> TimeInterval
     private let authorized: () -> Bool
     private let post: (Data) -> Bool
@@ -190,13 +191,14 @@ final class RemoteUdpLane {
     private var transit: (stamp: UInt32, arrival: TimeInterval)?
     private var jitter: Double = 0, trend: Double = 0
 
-    init(offer: RemoteUdpProtocol.Offer, peer: NWEndpoint, transport: RemoteUdpTransport,
+    init(offer: RemoteUdpProtocol.Offer, peer: NWEndpoint, transport: RemoteUdpTransport, requiresCaptureTime: Bool = false,
          clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          authorized: @escaping () -> Bool = { true }, post: @escaping (Data) -> Bool, deliver: @escaping (RemoteUdpHevcReceiver.AccessUnit) -> Void,
          report: @escaping (JournalState, Reason, String) -> Void) {
         self.offer = offer
         self.peer = peer
         self.transport = transport
+        self.requiresCaptureTime = requiresCaptureTime
         self.clock = clock
         self.authorized = authorized
         self.post = post
@@ -209,7 +211,7 @@ final class RemoteUdpLane {
         do { crypto = try RemoteUdpCrypto(offer: offer, clock: clock) }
         catch { abort(.crypto); return }
         offer.eraseSecrets()
-        receiver = RemoteUdpHevcReceiver(ssrc: offer.hostSSRC, clock: clock)
+        receiver = RemoteUdpHevcReceiver(ssrc: offer.hostSSRC, requiresCaptureTime: requiresCaptureTime, clock: clock)
         deadline = clock() + 3
         transport.start(peer: peer) { [weak self] event in self?.socketEvent(event) }
     }

@@ -186,21 +186,48 @@ struct RemoteUdpRtpPacket {
     let sequence: UInt16
     let timestamp, ssrc: UInt32
     let start, end, independent: Bool
+    let captureUs: UInt64?
     let payload: Data
 
     init?(_ plaintext: Data) {
         guard (20...(RemoteUdpProtocol.mtu - RemoteUdpProtocol.tagSize)).contains(plaintext.count) else { return nil }
         let d = Data(plaintext)
-        guard d[0] == 0x90, d[1] & 0x7f == 96, d[12] == 0xbe, d[13] == 0xde,
-              d[14] == 0, d[15] == 1, d[16] == 0x20, d[17] & 0x1f == 0,
-              (d[17] & 0x40 != 0) == (d[1] & 0x80 != 0), d[18] == 0, d[19] == 0 else { return nil }
+        guard d[0] == 0x90, d[1] & 0x7f == 96, d[12] == 0xbe, d[13] == 0xde else { return nil }
+        let words = Int(d[14]) << 8 | Int(d[15])
+        let payloadOffset = 16 + 4 * words
+        guard payloadOffset <= d.count else { return nil }
+
+        var marking: UInt8?
+        var captureTime: UInt64?
+        var offset = 16
+        while offset < payloadOffset {
+            let element = d[offset]
+            offset += 1
+            if element == 0 { continue }
+            let id = element >> 4
+            if id == 15 { break }
+            let length = Int(element & 0x0f) + 1
+            guard id != 0, length <= payloadOffset - offset else { return nil }
+            if id == 2 {
+                guard length == 1, marking == nil else { return nil }
+                marking = d[offset]
+            } else if id == 3, length == 8, captureTime == nil {
+                captureTime = d.withUnsafeBytes {
+                    UInt64(bigEndian: $0.loadUnaligned(fromByteOffset: offset, as: UInt64.self))
+                }
+            }
+            offset += length
+        }
+        guard let marking, marking & 0x1f == 0,
+              (marking & 0x40 != 0) == (d[1] & 0x80 != 0) else { return nil }
         sequence = UInt16(d[2]) << 8 | UInt16(d[3])
         timestamp = d.remoteNetworkUInt32(at: 4)
         ssrc = d.remoteNetworkUInt32(at: 8)
-        start = d[17] & 0x80 != 0
-        end = d[17] & 0x40 != 0
-        independent = d[17] & 0x20 != 0
-        payload = d.subdata(in: 20..<d.count)
+        start = marking & 0x80 != 0
+        end = marking & 0x40 != 0
+        independent = marking & 0x20 != 0
+        captureUs = captureTime
+        payload = d.subdata(in: payloadOffset..<d.count)
     }
 }
 
@@ -209,6 +236,7 @@ final class RemoteUdpHevcReceiver {
     struct AccessUnit: Equatable {
         let bytes: Data
         let timestamp: UInt32
+        let captureUs: UInt64?
         let isKeyFrame, isIDR: Bool
         let latency: TimeInterval
     }
@@ -222,12 +250,14 @@ final class RemoteUdpHevcReceiver {
     }
 
     private let ssrc: UInt32
+    private let requiresCaptureTime: Bool
     private let clock: () -> TimeInterval
     private var next: Int64
     private var pending: [Int64: Pending] = [:]
     // A modulo slot identifies the full extended sequence, even after RTP rollover.
     private var recent = [Int64?](repeating: nil, count: 128)
     private var frame: UInt32?
+    private var captureUs: UInt64?
     private var active = false, discard = false, waiting = true, requested = false
     private var independent = false, irap = false, suppressRasl = false
     private var lastRequest: TimeInterval?
@@ -240,9 +270,10 @@ final class RemoteUdpHevcReceiver {
     private(set) var received = 0, lost = 0, late = 0, reordered = 0, duplicates = 0, invalid = 0
     var maxReorderDepth = 0
 
-    init(ssrc: UInt32, initialSequence: UInt16 = 1,
+    init(ssrc: UInt32, initialSequence: UInt16 = 1, requiresCaptureTime: Bool = false,
          clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.ssrc = ssrc
+        self.requiresCaptureTime = requiresCaptureTime
         next = Int64(initialSequence)
         self.clock = clock
     }
@@ -253,7 +284,12 @@ final class RemoteUdpHevcReceiver {
         let now = clock()
         var events = expire(at: now)
         received += 1
-        guard let p = RemoteUdpRtpPacket(plaintext), p.ssrc == ssrc else {
+        guard let p = RemoteUdpRtpPacket(plaintext) else {
+            invalid += 1
+            if requiresCaptureTime { request(at: now, events: &events) }
+            return events
+        }
+        guard p.ssrc == ssrc else {
             invalid += 1
             return events
         }
@@ -352,13 +388,19 @@ final class RemoteUdpHevcReceiver {
             lastProgress = now
             frame = p.timestamp
             independent = p.independent
+            captureUs = requiresCaptureTime ? p.captureUs : nil
             irap = false
             sets = 0
             count = 0
             fuOffset = nil
             pictureType = nil
             bytes.removeAll(keepingCapacity: true)
-            if !p.start { drop(.gap, at: now, events: &events) }
+            if !p.start {
+                drop(.gap, at: now, events: &events)
+            } else if requiresCaptureTime && captureUs == nil {
+                invalid += 1
+                drop(.invalidPayload, at: now, events: &events)
+            }
         } else if p.start || independent != p.independent {
             drop(.invalidPayload, at: now, events: &events)
         }
@@ -386,8 +428,8 @@ final class RemoteUdpHevcReceiver {
             if !(6...9).contains(pictureType) { suppressRasl = pictureType == 21 && waiting }
             waiting = false
             requested = false
-            events.append(.completed(AccessUnit(bytes: bytes, timestamp: p.timestamp, isKeyFrame: irap,
-                                                isIDR: idr, latency: now - first)))
+            events.append(.completed(AccessUnit(bytes: bytes, timestamp: p.timestamp, captureUs: captureUs,
+                                                isKeyFrame: irap, isIDR: idr, latency: now - first)))
         }
         active = false
         bytes.removeAll(keepingCapacity: true)

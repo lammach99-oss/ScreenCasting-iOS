@@ -122,6 +122,14 @@ final class RemoteAudioPlayback {
         jitter.insert(packet)
     }
 
+    #if targetEnvironment(simulator)
+    func setClockForTesting(_ clock: RemoteAudioClock) {
+        lock.lock()
+        self.clock = clock
+        lock.unlock()
+    }
+    #endif
+
     func videoDeadline(captureUs: UInt64, receivedAt: TimeInterval, now: TimeInterval) -> TimeInterval {
         lock.lock()
         defer { lock.unlock() }
