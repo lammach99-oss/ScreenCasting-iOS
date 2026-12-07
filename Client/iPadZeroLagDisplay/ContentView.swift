@@ -1220,48 +1220,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                     owner.recentRemoteHosts = RecentRemoteHostStore.record(host: entry.host, remoteControl: entry.remoteControl)
                     owner.networkManager.connect(to: entry.host, port: entry.port)
                 } label: {
-                    owner.rowLayout {
-                        HStack(alignment: .center, spacing: 12) {
-                            Image(systemName: "desktopcomputer").font(.title3).foregroundStyle(Color.inkAccent)
-                                .accessibilityHidden(true)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(display.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .lineLimit(owner.typeSize.isAccessibilitySize ? nil : 2)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .multilineTextAlignment(.leading)
-                                Text(display.secondaryLine(detail: modeText))
-                                    .font(.caption)
-                                    .foregroundStyle(Color.inkSecondary)
-                                    .lineLimit(owner.typeSize.isAccessibilitySize ? nil : 2)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .multilineTextAlignment(.leading)
-                            }
-                        }
-                        .layoutPriority(1)
-                        if !owner.stacksRowsVertically { Spacer(minLength: 8) }
-                        HStack(spacing: 8) {
-                            if let host = entry.presenceAddress {
-                                Group {
-                                    if live.contains(host) { Text("Connected").font(.caption) }
-                                    else { HostPresenceBadge(state: presence.states[host] ?? .checking) }
-                                }
-                                .lineLimit(2)
-                                .multilineTextAlignment(owner.stacksRowsVertically ? .leading : .trailing)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .layoutPriority(0)
-                            }
-                            Image(systemName: "chevron.right")
-                                .foregroundStyle(Color.inkSecondary)
-                                .fixedSize()
-                                .accessibilityHidden(true)
-                        }
-                    }
-                    .padding(.leading, 14)
-                    .padding(.trailing, (!owner.typeSize.isAccessibilitySize && display.canRename) ? 6 : 14)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                    .contentShape(Rectangle())
+                    recentConnectLabel(entry, connected: live, display: display, modeText: modeText)
                 }
                 .buttonStyle(.plain)
                 .accessibilityElement(children: .combine)
@@ -1305,6 +1264,52 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                     .accessibilityLabel("More actions for \(display.title)")
                 }
             }
+        }
+
+        private func recentConnectLabel(_ entry: RecentRemoteHost, connected live: Set<RemoteHostAddress>,
+                                        display: DashboardPCDisplay, modeText: String) -> some View {
+            owner.rowLayout {
+                HStack(alignment: .center, spacing: 12) {
+                    Image(systemName: "desktopcomputer").font(.title3).foregroundStyle(Color.inkAccent)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(display.title)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(owner.typeSize.isAccessibilitySize ? nil : 2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .multilineTextAlignment(.leading)
+                        Text(display.secondaryLine(detail: modeText))
+                            .font(.caption)
+                            .foregroundStyle(Color.inkSecondary)
+                            .lineLimit(owner.typeSize.isAccessibilitySize ? nil : 2)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .multilineTextAlignment(.leading)
+                    }
+                }
+                .layoutPriority(1)
+                if !owner.stacksRowsVertically { Spacer(minLength: 8) }
+                HStack(spacing: 8) {
+                    if let host = entry.presenceAddress {
+                        Group {
+                            if live.contains(host) { Text("Connected").font(.caption) }
+                            else { HostPresenceBadge(state: presence.states[host] ?? .checking) }
+                        }
+                        .lineLimit(2)
+                        .multilineTextAlignment(owner.stacksRowsVertically ? .leading : .trailing)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .layoutPriority(0)
+                    }
+                    Image(systemName: "chevron.right")
+                        .foregroundStyle(Color.inkSecondary)
+                        .fixedSize()
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.leading, 14)
+            .padding(.trailing, (!owner.typeSize.isAccessibilitySize && display.canRename) ? 6 : 14)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+            .contentShape(Rectangle())
         }
 
         private func forget(_ entry: RecentRemoteHost) {
@@ -1521,58 +1526,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                             Button("Settings") { owner.isSettingsPresented = true }
                                 .frame(minHeight: 44)
                         } else {
-                            ConnectionModePicker(remoteControlMode: owner.$remoteControlMode)
-                            owner.statusLine
-                            Text(ConnectScreenStatus.connectionRecommendation(owner.networkManager.connectionSwitchState))
-                                .font(.footnote).foregroundStyle(Color.inkSecondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .accessibilityIdentifier("connectionRecommendation")
-                            if owner.dashboardTab.showsReconnect(WifiReconnectTargetStore.load(),
-                                                                 available: owner.networkManager.hasReconnectTarget) {
-                                if owner.networkManager.connectionSwitchState.offersReconnect {
-                                    Button("Reconnect over Wi-Fi") {
-                                        owner.usbChosen = false; owner.enteredPIN = ""
-                                        owner.networkManager.reconnectConnectionOverWifi()
-                                    }
-                                    .buttonStyle(.bordered).controlSize(.large).tint(Color.inkAccent)
-                                    .frame(minHeight: 44)
-                                } else if !owner.isConnectBusy { owner.reconnectButton }
-                                if !owner.isConnectBusy {
-                                    let reconnect = owner.reconnectDisplay
-                                    if owner.stacksRowsVertically {
-                                        VStack(alignment: .leading, spacing: 8) {
-                                            reconnectActions(reconnect)
-                                        }
-                                    } else {
-                                        ViewThatFits(in: .horizontal) {
-                                            HStack(spacing: 10) {
-                                                reconnectActions(reconnect)
-                                            }
-                                            VStack(alignment: .leading, spacing: 8) {
-                                                reconnectActions(reconnect)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if owner.dashboardTab == .secondDisplay {
-                                TailnetCastingPCs(owner: owner)
-                                owner.discoveredPCs
-                                owner.usbCard
-                            }
-                            owner.ipEntry
-                            if owner.dashboardTab == .remoteControl {
-                                SecurityScreenPreference().disabled(owner.isConnectBusy)
-                            }
-                            Toggle("Allow clipboard sync in casting and Remote sessions", isOn: Binding(
-                                get: { owner.networkManager.remoteClipboardEnabled },
-                                set: { owner.networkManager.setRemoteClipboardEnabled($0) }))
-                                .font(.subheadline)
-                                .tint(Color.inkAccent)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .frame(minHeight: 44)
-                                .disabled(owner.isConnectBusy)
-                                .accessibilityHint("Applies to paired PCs that support clipboard sync.")
+                            connectionControls
                         }
                     }
                     .frame(maxWidth: 520, alignment: .leading)
@@ -1596,6 +1550,61 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
             } message: { _ in
                 Text("Leave empty to use the default name. The name is saved only on this iPad.")
             }
+        }
+
+        @ViewBuilder private var connectionControls: some View {
+            ConnectionModePicker(remoteControlMode: owner.$remoteControlMode)
+            owner.statusLine
+            Text(ConnectScreenStatus.connectionRecommendation(owner.networkManager.connectionSwitchState))
+                .font(.footnote).foregroundStyle(Color.inkSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("connectionRecommendation")
+            if owner.dashboardTab.showsReconnect(WifiReconnectTargetStore.load(),
+                                                 available: owner.networkManager.hasReconnectTarget) {
+                if owner.networkManager.connectionSwitchState.offersReconnect {
+                    Button("Reconnect over Wi-Fi") {
+                        owner.usbChosen = false; owner.enteredPIN = ""
+                        owner.networkManager.reconnectConnectionOverWifi()
+                    }
+                    .buttonStyle(.bordered).controlSize(.large).tint(Color.inkAccent)
+                    .frame(minHeight: 44)
+                } else if !owner.isConnectBusy { owner.reconnectButton }
+                if !owner.isConnectBusy {
+                    let reconnect = owner.reconnectDisplay
+                    if owner.stacksRowsVertically {
+                        VStack(alignment: .leading, spacing: 8) {
+                            reconnectActions(reconnect)
+                        }
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 10) {
+                                reconnectActions(reconnect)
+                            }
+                            VStack(alignment: .leading, spacing: 8) {
+                                reconnectActions(reconnect)
+                            }
+                        }
+                    }
+                }
+            }
+            if owner.dashboardTab == .secondDisplay {
+                TailnetCastingPCs(owner: owner)
+                owner.discoveredPCs
+                owner.usbCard
+            }
+            owner.ipEntry
+            if owner.dashboardTab == .remoteControl {
+                SecurityScreenPreference().disabled(owner.isConnectBusy)
+            }
+            Toggle("Allow clipboard sync in casting and Remote sessions", isOn: Binding(
+                get: { owner.networkManager.remoteClipboardEnabled },
+                set: { owner.networkManager.setRemoteClipboardEnabled($0) }))
+                .font(.subheadline)
+                .tint(Color.inkAccent)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(minHeight: 44)
+                .disabled(owner.isConnectBusy)
+                .accessibilityHint("Applies to paired PCs that support clipboard sync.")
         }
 
         private var brandLabel: some View {
@@ -1717,33 +1726,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                                     owner.recentRemoteHosts = RecentRemoteHostStore.record(host: address.host, remoteControl: false)
                                     owner.networkManager.connect(to: address.host, port: 27015)
                                 } label: {
-                                    owner.rowLayout {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(display.title)
-                                                .font(.subheadline.weight(.semibold))
-                                                .lineLimit(owner.typeSize.isAccessibilitySize ? nil : 2)
-                                                .fixedSize(horizontal: false, vertical: true)
-                                                .multilineTextAlignment(.leading)
-                                            if let subtitle = display.addressSubtitle {
-                                                Text(subtitle)
-                                                    .font(.caption)
-                                                    .foregroundStyle(Color.inkSecondary)
-                                                    .fixedSize(horizontal: false, vertical: true)
-                                            }
-                                        }
-                                        .layoutPriority(1)
-                                        if !owner.stacksRowsVertically { Spacer(minLength: 8) }
-                                        HostPresenceBadge(state: state)
-                                            .lineLimit(2)
-                                            .multilineTextAlignment(owner.stacksRowsVertically ? .leading : .trailing)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                            .layoutPriority(0)
-                                    }
-                                    .padding(.leading, 14)
-                                    .padding(.trailing, (!owner.typeSize.isAccessibilitySize && display.canRename) ? 6 : 14)
-                                    .padding(.vertical, 10)
-                                    .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-                                    .contentShape(Rectangle())
+                                    connectLabel(display: display, state: state)
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityElement(children: .combine)
@@ -1794,6 +1777,36 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
             }
             .onAppear { paired = TailnetCastingDirectory.pairedHosts() }
             .modifier(PresenceTracking(monitor: presence, hosts: addresses, enabled: !owner.isConnectBusy))
+        }
+
+        private func connectLabel(display: DashboardPCDisplay, state: HostPresence) -> some View {
+            owner.rowLayout {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(display.title)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(owner.typeSize.isAccessibilitySize ? nil : 2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .multilineTextAlignment(.leading)
+                    if let subtitle = display.addressSubtitle {
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(Color.inkSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .layoutPriority(1)
+                if !owner.stacksRowsVertically { Spacer(minLength: 8) }
+                HostPresenceBadge(state: state)
+                    .lineLimit(2)
+                    .multilineTextAlignment(owner.stacksRowsVertically ? .leading : .trailing)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(0)
+            }
+            .padding(.leading, 14)
+            .padding(.trailing, (!owner.typeSize.isAccessibilitySize && display.canRename) ? 6 : 14)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+            .contentShape(Rectangle())
         }
     }
 

@@ -951,8 +951,10 @@ final class ExternalPointerInputTests: XCTestCase {
         // an audited edit in the qualified helper prefix; keep the one-notch drain.
         // Input v2 binding override: side-specific physical Command = Control,
         // sharing the same side with physical Ctrl. No direct-touch helper changed.
+        // iPhone zoom lock: DirectTouchGestureStateMachine.zoomLocked and the external
+        // pinch guard are an audited edit in this prefix (2026-12-07).
         XCTAssertEqual(digest.map { String(format: "%02x", $0) }.joined(),
-                       "783466bd608c667b357f00a5a12629b679b9cd7e1c4321c5dd297445d2be0ba7")
+                       "90af93e755e4a2cc6263a5bb06dac47f2de7c5416164d2d2f926d7bc5d03324b")
     }
 
     func testInactiveSettingsAndDismantleRetireBothPointerPaths() throws {
