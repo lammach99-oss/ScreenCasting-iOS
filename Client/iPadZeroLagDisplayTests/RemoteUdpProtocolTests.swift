@@ -369,11 +369,12 @@ final class RemoteUdpProtocolTests: XCTestCase {
     }
 
     func testRejectsBrokenFUContinuityAndConflictingMarkings() {
-        let start = Data([98, 1, 128 | 19, 42])
-        for (flags, payload): (UInt8, [UInt8]) in [
-            (0x60, [98, 2, 64 | 19, 42]), (0x60, [98, 1, 64 | 20, 42]),
-            (0x60, [38, 1, 42]), (0xe0, [98, 1, 64 | 19, 42]), (0x40, [98, 1, 64 | 19, 42])
-        ] {
+        let start = Data([98, 1, 147, 42] as [UInt8])
+        let cases: [(UInt8, [UInt8])] = [
+            (0x60, [98, 2, 83, 42]), (0x60, [98, 1, 84, 42]),
+            (0x60, [38, 1, 42]), (0xe0, [98, 1, 83, 42]), (0x40, [98, 1, 83, 42])
+        ]
+        for (flags, payload) in cases {
             let r = RemoteUdpHevcReceiver(ssrc: 0x12345678, clock: { 0 })
             XCTAssertTrue(r.receive(packet(1, flags: 0xa0, payload: start)).isEmpty)
             XCTAssertTrue(r.receive(packet(2, flags: flags, payload: Data(payload))).contains(.loss(.invalidPayload)))
