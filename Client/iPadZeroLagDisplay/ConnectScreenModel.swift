@@ -16,9 +16,27 @@ enum DashboardTab {
     }
 
     func status(state: ConnectionState, pcName: String?, discoveredCount: Int, reconnectAttempt: Int,
-                usb: Bool, savedTarget: WifiReconnectTarget?, available: Bool, tailnetTarget: Bool) -> ConnectScreenStatus {
-        .make(state: state, pcName: pcName, discoveredCount: discoveredCount, reconnectAttempt: reconnectAttempt,
-              usb: usb, canRetry: showsReconnect(savedTarget, available: available), tailnetTarget: tailnetTarget)
+                usb: Bool, savedTarget: WifiReconnectTarget?, available: Bool, tailnetTarget: Bool,
+                discoveryTimedOut: Bool = false) -> ConnectScreenStatus? {
+        if let status = ConnectScreenStatus.connection(state: state, pcName: pcName, reconnectAttempt: reconnectAttempt,
+                usb: usb, canRetry: showsReconnect(savedTarget, available: available), tailnetTarget: tailnetTarget) {
+            return status
+        }
+        return self == .secondDisplay ? ConnectScreenStatus.searching(found: discoveredCount, timedOut: discoveryTimedOut) : nil
+    }
+
+    func usbRecommendation(_ state: ConnectionSwitchState) -> String? {
+        guard self == .secondDisplay, state.snapshot != nil else { return nil }
+        return ConnectScreenStatus.connectionRecommendation(state)
+    }
+
+    static func reconnectTransport(host: String) -> String {
+        guard let address = RemoteHostAddress.parse(host) else { return "Wi-Fi" }
+        switch address.kind {
+        case .ipv4: return address.isTailnet ? "Tailscale" : "Wi-Fi"
+        case .dnsName: return address.host.hasSuffix(".ts.net") ? "Tailscale" : "Wi-Fi"
+        case .ipv6: return "Wi-Fi"
+        }
     }
 
     func showsReconnect(_ target: WifiReconnectTarget?, available: Bool) -> Bool {
@@ -188,13 +206,36 @@ struct PhonePCCard: Identifiable {
     var title: String { customName ?? defaultTitle }
     var canRename: Bool { pin != nil }
 
+    func presence(in states: [RemoteHostAddress: HostPresence]) -> HostPresence {
+        if seen { return .online }
+        return RemoteHostAddress.parse(host).flatMap { states[$0] } ?? .checking
+    }
+
+    static func listOrder(_ cards: [Self], primary: String?, states: [RemoteHostAddress: HostPresence])
+        -> (cards: [Self], prominentID: String?) {
+        var preferred: [Self] = []
+        var online: [Self] = []
+        var remaining: [Self] = []
+        for card in cards {
+            let state = card.presence(in: states)
+            if card.id == primary && state != .offline { preferred.append(card) }
+            else if state == .online { online.append(card) }
+            else { remaining.append(card) }
+        }
+        let ordered = preferred + online + remaining
+        let prominentID: String? = ordered.first.flatMap { $0.presence(in: states) == .offline ? nil : $0.id }
+        return (ordered, prominentID)
+    }
+
     static func name(host: String, advertised: String?) -> String {
         if let label = advertised?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty {
             let kind = RemoteHostAddress.parse(label)?.kind
             if kind != .ipv4 && kind != .ipv6 { return label }
         }
-        if let parsed = RemoteHostAddress.parse(host), parsed.kind == .dnsName,
-           let first = parsed.host.split(separator: ".").first { return String(first) }
+        if let parsed = RemoteHostAddress.parse(host) {
+            if parsed.kind != .dnsName { return host.trimmingCharacters(in: .whitespacesAndNewlines) }
+            if let first = parsed.host.split(separator: ".").first { return String(first) }
+        }
         return "Saved PC"
     }
 }
@@ -234,13 +275,19 @@ public struct ConnectScreenStatus: Equatable {
     /// `usb` is a USB-C attempt (the last Wi-Fi PC is not involved); `canRetry` means a Wi-Fi reconnect target exists.
     public static func make(state: ConnectionState, pcName: String?, discoveredCount: Int, reconnectAttempt: Int,
                             usb: Bool = false, canRetry: Bool = true, tailnetTarget: Bool = false) -> Self {
+        connection(state: state, pcName: pcName, reconnectAttempt: reconnectAttempt, usb: usb,
+                   canRetry: canRetry, tailnetTarget: tailnetTarget) ?? searching(found: discoveredCount, timedOut: false)
+    }
+
+    fileprivate static func connection(state: ConnectionState, pcName: String?, reconnectAttempt: Int,
+                                       usb: Bool, canRetry: Bool, tailnetTarget: Bool) -> Self? {
         let trimmed = pcName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let pc = usb ? "the PC over USB-C" : trimmed.isEmpty ? "your PC" : trimmed
         let reconnecting = !usb && reconnectAttempt > 0
         let reconnectText = "Reconnecting to \(pc)… try \(reconnectAttempt)"
         switch state {
         case .idle:
-            return searching(found: discoveredCount)
+            return nil
         case .listening:
             return Self(text: "Waiting for the PC over USB-C…", detail: nil, tone: .busy, action: .stop)
         case .connecting:
@@ -262,16 +309,20 @@ public struct ConnectScreenStatus: Equatable {
             }
             let detail = reason.isEmpty ? nil : reason
             if reconnecting { return Self(text: reconnectText, detail: detail, tone: .warning, action: .stop) }
-            if reason.isEmpty { return searching(found: discoveredCount) }
+            if reason.isEmpty { return nil }
             if usb { return Self(text: "The USB-C connection ended.", detail: detail, tone: .danger, action: .restartUSB) }
             let failureDetail = tailnetTarget ? reason + " Check that Tailscale is connected on this iPad and on the PC." : reason
             return Self(text: "Couldn't connect to \(pc).", detail: failureDetail, tone: .danger, action: canRetry ? .retry : .none)
         }
     }
 
-    private static func searching(found: Int) -> Self {
-        Self(text: found == 0 ? "Looking for PCs on this Wi-Fi…" : found == 1 ? "1 PC on this Wi-Fi" : "\(found) PCs on this Wi-Fi",
-             detail: nil, tone: found == 0 ? .busy : .neutral, action: .none)
+    fileprivate static func searching(found: Int, timedOut: Bool) -> Self {
+        if found == 0 {
+            return Self(text: timedOut ? "No PCs found on this Wi-Fi yet" : "Looking for PCs on this Wi-Fi…",
+                        detail: nil, tone: timedOut ? .neutral : .busy, action: .none)
+        }
+        return Self(text: found == 1 ? "1 PC on this Wi-Fi" : "\(found) PCs on this Wi-Fi",
+                    detail: nil, tone: .neutral, action: .none)
     }
 }
 

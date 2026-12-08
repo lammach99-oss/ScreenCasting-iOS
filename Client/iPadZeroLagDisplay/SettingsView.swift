@@ -115,7 +115,9 @@ import SwiftUI
                         } label: {
                             VStack(alignment: .leading) {
                                 Text(title)
-                                Text(host.host).font(.subheadline).foregroundStyle(.secondary)
+                                if title != host.host {
+                                    Text(host.host).font(.subheadline).foregroundStyle(.secondary)
+                                }
                             }
                         }
                         if let pin {
@@ -138,16 +140,17 @@ import SwiftUI
                                 PhonePCPreferences.names.removeValue(forKey: host.host)
                             }
                         }
-                    Button("Forget this PC", role: .destructive) { showForgetConfirmation = true }
-                        .disabled(!networkManager.isConnected)
-                        .confirmationDialog("Forget this PC?", isPresented: $showForgetConfirmation) {
-                            Button("Forget PC", role: .destructive) {
-                                if let pin = networkManager.hostFingerprint {
-                                    PhonePCNameStore().forget(pin: pin)
+                    if networkManager.isConnected {
+                        Button("Forget this PC", role: .destructive) { showForgetConfirmation = true }
+                            .confirmationDialog("Forget this PC?", isPresented: $showForgetConfirmation) {
+                                Button("Forget PC", role: .destructive) {
+                                    if let pin = networkManager.hostFingerprint {
+                                        PhonePCNameStore().forget(pin: pin)
+                                    }
+                                    networkManager.forgetCurrentTrustedHost()
                                 }
-                                networkManager.forgetCurrentTrustedHost()
                             }
-                        }
+                    }
                 }
             case .diagnostics:
                 Section {
@@ -470,6 +473,7 @@ import SwiftUI
                     get: { manager.remoteClipboardEnabled }, set: { manager.setRemoteClipboardEnabled($0) }))
                 Toggle("Automatically send copied items to the PC", isOn: Binding(
                     get: { manager.automaticClipboardSending }, set: { manager.setAutomaticClipboardSending($0) }))
+                    .disabled(!manager.remoteClipboardEnabled)
                 if !manager.isRemoteControlSession, pasteboard.canSend {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Send clipboard to PC")

@@ -28,7 +28,14 @@ class AuthenticationBoundaries(unittest.TestCase):
         offline = forget.split('guard self.transportState == .streaming', 1)[1].split('guard self.pendingTrustedHostForget', 1)[0]
         self.assertIn('self.removeLocalTrust(fingerprint, endpoint: endpoint, confirmed: false, closeSession: true)', offline)
         self.assertTrue('func load(endpoint:' in (APP / 'TrustedHostSettings.swift').read_text(encoding='utf-8'))
-        self.assertIn('Button("Forget last PC"', (APP / 'ContentView.swift').read_text(encoding='utf-8'))
+        dashboard = (APP / 'ContentView.swift').read_text(encoding='utf-8').split('struct DisconnectedDashboard:', 1)[1]
+        actions = dashboard.split('func reconnectActions(', 1)[1].split('struct StatusLine:', 1)[0]
+        self.assertIn('Text("Forget last PC")', actions)
+        self.assertIn('forgetLastPCTitle = reconnect.title', actions)
+        self.assertNotIn('forgetTrustedHost()', actions)
+        alert = dashboard.split('.alert(forgetLastPCTitle', 1)[1].split('} message:', 1)[0]
+        self.assertRegex(alert, r'Button\("Forget", role: \.destructive\) \{\s*owner\.networkManager\.forgetTrustedHost\(\)')
+        self.assertIn('Button("Cancel", role: .cancel) {}', alert)
 
     def test_transfer_consent_captures_offer_and_session(self):
         n = (APP / 'NetworkManager.swift').read_text(encoding='utf-8')

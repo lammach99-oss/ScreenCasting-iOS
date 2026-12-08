@@ -21,6 +21,8 @@ enum HostPresence: Equatable {
     typealias Prober = (RemoteHostAddress, @escaping @MainActor (Bool) -> Void) -> () -> Void
     @Published private(set) var states: [RemoteHostAddress: HostPresence] = [:]
     private let prober: Prober
+    private let checkingRetryNanoseconds: UInt64
+    private var checkingRetries: [RemoteHostAddress: Task<Void, Never>] = [:]
     private var hosts: [RemoteHostAddress] = []
     private var pending: [RemoteHostAddress] = []
     private var missed = Set<RemoteHostAddress>()
@@ -28,7 +30,10 @@ enum HostPresence: Equatable {
     private var refresh: Task<Void, Never>?
     private var generation: UInt64 = 0
 
-    init(prober: @escaping Prober = TCPPresenceProbe.start) { self.prober = prober }
+    init(prober: @escaping Prober = TCPPresenceProbe.start, checkingRetryNanoseconds: UInt64 = 3_000_000_000) {
+        self.prober = prober
+        self.checkingRetryNanoseconds = checkingRetryNanoseconds
+    }
 
     func track(_ addresses: [RemoteHostAddress], excluding excluded: Set<RemoteHostAddress> = []) {
         var unique = Set<RemoteHostAddress>()
@@ -37,7 +42,7 @@ enum HostPresence: Equatable {
         invalidate()
         hosts = next
         states = Dictionary(uniqueKeysWithValues: next.map { ($0, states[$0] ?? .checking) })
-        missed.formIntersection(next)
+        missed = missed.intersection(next).filter { states[$0] == .online }
         tick()
     }
 
@@ -52,16 +57,22 @@ enum HostPresence: Equatable {
         tick()
     }
 
-    deinit { refresh?.cancel() }
+    deinit {
+        refresh?.cancel()
+        for retry in checkingRetries.values { retry.cancel() }
+    }
 
     func stop() {
         refresh?.cancel()
         refresh = nil
         invalidate()
+        missed = missed.filter { states[$0] == .online }
     }
 
     private func invalidate() {
         generation &+= 1
+        for retry in checkingRetries.values { retry.cancel() }
+        checkingRetries.removeAll()
         pending.removeAll()
         let old = inFlight
         inFlight.removeAll()
@@ -70,7 +81,7 @@ enum HostPresence: Equatable {
 
     func tick() {
         guard refresh != nil, pending.isEmpty, inFlight.isEmpty else { return }
-        pending = hosts
+        pending = hosts.filter { checkingRetries[$0] == nil }
         drain()
     }
 
@@ -82,6 +93,7 @@ enum HostPresence: Equatable {
 
     func markSeen(_ host: RemoteHostAddress) {
         guard refresh != nil, states[host] != nil else { return }
+        checkingRetries.removeValue(forKey: host)?.cancel()
         pending.removeAll { $0 == host }
         inFlight.removeValue(forKey: host)?.cancel()
         missed.remove(host)
@@ -89,10 +101,21 @@ enum HostPresence: Equatable {
         drain()
     }
 
+    private func scheduleCheckingRetry(_ host: RemoteHostAddress) {
+        let delay = checkingRetryNanoseconds
+        checkingRetries[host] = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: delay) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.checkingRetries.removeValue(forKey: host)
+            self.probeNow(host)
+        }
+    }
+
     private func drain() {
         let epoch = generation
         while refresh != nil, inFlight.count < 4, !pending.isEmpty {
             let host = pending.removeFirst()
+            checkingRetries.removeValue(forKey: host)?.cancel()
             let id = UUID()
             inFlight[host] = (id, {})
             let cancel = prober(host) { [weak self] online in
@@ -101,8 +124,10 @@ enum HostPresence: Equatable {
                 if online {
                     self.missed.remove(host)
                     self.states[host] = .online
-                } else if self.states[host] != .online || !self.missed.insert(host).inserted {
+                } else if !self.missed.insert(host).inserted {
                     self.states[host] = .offline
+                } else if self.states[host] == .checking {
+                    self.scheduleCheckingRetry(host)
                 }
                 self.drain()
             }

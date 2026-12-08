@@ -105,18 +105,58 @@ final class ConnectScreenTests: XCTestCase {
         XCTAssertEqual(DashboardTab.remoteControl.recent(in: rows), [rows[1]])
     }
 
-    func testStatusActionCannotRetryPreviousMode() {
+    func testStatusActionCannotRetryPreviousMode() throws {
         for tab in [DashboardTab.secondDisplay, .remoteControl] {
             for saved in [DashboardTab.secondDisplay, .remoteControl] {
                 let target = WifiReconnectTarget.hostPort(host: "example.invalid", port: saved.port)
                 for reason in [ConnectScreenStatus.hostEndedMessage, "Connection lost"] {
-                    let status = tab.status(state: .disconnected(reason: reason), pcName: nil,
+                    let status = try XCTUnwrap(tab.status(state: .disconnected(reason: reason), pcName: nil,
                                             discoveredCount: 0, reconnectAttempt: 0, usb: false,
-                                            savedTarget: target, available: true, tailnetTarget: true)
+                                            savedTarget: target, available: true, tailnetTarget: true))
                     if tab != saved { XCTAssertEqual(status.action, .none) }
                     else { XCTAssertEqual(status.action, reason == ConnectScreenStatus.hostEndedMessage ? .connect : .retry) }
                 }
             }
+        }
+    }
+
+    func testDashboardDiscoveryTimeoutAndTabVisibility() throws {
+        func status(_ tab: DashboardTab, _ state: ConnectionState, found: Int, timedOut: Bool) -> ConnectScreenStatus? {
+            tab.status(state: state, pcName: nil, discoveredCount: found, reconnectAttempt: 0,
+                       usb: false, savedTarget: nil, available: false, tailnetTarget: false, discoveryTimedOut: timedOut)
+        }
+        for state in [ConnectionState.idle, .disconnected(reason: "")] {
+            let waiting = try XCTUnwrap(status(.secondDisplay, state, found: 0, timedOut: false))
+            XCTAssertEqual(waiting.text, "Looking for PCs on this Wi-Fi…")
+            XCTAssertEqual(waiting.tone, .busy)
+            let empty = try XCTUnwrap(status(.secondDisplay, state, found: 0, timedOut: true))
+            XCTAssertEqual(empty.text, "No PCs found on this Wi-Fi yet")
+            XCTAssertEqual(empty.tone, .neutral)
+            XCTAssertEqual(status(.secondDisplay, state, found: 2, timedOut: true)?.text, "2 PCs on this Wi-Fi")
+            XCTAssertNil(status(.remoteControl, state, found: 0, timedOut: true))
+            XCTAssertNil(status(.remoteControl, state, found: 2, timedOut: false))
+        }
+        XCTAssertEqual(status(.remoteControl, .connecting, found: 0, timedOut: true)?.action, .cancel)
+    }
+
+    func testDashboardUSBRecommendationNeedsCastingAndSnapshot() throws {
+        var state = ConnectionSwitchState()
+        XCTAssertNil(DashboardTab.secondDisplay.usbRecommendation(state))
+        XCTAssertNil(DashboardTab.remoteControl.usbRecommendation(state))
+        state.begin(generation: 1)
+        _ = state.advertise(flags: ConnectionControlProtocol.advertisementFlag, authenticated: true, generation: 1)
+        XCTAssertTrue(state.receive(try ConnectionSwitchStateTests.snapshot(allowed: false), generation: 1, now: 0))
+        XCTAssertEqual(DashboardTab.secondDisplay.usbRecommendation(state), "Wi-Fi/Tailscale recommended")
+        XCTAssertNil(DashboardTab.remoteControl.usbRecommendation(state))
+    }
+
+    func testReconnectTransportUsesOnlyTailnetIPv4AndDNS() {
+        for host in ["100.64.0.0", "100.127.255.255", "Desk.Office.TS.NET."] {
+            XCTAssertEqual(DashboardTab.reconnectTransport(host: host), "Tailscale", host)
+        }
+        for host in ["100.63.255.255", "100.128.0.0", "192.168.1.1", "pc", "pc.local",
+                     "ts.net", "pc.ts.net.example", "fd7a:115c:a1e0::1", ""] {
+            XCTAssertEqual(DashboardTab.reconnectTransport(host: host), "Wi-Fi", host)
         }
     }
 
@@ -144,7 +184,7 @@ final class ConnectScreenTests: XCTestCase {
         let malformed = RecentRemoteHost(host: "/", remoteControl: true, lastUsed: Date())
         let history = [casting, remote, malformed]
         let model = try XCTUnwrap(PhoneConnectScreenModel(capabilities: .resolve(.phone), history: history))
-        XCTAssertEqual(model.cards(discovered: [], names: [:]).map(\.title), ["Saved PC"])
+        XCTAssertEqual(model.cards(discovered: [], names: [:]).map(\.title), [host])
         XCTAssertEqual(model.recentHosts, [remote])
         XCTAssertEqual(history, [casting, remote, malformed])
         let preview = try XCTUnwrap(model.preview(.recent(remote)))
@@ -165,8 +205,8 @@ final class ConnectScreenTests: XCTestCase {
         XCTAssertEqual(cards.map(\.title), ["Office-PC"])
         XCTAssertTrue(try XCTUnwrap(cards.first).seen)
         XCTAssertEqual(model.cards(discovered: [], names: [host: "Office-PC"]).first?.title, "Office-PC")
-        XCTAssertEqual(PhonePCCard.name(host: host, advertised: host), "Saved PC")
-        XCTAssertEqual(PhonePCCard.name(host: "2001:db8::1", advertised: nil), "Saved PC")
+        XCTAssertEqual(PhonePCCard.name(host: host, advertised: host), host)
+        XCTAssertEqual(PhonePCCard.name(host: "  2001:db8::1 ", advertised: nil), "2001:db8::1")
         XCTAssertEqual(PhonePCCard.name(host: "office-pc.example", advertised: nil), "office-pc")
         let empty = try XCTUnwrap(PhoneConnectScreenModel(capabilities: .resolve(.phone), history: []))
         XCTAssertTrue(empty.cards(discovered: [], names: [:]).isEmpty)
@@ -179,6 +219,40 @@ final class ConnectScreenTests: XCTestCase {
         let cards = model.cards(discovered: [other, other], names: [:])
         XCTAssertEqual(cards.map(\.host), [last.host, other.target.host])
         XCTAssertEqual(cards.map(\.seen), [false, true])
+    }
+
+    func testPhoneCardOrderingRespectsPrimaryPresenceAndHistoryOrder() throws {
+        let hosts = (1...5).map { "192.0.2.\($0)" }
+        let addresses = try hosts.map { try XCTUnwrap(RemoteHostAddress.parse($0)) }
+        let history = hosts.map { RecentRemoteHost(host: $0, remoteControl: true, lastUsed: Date()) }
+        let model = try XCTUnwrap(PhoneConnectScreenModel(capabilities: .resolve(.phone), history: history))
+        let sighting = DiscoveryManager.RemoteRow(displayName: "Desk", target: .init(host: hosts[4], port: 27020))
+        let cards = model.cards(discovered: [sighting], names: [:])
+        let states: [RemoteHostAddress: HostPresence] = [addresses[0]: .offline, addresses[2]: .online,
+                                                        addresses[3]: .online, addresses[4]: .offline]
+        func order(primary: Int) -> [String] {
+            let result = PhonePCCard.listOrder(cards, primary: hosts[primary], states: states)
+            XCTAssertEqual(result.prominentID, result.cards.first?.id)
+            return result.cards.map(\.host)
+        }
+        XCTAssertEqual(order(primary: 0), [hosts[2], hosts[3], hosts[4], hosts[0], hosts[1]])
+        XCTAssertEqual(order(primary: 1), [hosts[1], hosts[2], hosts[3], hosts[4], hosts[0]])
+        XCTAssertEqual(order(primary: 4), [hosts[4], hosts[2], hosts[3], hosts[0], hosts[1]])
+
+        let allOffline = Dictionary(uniqueKeysWithValues: addresses.map { ($0, HostPresence.offline) })
+        let saved = model.cards(discovered: [], names: [:])
+        let offlineOrder = PhonePCCard.listOrder(saved, primary: hosts[4], states: allOffline)
+        XCTAssertEqual(offlineOrder.cards.map(\.host), hosts)
+        XCTAssertNil(offlineOrder.prominentID)
+
+        let offlinePrimaryCheckingOther = PhonePCCard.listOrder(
+            Array(saved.prefix(2)), primary: hosts[0], states: [addresses[0]: .offline])
+        XCTAssertEqual(offlinePrimaryCheckingOther.cards.map(\.host), [hosts[0], hosts[1]])
+        XCTAssertNil(offlinePrimaryCheckingOther.prominentID)
+
+        let emptyOrder = PhonePCCard.listOrder([], primary: nil, states: [:])
+        XCTAssertTrue(emptyOrder.cards.isEmpty)
+        XCTAssertNil(emptyOrder.prominentID)
     }
 
     func testPhoneCheckingExpiresAndLateSightingsRecover() {
@@ -398,7 +472,7 @@ final class PhonePCNameStoreTests: XCTestCase {
         names.rename(pin: pinB, to: "Laptop")
         XCTAssertNil(names.rename(pin: pinA, to: "   \n"))
         XCTAssertNil(names.name(pin: pinA))
-        XCTAssertEqual(names.title(host: "192.0.2.10", defaultTitle: "Saved PC"), "Saved PC")
+        XCTAssertEqual(names.title(host: "192.0.2.10", defaultTitle: "192.0.2.10"), "192.0.2.10")
         XCTAssertEqual(names.name(pin: pinB), "Laptop")
         names.forget(pin: pinB)
         XCTAssertEqual(names.all, [:])
