@@ -95,6 +95,7 @@ import SwiftUI
             switch section {
             case .quality:
                 Section("Connection") {
+                    IdleTimeoutSettings()
                     PhoneConnectionQuality(network: networkManager)
                     SecurityScreenPreference()
                 }
@@ -510,6 +511,7 @@ import SwiftUI
         let owner: SettingsView
         var body: some View {
             Section {
+                IdleTimeoutSettings()
                 if owner.networkManager.isConnected {
                     if let code = owner.networkManager.hostIdentityCode {
                         LabeledContent("PC identity code", value: code)

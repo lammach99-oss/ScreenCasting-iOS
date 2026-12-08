@@ -492,6 +492,7 @@ public final class ConnectedPresentationContainer: UIView {
         keyboardButton.isHidden = true
         softwareTextView.onEmission = { [weak self] emission in
             guard let self, self.keyboardMode == .softwareOpen, self.softwareTextView.deliveryEnabled else { return }
+            IdleInputMonitor.noteKeyboardInput(in: self.window)
             switch emission {
             case .text(let text): self.onTextCommit?(text)
             case .key(let vk):
@@ -516,7 +517,10 @@ public final class ConnectedPresentationContainer: UIView {
             self?.reconcileKeyboardResponderOwnershipAfterSoftwareShowAttempt(softwareResponderAcquired: false)
         }
         hardwareMonitor.onChanged = { [weak self] present in self?.hardwarePresenceChanged(present) }
-        touchView.onHardwareKeyActivity = { [weak self] in self?.hardwareMonitor.recordKeyActivity() }
+        touchView.onHardwareKeyActivity = { [weak self] in
+            IdleInputMonitor.noteKeyboardInput(in: self?.window)
+            self?.hardwareMonitor.recordKeyActivity()
+        }
         softwareTextView.onHardwarePresses = { [weak self] presses, action in
             self?.touchView.unhandledHardwarePresses(presses, action: action) ?? presses
         }

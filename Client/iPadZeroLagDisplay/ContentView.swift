@@ -4,6 +4,8 @@ import os
 import UIKit
 
 enum ClientPreferenceKeys {
+    static let remoteIdleMinutes = "ScreenCasting.client.remoteIdleMinutes"
+    static let castingIdleMinutes = "ScreenCasting.client.castingIdleMinutes"
     static let showPerformanceHUD = "ScreenCasting.client.showPerformanceHUD"
     static let gameModeEnabled = "ScreenCasting.client.gameModeEnabled.v1"
     static let clientDebugLoggingEnabled =
@@ -545,6 +547,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
     private var isHudVisible: Bool = true
     @AppStorage(ClientPreferenceKeys.gameModeEnabled)
     private var gameModeEnabled: Bool = false
+    @State private var presentedGeneration: UInt64?
     @State private var renderedContentViewport: VideoContentViewport?
     @State private var rendererGeometrySnapshot: RendererGeometrySnapshot?
     @State private var presentationGeometry: PresentationSurfaceGeometry?
@@ -582,6 +585,16 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
             RootGeometryObserver(owner: self)
         }
         .modifier(SessionLifecycle(owner: self))
+        .modifier(IdleSessionOverlay(network: networkManager,
+            active: scenePhase == .active,
+            picture: showsSelectedSurface && presentedGeneration == networkManager.remoteKeyboardGeneration,
+            disconnect: {
+                isSessionPanelOpen = false
+                isSettingsPresented = false
+                isTransferPresented = false
+                remoteInput.suspend(reason: 1)
+                networkManager.stop()
+            }))
         .animation(.easeInOut(duration: 0.3), value: streamManager.isConnected)
         // PIN entry overlay: shown when awaiting PIN or after auth failure
         .overlay {
@@ -598,6 +611,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                     remoteControlMode = networkManager.isRemoteControlSession
                 }
             }
+            if newState != .streaming { presentedGeneration = nil }
             updateWifiBrowsing(for: newState)
         }
         .onChange(of: discoveryManager.discoveredHosts) { _, hosts in
@@ -615,6 +629,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
         }
         .onAppear { if focus == nil { networkManager.setRemoteClipboardSceneActive(scenePhase == .active) } }
         .onChange(of: scenePhase) { _, phase in
+            updateWifiBrowsing(for: networkManager.connectionState)
             guard focus == nil else { return }
             networkManager.setRemoteClipboardSceneActive(phase == .active)
             switch phase {
@@ -839,6 +854,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
 
     /// Wi-Fi discovery pauses only while the iPad waits for, or runs, a USB-C session.
     private func updateWifiBrowsing(for state: ConnectionState) {
+        guard scenePhase == .active else { setWifiBrowsing(false); return }
         switch state {
         case .listening: setWifiBrowsing(false)
         case .idle, .disconnected: setWifiBrowsing(true)
@@ -1069,8 +1085,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                     owner.remoteInput.configure(owner.remoteInputConfiguration)
                     owner.recentRemoteHosts = RecentRemoteHostStore.load()
                     owner.customPCNames = PhonePCNameStore().all
-                    UIApplication.shared.isIdleTimerDisabled = true
-                    owner.setWifiBrowsing(true)
+                    owner.updateWifiBrowsing(for: owner.networkManager.connectionState)
                     owner.networkManager.setDesiredPipelineMode(
                         owner.gameModeEnabled ? .game : .office)
                     if owner.focus == nil { owner.networkManager.applicationDidBecomeActive() }
@@ -1092,7 +1107,6 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                 }
                 .onDisappear {
                     owner.inputSession.releaseAll()
-                    UIApplication.shared.isIdleTimerDisabled = false
                     owner.setWifiBrowsing(false)
                 }
         }
@@ -1429,6 +1443,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                     proposedBounds: proxy.frame(in: .local),
                     safeAreaInsets: proxy.safeAreaInsets)
 
+                let generation = owner.networkManager.remoteKeyboardGeneration
                 let ticket = owner.focus?.outputLease
                 ConnectedPresentationSurface(
                     networkManager: owner.networkManager,
@@ -1449,6 +1464,9 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                     },
                     onFrameRendered: {
                         owner.streamManager.registerFrameRendered()
+                        if owner.presentedGeneration != generation && generation == owner.networkManager.remoteKeyboardGeneration {
+                            owner.presentedGeneration = generation
+                        }
                     },
                     onContentViewportChanged: { viewport in
                         owner.renderedContentViewport = viewport
@@ -2009,6 +2027,7 @@ struct SecureDesktopCover: View {
     @State private var pin = ""
     @State private var settings = false
     @State private var confirmedActive = false
+    @State private var phonePicture = false
 
     init(capabilities: ClientDeviceCapabilities) {
         _network = StateObject(wrappedValue: NetworkManager(capabilities: capabilities))
@@ -2035,6 +2054,9 @@ struct SecureDesktopCover: View {
         }) {
             SettingsView(networkManager: network).modifier(PhonePrivacyCover())
         }
+        .onPreferenceChange(IdlePicturePreference.self) { phonePicture = $0 }
+        .modifier(IdleSessionOverlay(network: network, active: phase == .active,
+            picture: phonePicture, disconnect: { settings = false; network.stop() }))
         .onAppear { lifecycle(phase) }
         .onChange(of: phase) { _, value in lifecycle(value) }
         .onChange(of: network.connectionState) { _, state in

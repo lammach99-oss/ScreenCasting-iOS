@@ -2055,6 +2055,7 @@ enum PhonePanelSection: String, CaseIterable {
                 remote.bind(network)
                 remote.configure(new)
             }
+            .preference(key: IdlePicturePreference.self, value: frameGeneration == configuration.generation)
             .onChange(of: foreground) { _, active in
                 if !active {
                     frameGeneration = nil

@@ -62,6 +62,7 @@
 		30011111111111111111110A /* DiscoveryManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 201111111111111111111111 /* DiscoveryManager.swift */; };
 		30011111111111111111110B /* AudioManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 201211111111111111111112 /* AudioManager.swift */; };
 		30011111111111111111110C /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 201311111111111111111113 /* SettingsView.swift */; };
+		AD17400000000000000000B0 /* IdleAutoLock.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD17400000000000000000B1 /* IdleAutoLock.swift */; };
 		30011111111111111111110D /* PencilOverlayView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 201411111111111111111114 /* PencilOverlayView.swift */; };
 		30011111111111111111110E /* TransportTelemetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 201511111111111111111115 /* TransportTelemetry.swift */; };
 		30011111111111111111110F /* AccessUnitMailbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 201611111111111111111116 /* AccessUnitMailbox.swift */; };
@@ -115,6 +116,7 @@
 		FA2300000000000000000004 /* PencilKeyboardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA2200000000000000000004 /* PencilKeyboardTests.swift */; };
 		FA2300000000000000000005 /* SessionPanelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA2200000000000000000005 /* SessionPanelTests.swift */; };
 		A81000000000000000000001 /* SettingsViewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A81000000000000000000002 /* SettingsViewTests.swift */; };
+		AD17400000000000000000A0 /* IdleAutoLockTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD17400000000000000000A1 /* IdleAutoLockTests.swift */; };
 		FA2300000000000000000006 /* ConnectScreenTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA2200000000000000000006 /* ConnectScreenTests.swift */; };
 		BD8600000000000000000006 /* HostEndedConnectScreenTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC8600000000000000000006 /* HostEndedConnectScreenTests.swift */; };
 		FA2300000000000000000007 /* GestureHelpTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA2200000000000000000007 /* GestureHelpTests.swift */; };
@@ -237,6 +239,7 @@
 		201111111111111111111111 /* DiscoveryManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscoveryManager.swift; sourceTree = "<group>"; };
 		201211111111111111111112 /* AudioManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioManager.swift; sourceTree = "<group>"; };
 		201311111111111111111113 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		AD17400000000000000000B1 /* IdleAutoLock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IdleAutoLock.swift; sourceTree = "<group>"; };
 		201411111111111111111114 /* PencilOverlayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PencilOverlayView.swift; sourceTree = "<group>"; };
 		201511111111111111111115 /* TransportTelemetry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransportTelemetry.swift; sourceTree = "<group>"; };
 		201611111111111111111116 /* AccessUnitMailbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessUnitMailbox.swift; sourceTree = "<group>"; };
@@ -290,6 +293,7 @@
 		FA2200000000000000000004 /* PencilKeyboardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PencilKeyboardTests.swift; sourceTree = "<group>"; };
 		FA2200000000000000000005 /* SessionPanelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionPanelTests.swift; sourceTree = "<group>"; };
 		A81000000000000000000002 /* SettingsViewTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsViewTests.swift; sourceTree = "<group>"; };
+		AD17400000000000000000A1 /* IdleAutoLockTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IdleAutoLockTests.swift; sourceTree = "<group>"; };
 		FA2200000000000000000006 /* ConnectScreenTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectScreenTests.swift; sourceTree = "<group>"; };
 		BC8600000000000000000006 /* HostEndedConnectScreenTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostEndedConnectScreenTests.swift; sourceTree = "<group>"; };
 		FA2200000000000000000007 /* GestureHelpTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GestureHelpTests.swift; sourceTree = "<group>"; };
@@ -446,6 +450,7 @@
 				201111111111111111111111 /* DiscoveryManager.swift */,
 				201211111111111111111112 /* AudioManager.swift */,
 				201311111111111111111113 /* SettingsView.swift */,
+				AD17400000000000000000B1 /* IdleAutoLock.swift */,
 				900211111111111111111001 /* SettingsFoundation.swift */,
 				201411111111111111111114 /* PencilOverlayView.swift */,
 				201511111111111111111115 /* TransportTelemetry.swift */,
@@ -494,6 +499,7 @@
 				FA2200000000000000000004 /* PencilKeyboardTests.swift */,
 				FA2200000000000000000005 /* SessionPanelTests.swift */,
 				A81000000000000000000002 /* SettingsViewTests.swift */,
+				AD17400000000000000000A1 /* IdleAutoLockTests.swift */,
 				FA2200000000000000000006 /* ConnectScreenTests.swift */,
 				BC8600000000000000000006 /* HostEndedConnectScreenTests.swift */,
 				FA2200000000000000000007 /* GestureHelpTests.swift */,
@@ -725,6 +731,7 @@
 				30011111111111111111110A /* DiscoveryManager.swift in Sources */,
 				30011111111111111111110B /* AudioManager.swift in Sources */,
 				30011111111111111111110C /* SettingsView.swift in Sources */,
+				AD17400000000000000000B0 /* IdleAutoLock.swift in Sources */,
 				30011111111111111111110D /* PencilOverlayView.swift in Sources */,
 				30011111111111111111110E /* TransportTelemetry.swift in Sources */,
 				30011111111111111111110F /* AccessUnitMailbox.swift in Sources */,
@@ -759,6 +766,7 @@
 				FA2300000000000000000004 /* PencilKeyboardTests.swift in Sources */,
 				FA2300000000000000000005 /* SessionPanelTests.swift in Sources */,
 				A81000000000000000000001 /* SettingsViewTests.swift in Sources */,
+				AD17400000000000000000A0 /* IdleAutoLockTests.swift in Sources */,
 				FA2300000000000000000006 /* ConnectScreenTests.swift in Sources */,
 				BD8600000000000000000006 /* HostEndedConnectScreenTests.swift in Sources */,
 				FA2300000000000000000007 /* GestureHelpTests.swift in Sources */,
