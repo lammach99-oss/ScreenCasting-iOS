@@ -148,6 +148,8 @@ struct RemoteFeatureNegotiation {
     }
     private(set) var accepted: UInt64 = 0
     private(set) var context: RemoteInputContextCommand?
+    // Input resets revoke the token. Only a host context changes the video desktop.
+    private(set) var videoDesktopEpoch: UInt64?
     private var freshKeyframe = false
     private(set) var revision: UInt64 = 0
 
@@ -213,7 +215,10 @@ struct RemoteFeatureNegotiation {
     }
     mutating func receiveContext(flags: UInt16, payload: Data) -> Bool {
         guard phase == .complete, accepted != 0, flags == 0, let value = RemoteInputContextCommand.decode(payload) else { return false }
-        invalidateInput(); context = value; return true
+        invalidateInput()
+        context = value
+        videoDesktopEpoch = value.state == 1 && value.desktop == 1 ? value.desktopEpoch : nil
+        return true
     }
     mutating func invalidateInput() { revision &+= 1; context = nil; freshKeyframe = false }
     mutating func keyframeArrived() { if context?.state == 1 { freshKeyframe = true } }

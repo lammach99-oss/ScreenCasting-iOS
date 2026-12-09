@@ -41,6 +41,8 @@ final class RemoteUdpLaneTests: XCTestCase {
         var receive: ((RemoteUdpSocketEvent) -> Void)?
         var replies = [Data]()
         var closed = false
+        var rxDropped = 0
+        var rxPeak = 0
         func start(peer: NWEndpoint, event: @escaping (RemoteUdpSocketEvent) -> Void) {
             receive = event
             event(.listening(54321))
@@ -63,8 +65,8 @@ final class RemoteUdpLaneTests: XCTestCase {
                 self.writes.append(data)
                 return true
             }, deliver: { [unowned self] in self.units.append($0) }, report: { _, _, _ in })
-        init() throws {
-            offer = try XCTUnwrap(RemoteUdpProtocol.Offer(LaneFixtures.vector("offer")))
+        init(payload: Data? = nil) throws {
+            offer = try XCTUnwrap(RemoteUdpProtocol.Offer(payload ?? LaneFixtures.vector("offer")))
             lane.start()
         }
         func control(_ op: RemoteUdpProtocol.Opcode) throws {
@@ -87,6 +89,48 @@ final class RemoteUdpLaneTests: XCTestCase {
             try packet("idr6")
             XCTAssertEqual(lane.state, .active)
         }
+    }
+
+    func testInboxBatchesInOrderAndDropsNewestAtCapacity() {
+        let inbox = RemoteUdpInbox<Int>(capacity: 2)
+        XCTAssertTrue(inbox.append(1))
+        XCTAssertFalse(inbox.append(2))
+        XCTAssertFalse(inbox.append(3))
+        var received = [Int]()
+        XCTAssertTrue(inbox.drain { value in
+            received.append(value)
+            if value == 1 { XCTAssertFalse(inbox.append(4)) }
+        })
+        XCTAssertEqual(received, [1, 2])
+        XCTAssertFalse(inbox.drain { received.append($0) })
+        XCTAssertEqual(received, [1, 2, 4])
+        XCTAssertEqual(inbox.rxDropped, 1)
+        XCTAssertEqual(inbox.rxPeak, 2)
+        XCTAssertTrue(inbox.append(5))
+    }
+
+    func testInboxDisposalDuringDrainCancelsPendingDelivery() {
+        let inbox = RemoteUdpInbox<Int>(capacity: 2)
+        XCTAssertTrue(inbox.append(1))
+        XCTAssertFalse(inbox.append(2))
+        XCTAssertFalse(inbox.append(3))
+        var received = [Int]()
+        XCTAssertFalse(inbox.drain { value in
+            received.append(value)
+            inbox.dispose()
+        })
+        XCTAssertEqual(received, [1])
+        XCTAssertFalse(inbox.append(4))
+        XCTAssertFalse(inbox.drain { _ in XCTFail("Delivery after disposal") })
+        XCTAssertEqual(inbox.rxDropped, 0)
+        XCTAssertEqual(inbox.rxPeak, 0)
+    }
+
+    func testDiagnosticIncludesSocketInboxCounters() throws {
+        let p = try Peer()
+        p.socket.rxDropped = 3
+        p.socket.rxPeak = 27
+        XCTAssertTrue(p.lane.diagnostic.hasSuffix(" rx_drop=3 rx_peak=27"))
     }
 
     func testOnlyCompleteAuthenticatedIDRAcquiresVideo() throws {
@@ -204,6 +248,65 @@ final class RemoteUdpLaneTests: XCTestCase {
         }
     }
 
+    private func freshOffer(_ index: UInt8) throws -> Data {
+        var wire = try LaneFixtures.vector("offer")
+        for offset in [20, 64, 92] { wire[offset] ^= index }
+        return wire
+    }
+
+    func testHostReoffersUseSixSlotsPerRollingMinuteWithNormalBudgetExhausted() throws {
+        var now: TimeInterval = 0
+        var history = RemoteUdpLane.Attempts(clock: { now })
+        var wire = try freshOffer(0)
+        var peer = try Peer(payload: wire)
+        XCTAssertTrue(history.admit(wire, offer: peer.offer, previous: nil))
+
+        for index in UInt8(1)...9 {
+            if index <= 2 {
+                peer.now = 3
+                peer.lane.tick()
+            } else {
+                try peer.control(.fallback)
+                try peer.control(.restored)
+                XCTAssertTrue(peer.lane.admitTCP(try LaneFixtures.vector("idrAU"),
+                    flags: WireProtocol.videoFlagIDR | WireProtocol.videoFlagLengthPrefixed))
+            }
+            wire = try freshOffer(index)
+            let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(wire))
+            let schedule = try XCTUnwrap(RemoteUdpProtocol.Control(.retryScheduled)).encode(for: peer.offer)
+            if index == 9 {
+                // The first host re-offer was admitted at t=2.
+                now = 61.9
+                peer.lane.control(schedule, mayRetry: history.mayRetry(after: peer.lane))
+                XCTAssertFalse(peer.lane.retryAccepted)
+                XCTAssertFalse(history.admit(wire, offer: offer, previous: peer.lane))
+                now = 62
+            }
+            peer.lane.control(schedule, mayRetry: history.mayRetry(after: peer.lane))
+            XCTAssertTrue(peer.lane.retryAccepted)
+            XCTAssertTrue(history.admit(wire, offer: offer, previous: peer.lane))
+            peer = try Peer(payload: wire)
+            now += 1
+        }
+    }
+
+    func testThreeTimeoutLanesBlockFourthOffer() throws {
+        var history = RemoteUdpLane.Attempts()
+        var previous: Peer?
+        for index in UInt8(0)...3 {
+            let wire = try freshOffer(index)
+            let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(wire))
+            XCTAssertEqual(history.admit(wire, offer: offer, previous: previous?.lane), index < 3)
+            if index == 3 { break }
+            let peer = try Peer(payload: wire)
+            peer.now = 3
+            peer.lane.tick()
+            try peer.control(.retryScheduled)
+            XCTAssertTrue(peer.lane.retryAccepted)
+            previous = peer
+        }
+    }
+
     func testOnlyScheduledRetryPermitsFreshLaneAndFreshDirectionalMaterial() throws {
         let p = try Peer()
         var history = RemoteUdpLane.Attempts()
@@ -310,7 +413,17 @@ final class RemoteUdpLaneTests: XCTestCase {
         try checkStreamingCutover(timed: true, streamBeforeCommit: true)
     }
 
-    private func checkStreamingCutover(timed: Bool, streamBeforeCommit: Bool) throws {
+    func testInputResetPreservesActiveVideoUntilDesktopContextChanges() throws {
+        let cases: [(UInt64, UInt8, UInt8)] = [(2, 1, 1), (1, 0, 1), (1, 1, 2)]
+        for (epoch, state, desktop) in cases {
+            try checkStreamingCutover(timed: true, streamBeforeCommit: true, changedContext: .init(
+                state: state, desktop: desktop, token: state == 0 ? 0 : 3, desktopEpoch: epoch,
+                left: 0, top: 0, width: 8, height: 8))
+        }
+    }
+
+    private func checkStreamingCutover(timed: Bool, streamBeforeCommit: Bool,
+                                       changedContext: RemoteInputContextCommand? = nil) throws {
         let wireOffer = try LaneFixtures.vector("offer")
         let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(wireOffer))
         let peer = NWEndpoint.hostPort(host: "127.0.0.1", port: 27020)
@@ -321,7 +434,13 @@ final class RemoteUdpLaneTests: XCTestCase {
         let network = NetworkManager(userDefaults: defaults)
         network.remoteUdpPeerForTesting = peer
         network.remoteUdpSocketForTesting = socket
-        network.controlSendForAudioTesting = { _, done in done(nil) }
+        var resetSent = false
+        network.controlSendForAudioTesting = { bytes, done in
+            if bytes.count >= WireProtocol.headerSize, bytes[5] == WireMessageType.remoteInputReset.rawValue {
+                resetSent = true
+            }
+            done(nil)
+        }
         var frames = [UInt32]()
         var decoders = [UInt64]()
         network.captureTargetDecodeForTesting = { _, sequence, decoder in
@@ -398,12 +517,28 @@ final class RemoteUdpLaneTests: XCTestCase {
         let udpDecoder = try XCTUnwrap(decoders.last)
         let firstDeadline = network.remoteVideoPresentationDeadline(sequence: 41, generation: udpDecoder, now: 0)
         XCTAssertEqual(firstDeadline, timed ? 0.010 : 0, accuracy: 0.000001)
+        if changedContext != nil {
+            network.sendRemoteInputReset(.init(reason: 1, token: offer.contextToken), expectedGeneration: owner.generation)
+        }
         try udp("delta1", captureUs: 1_020_000)
         if timed {
             XCTAssertEqual(frames, [40, 41, 42])
             XCTAssertEqual(decoders.last, udpDecoder)
             XCTAssertEqual(network.remoteVideoPresentationDeadline(sequence: 42, generation: udpDecoder, now: 0),
                            0.020, accuracy: 0.000001)
+            if let changedContext {
+                XCTAssertTrue(network.networkQueueForTesting.sync { resetSent })
+                let renewedToken: UInt64 = offer.contextToken == 1 ? 2 : 1
+                network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: renewedToken,
+                    desktopEpoch: 1, left: 0, top: 0, width: 8, height: 8), keyframe: false)
+                // Even a replay exercises the socket event authorization before SRTP rejects it.
+                try udp("idr6")
+                XCTAssertFalse(socket.closed)
+                network.sendRemoteInputReset(.init(reason: 1, token: renewedToken), expectedGeneration: owner.generation)
+                network.receiveRemoteMonitorContextForTesting(changedContext, keyframe: false)
+                XCTAssertTrue(socket.closed)
+                return
+            }
             try control(.fallback)
         } else {
             XCTAssertEqual(frames, [40, 41])

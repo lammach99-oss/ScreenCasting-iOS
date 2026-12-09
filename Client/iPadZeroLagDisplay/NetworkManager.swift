@@ -3196,7 +3196,6 @@ public class NetworkManager: ObservableObject {
             guard let self, self.remoteInputConnection, self.connectionGeneration == expectedGeneration,
                   self.wireAuthenticatedGeneration == expectedGeneration, self.remoteFeatures.accepted != 0,
                   self.remoteFeatures.context?.token == command.token, let payload = command.encode() else { return }
-            self.remoteUdpLane?.retire(.context)
             self.remoteFeatures.invalidateInput(); self.publishRemoteInputOnQueue()
             self.sendWireMessage(type: .remoteInputReset, payload: payload, sequence: 0)
         }
@@ -6966,11 +6965,14 @@ public class NetworkManager: ObservableObject {
         case .wakeRequest, .wakeReply:
             return
         case .remoteInputContext:
+            let previousVideoEpoch = remoteFeatures.videoDesktopEpoch
             let previousDesktopEpoch = remoteFeatures.context?.desktopEpoch
             guard remoteInputConnection, remoteFeatures.receiveContext(flags: header.flags, payload: payload) else {
                 handleStreamError("Invalid remote input context."); return
             }
-            remoteUdpLane?.retire(.context)
+            if !remoteUdpAuthorized || previousVideoEpoch != remoteFeatures.videoDesktopEpoch {
+                remoteUdpLane?.retire(.context)
+            }
             if remoteTimedVideoLatched, let previousDesktopEpoch, previousDesktopEpoch != remoteFeatures.context?.desktopEpoch {
                 recoverRemoteTimedVideoOnQueue()
             }
@@ -7032,7 +7034,7 @@ public class NetworkManager: ObservableObject {
     private var remoteUdpAuthorized: Bool {
         remoteUdpRequested && remoteInputConnection && activeTransportKind == .wifi &&
             remoteFeatures.accepted & RemoteFeatureNegotiation.realtimeVideo != 0 &&
-            remoteFeatures.context?.state == 1 && remoteFeatures.context?.desktop == 1 &&
+            remoteFeatures.videoDesktopEpoch != nil &&
             !remoteSecureDesktop.restrictsFeatures && (!remoteTimedVideoLatched || remoteUdpTimedNegotiated) &&
             remoteUdpAVCGeneration != connectionGeneration &&
             committedTransportGeneration == connectionGeneration && committedRealtimeMode == RealtimeTransportMode.legacyTLS &&
@@ -7045,7 +7047,7 @@ public class NetworkManager: ObservableObject {
               remoteFeatures.accepted & RemoteFeatureNegotiation.realtimeVideo != 0 else { return }
         guard payload.count == 128 else {
             if let lane = remoteUdpLane {
-                lane.control(payload, mayRetry: isForegroundActive && remoteUdpAuthorized && remoteUdpAttempts.mayRetry)
+                lane.control(payload, mayRetry: isForegroundActive && remoteUdpAuthorized && remoteUdpAttempts.mayRetry(after: lane))
                 monitorRemoteUdpOnQueue(lane, generation: generation)
             }
             return
@@ -7066,20 +7068,23 @@ public class NetworkManager: ObservableObject {
         default: return
         }
         guard remoteUdpAttempts.admit(payload, offer: offer, previous: remoteUdpLane) else { return }
-        let revision = remoteFeatures.revision
+        let videoEpoch = remoteFeatures.videoDesktopEpoch
+        let acceptedFeatures = remoteFeatures.accepted
+        let authorized = { [weak self] in
+            guard let self else { return false }
+            return self.connectionGeneration == generation && self.wireAuthenticatedGeneration == generation &&
+                self.remoteFeatures.accepted == acceptedFeatures && self.remoteFeatures.videoDesktopEpoch == videoEpoch &&
+                self.remoteUdpAuthorized
+        }
         let lane = RemoteUdpLane(offer: offer, peer: .hostPort(host: host, port: port), transport: socket,
-            requiresCaptureTime: remoteUdpTimedNegotiated, authorized: { [weak self] in
-                guard let self else { return false }
-                return self.connectionGeneration == generation && self.wireAuthenticatedGeneration == generation &&
-                    self.remoteFeatures.revision == revision && self.remoteUdpAuthorized
-            }, post: { [weak self] bytes in
+            requiresCaptureTime: remoteUdpTimedNegotiated, authorized: authorized, post: { [weak self] bytes in
                 guard let self, self.connectionGeneration == generation else { return false }
                 return self.postRemoteUdpOnQueue(bytes, generation: generation)
             }, deliver: { [weak self] unit in
                 guard let self, self.connectionGeneration == generation,
                       self.wireAuthenticatedGeneration == generation, self.committedTransportGeneration == generation,
                       self.remoteUdpLane?.state == .active else { return }
-                guard self.remoteFeatures.revision == revision, self.remoteUdpAuthorized else {
+                guard authorized() else {
                     self.remoteUdpLane?.retire(.context)
                     return
                 }

@@ -8,14 +8,106 @@ enum RemoteUdpSocketEvent {
     case failed, interfaceChanged
 }
 
+// One producer and one serial consumer. The lock protects queue bookkeeping only.
+final class RemoteUdpInbox<Element> {
+    private let lock = NSLock()
+    private var slots: [Element?]
+    private var head = 0, count = 0
+    private var scheduled = false, disposed = false
+    private var dropped = 0, peak = 0
+
+    init(capacity: Int) {
+        precondition(capacity > 0)
+        slots = Array(repeating: nil, count: capacity)
+    }
+
+    var rxDropped: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return dropped
+    }
+
+    var rxPeak: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return peak
+    }
+
+    // True transfers responsibility for scheduling the drain to the caller.
+    func append(_ element: Element) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !disposed else { return false }
+        guard count < slots.count else {
+            dropped += 1
+            return false
+        }
+        slots[(head + count) % slots.count] = element
+        count += 1
+        peak = max(peak, count)
+        guard !scheduled else { return false }
+        scheduled = true
+        return true
+    }
+
+    private func pop() -> Element? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard count > 0 else { return nil }
+        let element = slots[head]
+        slots[head] = nil
+        head = (head + 1) % slots.count
+        count -= 1
+        return element
+    }
+
+    func drain(_ deliver: (Element) -> Void) -> Bool {
+        lock.lock()
+        let batchSize = min(count, 128)
+        lock.unlock()
+        for _ in 0..<batchSize {
+            guard let element = pop() else { break }
+            deliver(element)
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        scheduled = count > 0
+        return scheduled
+    }
+
+    func dispose(resetCounters: Bool = true) {
+        lock.lock()
+        defer { lock.unlock() }
+        disposed = true
+        slots.removeAll()
+        count = 0
+        scheduled = false
+        if resetCounters {
+            dropped = 0
+            peak = 0
+        }
+    }
+}
+
 // Deliver events serially on the authenticated connection's queue.
 protocol RemoteUdpTransport: AnyObject {
+    var rxDropped: Int { get }
+    var rxPeak: Int { get }
     func start(peer: NWEndpoint, event: @escaping (RemoteUdpSocketEvent) -> Void)
     func send(_ data: Data)
     func close()
 }
 
+extension RemoteUdpTransport {
+    var rxDropped: Int { 0 }
+    var rxPeak: Int { 0 }
+}
+
 final class RemoteUdpSocket: RemoteUdpTransport {
+    private let inbox = RemoteUdpInbox<RemoteUdpSocketEvent>(capacity: 4096)
+    var rxDropped: Int { inbox.rxDropped }
+    var rxPeak: Int { inbox.rxPeak }
+
     private let io = DispatchQueue(label: "com.iPadCasting.remote-udp", qos: .userInitiated)
     private let callbacks: DispatchQueue
     private var primaryInterface: NWInterface?
@@ -81,8 +173,7 @@ final class RemoteUdpSocket: RemoteUdpTransport {
                 [.wifi, .wiredEthernet, .cellular].contains(interface.type) && path.usesInterfaceType(interface.type)
             } ?? path.availableInterfaces.first
             if let previous = self.primaryInterface, path.status != .satisfied || current != previous {
-                self.emit(.interfaceChanged)
-                self.dispose()
+                self.finish(.interfaceChanged)
             }
             self.primaryInterface = current
         }
@@ -97,17 +188,18 @@ final class RemoteUdpSocket: RemoteUdpTransport {
         source.receiveMessage { [weak self, weak source] data, _, _, error in
             guard let self, let source, self.connection === source else { return }
             guard error == nil else { self.fail(); return }
-            guard let data, data.count <= RemoteUdpProtocol.mtu, let event = self.event else {
-                self.read(source)
-                return
+            self.read(source)
+            if let data, data.count <= RemoteUdpProtocol.mtu, let event = self.event,
+               self.inbox.append(.datagram(data, source.endpoint)) {
+                self.scheduleDrain(event)
             }
-            // Bound queued work even while the session is draining video.
-            self.callbacks.async {
-                event(.datagram(data, source.endpoint))
-                self.io.async {
-                    if self.connection === source { self.read(source) }
-                }
-            }
+        }
+    }
+
+    private func scheduleDrain(_ event: @escaping (RemoteUdpSocketEvent) -> Void) {
+        callbacks.async { [weak self] in
+            guard let self else { return }
+            if self.inbox.drain(event) { self.scheduleDrain(event) }
         }
     }
 
@@ -120,9 +212,17 @@ final class RemoteUdpSocket: RemoteUdpTransport {
         }
     }
 
-    private func fail() { emit(.failed); dispose() }
+    private func fail() { finish(.failed) }
+
+    private func finish(_ reason: RemoteUdpSocketEvent) {
+        let notify = event
+        dispose()
+        if let notify { callbacks.async { notify(reason) } }
+    }
 
     private func dispose() {
+        // Keep the final counters available to the failure diagnostic until close.
+        inbox.dispose(resetCounters: false)
         event = nil
         monitor?.cancel()
         monitor = nil
@@ -132,7 +232,10 @@ final class RemoteUdpSocket: RemoteUdpTransport {
         connection = nil
     }
 
-    func close() { io.async { self.dispose() } }
+    func close() {
+        inbox.dispose()
+        io.async { self.dispose() }
+    }
 }
 
 // One attempt on the session's serial networkQueue. Only the TLS peer can unlock TCP epoch 3.
@@ -152,14 +255,39 @@ final class RemoteUdpLane {
     struct Attempts {
         private var keys = Set<Data>()
         private var lanes = Set<Data>()
-        var mayRetry: Bool { lanes.count < 3 }
+        private var countedLanes = 0
+        private var hostReoffers: [TimeInterval] = []
+        private let clock: () -> TimeInterval
+
+        init(clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+            self.clock = clock
+        }
+
+        private func hasHostSlot(after previous: RemoteUdpLane?, at now: TimeInterval) -> Bool {
+            guard previous?.endedByPeer == true else { return false }
+            guard hostReoffers.count == 6, let oldest = hostReoffers.first else { return true }
+            return now - oldest >= 60
+        }
+
+        func mayRetry(after previous: RemoteUdpLane) -> Bool {
+            countedLanes < 3 || hasHostSlot(after: previous, at: clock())
+        }
+
         mutating func admit(_ payload: Data, offer: RemoteUdpProtocol.Offer, previous: RemoteUdpLane?) -> Bool {
-            guard mayRetry, lanes.isEmpty || previous?.retryAccepted == true,
+            let now = clock()
+            let hostSlot = hasHostSlot(after: previous, at: now)
+            guard (hostSlot || countedLanes < 3), lanes.isEmpty || previous?.retryAccepted == true,
                   !lanes.contains(offer.laneID), payload.count == 128 else { return false }
             let d = Data(payload)
             let host = Data(SHA256.hash(data: d[64..<80]))
             let viewer = Data(SHA256.hash(data: d[92..<108]))
             guard !keys.contains(host), !keys.contains(viewer) else { return false }
+            if hostSlot {
+                hostReoffers.removeAll { now - $0 >= 60 }
+                hostReoffers.append(now)
+            } else {
+                countedLanes += 1
+            }
             keys.insert(host)
             keys.insert(viewer)
             lanes.insert(offer.laneID)
@@ -181,6 +309,7 @@ final class RemoteUdpLane {
     private var proof = false, prepare = false, accepted = false, windows = false
     private(set) var state: State = .probing
     private(set) var retryAccepted = false
+    private var endedByPeer = false
     private var retryEligible = false, retryScheduled = false, peerFallback = false
     private var deadline: TimeInterval = 0
     private var seen: UInt32 = 0, windowID: UInt32 = 0
@@ -274,6 +403,7 @@ final class RemoteUdpLane {
             abort(.peer, notify: false)
         case .fallback:
             if state != .tcpLocked && state != .waitingForIDR {
+                if state != .aborted && state != .fallbackPending { endedByPeer = true }
                 fallback(.peer)
                 peerFallback = true
                 retryEligible = true
@@ -472,7 +602,8 @@ final class RemoteUdpLane {
     var diagnostic: String {
         ConnectionJournal.udpCounters(packets: receiver?.received ?? 0, lost: receiver?.lost ?? 0,
             late: receiver?.late ?? 0, reordered: receiver?.reordered ?? 0, idrRequests: idrRequests) +
-            " repaired=\(receiver?.repaired ?? 0) nack_sent=\(nacksSent) dup=\(replays + (receiver?.duplicates ?? 0))"
+            " repaired=\(receiver?.repaired ?? 0) nack_sent=\(nacksSent) dup=\(replays + (receiver?.duplicates ?? 0))" +
+            " rx_drop=\(transport.rxDropped) rx_peak=\(transport.rxPeak)"
     }
 
     private func note(_ state: JournalState, _ reason: Reason) { report(state, reason, diagnostic) }
