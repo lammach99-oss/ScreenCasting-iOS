@@ -585,35 +585,14 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
             RootGeometryObserver(owner: self)
         }
         .modifier(SessionLifecycle(owner: self))
-        .modifier(IdleSessionOverlay(network: networkManager,
-            active: scenePhase == .active,
-            picture: showsSelectedSurface && presentedGeneration == networkManager.remoteKeyboardGeneration,
-            disconnect: {
-                isSessionPanelOpen = false
-                isSettingsPresented = false
-                isTransferPresented = false
-                remoteInput.suspend(reason: 1)
-                networkManager.stop()
-            }))
+        .modifier(idleOverlay)
         .animation(.easeInOut(duration: 0.3), value: streamManager.isConnected)
         // PIN entry overlay: shown when awaiting PIN or after auth failure
         .overlay {
             AuthenticationOverlay(owner: self)
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: isPINPhase)
-        .onChange(of: networkManager.connectionState) { _, newState in
-            if newState == .awaitingPIN, enteredPIN.count == 4 {
-                networkManager.sendAuthPIN(enteredPIN)
-            }
-            if newState == .streaming {
-                enteredPIN = ""
-                if networkManager.role == .primary {
-                    remoteControlMode = networkManager.isRemoteControlSession
-                }
-            }
-            if newState != .streaming { presentedGeneration = nil }
-            updateWifiBrowsing(for: newState)
-        }
+        .onChange(of: networkManager.connectionState) { _, newState in connectionStateChanged(newState) }
         .onChange(of: discoveryManager.discoveredHosts) { _, hosts in
             networkManager.updateDiscoveredWifiEndpoints(hosts.map(\.endpoint))
         }
@@ -850,6 +829,43 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
         guard (!on || focus == nil), on != isWifiBrowsing else { return }
         isWifiBrowsing = on
         if on { discoveryManager.startBrowsing() } else { discoveryManager.stopBrowsing() }
+    }
+
+    /// Idle auto-disconnect: armed only while the scene is active; a rendered picture of the
+    /// current connection keeps the device awake.
+    private var idleOverlay: IdleSessionOverlay {
+        IdleSessionOverlay(network: networkManager,
+            active: scenePhase == .active,
+            picture: showsSelectedSurface && presentedGeneration == networkManager.remoteKeyboardGeneration,
+            disconnect: {
+                isSessionPanelOpen = false
+                isSettingsPresented = false
+                isTransferPresented = false
+                remoteInput.suspend(reason: 1)
+                networkManager.stop()
+            })
+    }
+
+    private func connectionStateChanged(_ newState: ConnectionState) {
+        if newState == .awaitingPIN, enteredPIN.count == 4 {
+            networkManager.sendAuthPIN(enteredPIN)
+        }
+        if newState == .streaming {
+            enteredPIN = ""
+            if networkManager.role == .primary {
+                remoteControlMode = networkManager.isRemoteControlSession
+            }
+        }
+        if newState != .streaming { presentedGeneration = nil }
+        updateWifiBrowsing(for: newState)
+    }
+
+    /// Records that a picture of `generation` reached the screen (idle keep-awake evidence).
+    private func framePresented(_ generation: UInt64) {
+        streamManager.registerFrameRendered()
+        if presentedGeneration != generation && generation == networkManager.remoteKeyboardGeneration {
+            presentedGeneration = generation
+        }
     }
 
     /// Wi-Fi discovery pauses only while the iPad waits for, or runs, a USB-C session.
@@ -1462,12 +1478,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                             focus.performInput(ticket) { $0.sendTextCommit(text) }
                         } else { owner.networkManager.sendTextCommit(text) }
                     },
-                    onFrameRendered: {
-                        owner.streamManager.registerFrameRendered()
-                        if owner.presentedGeneration != generation && generation == owner.networkManager.remoteKeyboardGeneration {
-                            owner.presentedGeneration = generation
-                        }
-                    },
+                    onFrameRendered: { owner.framePresented(generation) },
                     onContentViewportChanged: { viewport in
                         owner.renderedContentViewport = viewport
                     },
