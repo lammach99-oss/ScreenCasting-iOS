@@ -217,6 +217,33 @@ final class USBControlTLSIntegrationTests: XCTestCase {
         try await assertWifiRollback(session, host: wifi)
     }
 
+    @MainActor func testWrongWifiCertificateKeepsAuthenticatedUSB() async throws {
+        let session = try Session(tlsSeen: true)
+        defer { session.stop() }
+        let manager = session.manager
+        let usbPort = try await start(session)
+        let incumbent = dial(usbPort, tls: true)
+        defer { incumbent.cancel() }
+        try await authenticate(incumbent, session: session, tls: true)
+        try await advertiseConnectionControl(incumbent)
+        try await expectOptIn(incumbent)
+        try await send(incumbent, .connectionState, ConnectionSwitchStateTests.snapshot(route: .usb).encode())
+        try await waitUntil { manager.connectionSwitchState.actualRoute == .usb }
+
+        // An otherwise reachable TLS server with another leaf must leave USB usable.
+        let impostor = try WifiHost(identity: LoopbackIdentities.device.get())
+        defer { impostor.stop() }
+        manager.seedRouteEndpointForTesting(port: try await startWifiListener(impostor))
+        let generation = manager.usbSessionSnapshot().generation
+        manager.releaseMirrorControl()
+        manager.requestConnectionRoute(.wifi)
+        try await waitUntil { manager.connectionSwitchState.phase == .declined }
+        XCTAssertEqual(manager.connectionSwitchState.actualRoute, .usb)
+        XCTAssertEqual(manager.usbSessionSnapshot().generation, generation)
+        XCTAssertFalse(manager.connectionSwitchState.inputBlocked)
+        XCTAssertEqual(manager.connectionSwitchState.issue, .wrongDevice)
+    }
+
     @MainActor func testUsbRollbackAfterWifiFailureReauthenticatesOverTls() async throws {
         let session = try Session(tlsSeen: true)
         defer { session.stop() }
@@ -244,7 +271,7 @@ final class USBControlTLSIntegrationTests: XCTestCase {
         try await waitUntil { manager.connectionSwitchState.pending?.accepted == true }
         incumbent.cancel()
 
-        let failedWifi = try await wifiPeer(wifi, index: 0)
+        let failedWifi = try await wifiPeer(wifi, index: 1)
         failedWifi.cancel()
         try await waitUntil { manager.connectionSwitchState.pending?.rollbackRoute == .usb }
         let transaction = try XCTUnwrap(manager.connectionSwitchState.pending?.request)
@@ -464,6 +491,19 @@ final class USBControlTLSIntegrationTests: XCTestCase {
             manager.stopForTesting()
             defaults.removePersistentDomain(forName: suite)
         }
+    }
+
+    // The rollback integration harness uses the same TLS leaf and USB proof secrets.
+    static func rollbackPeer() throws -> (listener: NWListener, credential: TrustedHostCredential) {
+        let identity = try LoopbackIdentities.peer.get()
+        var certificate: SecCertificate?
+        XCTAssertEqual(SecIdentityCopyCertificate(identity, &certificate), errSecSuccess)
+        let data = SecCertificateCopyData(try XCTUnwrap(certificate)) as Data
+        let fingerprint = SHA256.hash(data: data).map { String(format: "%02X", $0) }.joined(separator: ":")
+        let fixture = ConnectionControlProtocolTests.usbCredential
+        return (try WifiHost(identity: identity).listener,
+                TrustedHostCredential(fingerprint: fingerprint, hostID: fixture.hostID, deviceID: fixture.deviceID,
+                                      secret: fixture.secret, sessionID: fixture.sessionID))
     }
 
     private final class WifiHost {

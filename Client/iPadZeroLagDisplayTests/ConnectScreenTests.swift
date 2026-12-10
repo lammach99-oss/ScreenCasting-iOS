@@ -1,3 +1,4 @@
+import dnssd
 import Combine
 import XCTest
 import Network
@@ -39,6 +40,23 @@ final class DiscoveryLifecycleTests: XCTestCase {
         }
 
         func cancel() { cancelled = true }
+    }
+
+    @MainActor func testCastingDenialAndFailureCanBeRetried() async {
+        let browser = Browser()
+        let manager = DiscoveryManager(makeBrowser: { browser })
+        manager.startBrowsing()
+        browser.state?(.waiting(.dns(DNSServiceErrorType(kDNSServiceErr_PolicyDenied))))
+        await drainMainQueue()
+        XCTAssertEqual(manager.status, .denied)
+        manager.startBrowsing()
+        browser.state?(.failed(.posix(.ECANCELED)))
+        await drainMainQueue()
+        XCTAssertEqual(manager.status, .failed)
+        XCTAssertFalse(manager.isBrowsing)
+        manager.startBrowsing()
+        XCTAssertTrue(manager.isBrowsing)
+        XCTAssertEqual(manager.status, .browsing)
     }
 
     @MainActor func testStopClearsPublishedRowsAndCancelsBrowser() async throws {
@@ -150,12 +168,12 @@ final class ConnectScreenTests: XCTestCase {
         XCTAssertNil(DashboardTab.remoteControl.usbRecommendation(state))
     }
 
-    func testReconnectTransportUsesOnlyTailnetIPv4AndDNS() {
-        for host in ["100.64.0.0", "100.127.255.255", "Desk.Office.TS.NET."] {
+    func testReconnectTransportClassifiesTailnetIPv4IPv6AndDNS() {
+        for host in ["100.64.0.0", "100.127.255.255", "Desk.Office.TS.NET.", "fd7a:115c:a1e0::1"] {
             XCTAssertEqual(DashboardTab.reconnectTransport(host: host), "Tailscale", host)
         }
         for host in ["100.63.255.255", "100.128.0.0", "192.168.1.1", "pc", "pc.local",
-                     "ts.net", "pc.ts.net.example", "fd7a:115c:a1e0::1", ""] {
+                     "ts.net", "pc.ts.net.example", "2001:db8::1", ""] {
             XCTAssertEqual(DashboardTab.reconnectTransport(host: host), "Wi-Fi", host)
         }
     }

@@ -300,6 +300,49 @@ final class PairingReconnectRegressionTests: XCTestCase {
         XCTAssertEqual(WifiReconnectTargetStore.load(defaults: defaults)?.endpoint, manual)
     }
 
+    func testCastingReconnectRanksAllSameIdentityRoutesForEverySavedAddressKind() throws {
+        let dns = NWEndpoint.hostPort(host: "fixture.ts.net", port: 27015)
+        let tail = NWEndpoint.hostPort(host: RemoteHostAddress.networkHost("100.64.0.0"), port: 27015)
+        let lan = NWEndpoint.hostPort(host: .ipv4(.loopback), port: 27015)
+        let ipv6 = NWEndpoint.hostPort(host: RemoteHostAddress.networkHost("2001:db8::1"), port: 27015)
+        let bonjour = service("Fixture")
+        let expected = [bonjour, lan, ipv6, dns, tail]
+        for saved in expected {
+            let suite = UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let fixture = Fixture(defaults: defaults)
+            for endpoint in expected { fixture.pair(endpoint, identity: 1) }
+            let credential = fixture.pair(.hostPort(host: .ipv4(.loopback), port: 27020), identity: 1)
+            fixture.pair(service("Other"), identity: 2)
+            try fixture.saveTarget(saved)
+            fixture.network.updateDiscoveredWifiEndpoints([service("Other"), bonjour])
+            var attempts: [NWEndpoint] = []
+            fixture.network.reconnectRouteForTesting = { endpoint, fingerprint in
+                XCTAssertEqual(fingerprint, credential.fingerprint)
+                attempts.append(endpoint)
+            }
+            for _ in expected { fixture.network.reconnectLastPC() }
+            fixture.network.networkQueueForTesting.sync {}
+            XCTAssertEqual(attempts.first, bonjour)
+            XCTAssertEqual(Set(attempts.dropFirst().prefix(2)), Set([lan, ipv6]))
+            XCTAssertEqual(Set(attempts.suffix(2)), Set([dns, tail]))
+        }
+    }
+
+    func testUnauthenticatedManualDialPreservesSavedCastingEndpoint() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let fixture = Fixture(defaults: defaults)
+        let good = NWEndpoint.hostPort(host: .ipv4(.loopback), port: 27015)
+        try fixture.saveTarget(good)
+        fixture.network.dialForTesting = { _, _ in }
+        fixture.network.connect(to: "192.0.2.9")
+        fixture.network.networkQueueForTesting.sync {}
+        XCTAssertEqual(WifiReconnectTargetStore.load(defaults: defaults)?.endpoint, good)
+    }
+
     func testRemoteReconnectPrefersKnownDNSAliasWithoutChangingThePort() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -462,9 +505,12 @@ final class AuthenticationStageRegressionTests: XCTestCase {
             network.stopForTesting()
         }
     }
-    func testConfirmedPINFlowPersistsOnlyItsOwnCredentialAndOfflineForgetDeletesIt() {
-        let network = NetworkManager(), credentials = MemoryBacking(), pins = MemoryBacking()
-        let endpoint = NWEndpoint.service(name: "fixture", type: "_fixture._tcp", domain: "local", interface: nil)
+    func testConfirmedPINFlowPersistsOnlyItsOwnCredentialAndOfflineForgetDeletesIt() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let network = NetworkManager(userDefaults: defaults), credentials = MemoryBacking(), pins = MemoryBacking()
+        let endpoint = NWEndpoint.service(name: "fixture", type: "_screencasting._tcp", domain: "local.", interface: nil)
         network.controlSendForAudioTesting = { _, done in done(nil) }
         _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS)
         network.beginTransferWriterForTesting()
@@ -475,6 +521,7 @@ final class AuthenticationStageRegressionTests: XCTestCase {
         // Negotiation prevents media/audio commit in this authentication-only test.
         network.reconnectAttemptForTesting = 3
         network.receiveIdentityWireForTesting(type: .authResult, payload: Data([1]), flags: WireProtocol.realtimeNegotiationSupportedFlag)
+        XCTAssertEqual(WifiReconnectTargetStore.load(defaults: defaults)?.endpoint, endpoint)
         XCTAssertEqual(network.reconnectAttemptForTesting, 3, "Casting authentication does not prove recovery from a cutover failure")
         let payload = Data(repeating: 1, count: 16) + network.authenticationDeviceIDForTesting +
             Data(repeating: 2, count: 16) + Data(repeating: 3, count: 32)
@@ -1085,7 +1132,7 @@ final class WifiTransportNegotiationTests: XCTestCase {
         let token = try XCTUnwrap(gate.acceptProbe(sessionID: sessionID))
         XCTAssertFalse(
             gate.legacyFallbackAllowed,
-            "probe near 750 ms left the legacy timer eligible")
+            "late probe left the legacy timer eligible")
         XCTAssertTrue(gate.timeout(sessionID: sessionID, token: token))
         XCTAssertFalse(
             gate.commit(sessionID: sessionID),
@@ -1107,7 +1154,81 @@ final class WifiTransportNegotiationTests: XCTestCase {
             "commit did not cancel its post-probe deadline")
     }
 
+    #if targetEnvironment(simulator)
+    func testOnlyPendingAuthenticatedPeerReceivesIdenticalProbeAcknowledgements() throws {
+        let queue = DispatchQueue(label: "wifi.probe.retry")
+        var authenticated = 0
+        let receiver = WifiMediaReceiver(networkQueue: queue, decoder: { _, _, _, _ in },
+            audioConsumer: { _, _, _, _ in }, onProbeAuthenticated: { _, _ in authenticated += 1 },
+            onCommittedFailure: { _, _ in XCTFail("unexpected committed failure") })
+        let session = try XCTUnwrap(SessionID(hex: "00112233445566778899aabbccddeeff"))
+        let other = try XCTUnwrap(SessionID(hex: "10112233445566778899aabbccddeeff"))
+        let peer = NWConnection(host: .ipv4(.loopback), port: 27016, using: .udp)
+        let stranger = NWConnection(host: .ipv4(.loopback), port: 27016, using: .udp)
+        let offer = TransportOffer(version: 1, mode: RealtimeTransportMode.wifiRTP,
+            videoCodec: VideoCodecCapabilities.hevc, audioCodec: AudioCodecCapabilities.none,
+            mtu: 1200, feedbackIntervalMs: 50, hostUDPPort: 27016, sessionID: session,
+            mediaKey: Data(repeating: 1, count: 16), mediaSalt: Data(repeating: 2, count: 12),
+            feedbackKey: Data(repeating: 3, count: 16), feedbackSalt: Data(repeating: 4, count: 12),
+            usbBindingSecret: Data(repeating: 5, count: 32))
+        let ssrc = WifiMediaContract.probeRequestSsrc(session)
+        let host = try SrtpSession(key: offer.feedbackKey, salt: offer.feedbackSalt, ssrc: ssrc)
+        func probe(_ embeddedSession: SessionID, sequence: UInt16) throws -> Data {
+            var packet = Data(count: 48)
+            packet[0] = 0x80
+            packet[1] = 126
+            packet.storeLittleEndian(sequence.bigEndian, at: 2)
+            packet.storeLittleEndian(ssrc.bigEndian, at: 8)
+            packet.replaceSubrange(12..<16, with: Data("SCPR".utf8))
+            embeddedSession.write(to: &packet, at: 16)
+            let length = try host.protectRtp(&packet, plaintextLength: 32)
+            return Data(packet.prefix(length))
+        }
+        let wrongSession = try probe(other, sequence: 0)
+        let request = try probe(session, sequence: 1)
+        try queue.sync {
+            defer { receiver.cancel() }
+            receiver.registerProbeCandidateForTesting(stranger, generation: 7)
+            XCTAssertTrue(receiver.configure(offer: offer, generation: 7))
+            var replies: [Data] = []
+            receiver.probeAckSinkForTesting = { replies.append($0) }
+            receiver.consumeForTesting(wrongSession, on: stranger, generation: 7)
+            XCTAssertTrue(replies.isEmpty)
+            receiver.registerProbeCandidateForTesting(peer, generation: 7)
+            receiver.consumeForTesting(request, on: peer, generation: 7, arrivalTime: 10)
+            let first = try XCTUnwrap(replies.first)
+            var damaged = request
+            damaged[47] ^= 1
+            receiver.consumeForTesting(damaged, on: peer, generation: 7, arrivalTime: 10.1)
+            receiver.consumeForTesting(request, on: stranger, generation: 7, arrivalTime: 10.1)
+            receiver.consumeForTesting(request, on: peer, generation: 6, arrivalTime: 10.1)
+            for arrival in [10.2, 10.8, 11.5] {
+                receiver.consumeForTesting(request, on: peer, generation: 7, arrivalTime: arrival)
+            }
+            XCTAssertEqual(replies, [first, first, first, first])
+            XCTAssertEqual(authenticated, 1)
+            let ack = try SrtpSession(key: offer.feedbackKey, salt: offer.feedbackSalt,
+                                      ssrc: WifiMediaContract.probeAcknowledgementSsrc(session))
+            var plain = first
+            XCTAssertEqual(try ack.unprotectRtp(&plain, protectedLength: first.count), 32)
+            XCTAssertEqual(plain.subdata(in: 12..<16), Data("SCPA".utf8))
+            XCTAssertEqual(SessionID(bytes: plain.subdata(in: 16..<32)), session)
+            XCTAssertEqual(receiver.securityDropCounters.replay, 0)
+            receiver.consumeForTesting(request, on: peer, generation: 7, arrivalTime: 11.501)
+            XCTAssertEqual(replies.count, 4)
+            receiver.activate(generation: 7)
+            receiver.consumeForTesting(request, on: peer, generation: 7)
+            XCTAssertEqual(replies.count, 4)
+            XCTAssertEqual(receiver.securityDropCounters.replay, 1)
+            XCTAssertEqual(authenticated, 1)
+        }
+    }
+
+    #endif
+
     func testAckLossLeavesTimeForHostLegacyCommit() throws {
+        XCTAssertEqual(WifiTransportTiming.hostProbeTimeoutMs, 1_500)
+        XCTAssertGreaterThan(WifiTransportTiming.clientProbeTimeoutMs, 1_500)
         XCTAssertGreaterThan(
             WifiTransportTiming.clientPostProbeCommitTimeoutMs,
             WifiTransportTiming.hostProbeTimeoutMs)
@@ -2412,6 +2533,37 @@ final class ClientStreamSettingsPreferenceTests: XCTestCase {
             await drain(network)
         }
         XCTAssertEqual(network.networkQueueForTesting.sync { writes.filter { $0[5] == WireMessageType.settingsUpdate.rawValue }.count }, 1)
+    }
+
+    func testUntouchedTailnetPreferenceKeepsHostStartupBitrate() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let network = NetworkManager(userDefaults: defaults)
+        var updates: [UInt32] = []
+        network.controlSendForAudioTesting = { data, done in
+            if data.count == 40, data[5] == WireMessageType.settingsUpdate.rawValue,
+               let update = TrustedSettingsState.decode(Data(data.dropFirst(16))) {
+                updates.append(update.bitrateBps)
+            }
+            done(nil)
+        }
+        network.realtimeAudioPlaybackForTesting = { _ in }
+        let peer = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS)
+        defer { network.stopForTesting() }
+        network.seedRouteEndpointForTesting(host: "fixture.ts.net")
+        network.beginTransferWriterForTesting()
+        var payload = Data(count: 24)
+        payload[0] = 1
+        payload[1] = 1
+        payload.storeLittleEndian(UInt64(1), at: 8)
+        payload.storeLittleEndian(UInt32(8_000_000), at: 16)
+        network.receiveCaptureTargetWireForTesting(type: .settingsState, payload: payload,
+            generation: peer.generation, connection: peer.connection)
+        await drain(network)
+        XCTAssertEqual(network.effectiveBitrateMbps, 8)
+        XCTAssertEqual(network.networkQueueForTesting.sync { updates }, [],
+                       "Automatic Settings Update bitrates sent after the host reported 8 Mbps")
     }
 
     func testCastingStillAutomaticallyReconcilesAudioAndAutoAndPreservesExactReadback() async throws {

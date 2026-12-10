@@ -101,7 +101,7 @@ struct RemoteHostAddress: Equatable {
             let tailnetPrefix: [UInt8] = [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0]
             return IPv6Address(host)?.rawValue.starts(with: tailnetPrefix) == true
         case .dnsName:
-            return host.hasSuffix(".ts.net") || (!host.contains(".") && host != "localhost")
+            return host.hasSuffix(".ts.net")
         }
     }
 }

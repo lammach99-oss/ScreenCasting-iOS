@@ -34,9 +34,10 @@ enum WifiNetworkErrorPolicy {
 }
 
 enum WifiTransportTiming {
-    static let hostProbeTimeoutMs = 750
+    static let hostProbeTimeoutMs = 1_500
     static let controlDeliveryMarginMs = 500
-    static let clientPostProbeCommitTimeoutMs = 1_500
+    static let clientProbeTimeoutMs = hostProbeTimeoutMs + controlDeliveryMarginMs
+    static let clientPostProbeCommitTimeoutMs = clientProbeTimeoutMs + controlDeliveryMarginMs
     static let clientFallbackCommitTimeoutMs = 1_500
 }
 
@@ -957,6 +958,7 @@ final class WifiMediaReceiver {
     private var sessionID: SessionID?
     private var probeRequestSrtp: SrtpSession?
     private var probeAcknowledgementSrtp: SrtpSession?
+    private var cachedProbe: (request: Data, acknowledgement: Data, expiresAt: TimeInterval)?
     private var feedbackSrtp: SrtpSession?
     private var mediaSrtp: SrtpSession?
     private var audioSrtp: SrtpSession?
@@ -1167,6 +1169,7 @@ final class WifiMediaReceiver {
                 ssrc: WifiMediaContract.feedbackSsrc(offer.sessionID))
             sessionID = offer.sessionID
             expectedHostPort = offer.hostUDPPort
+            cachedProbe = nil
             probeRequestSrtp = request
             probeAcknowledgementSrtp = acknowledgement
             feedbackSrtp = feedback
@@ -1289,6 +1292,19 @@ final class WifiMediaReceiver {
     }
 
     #if targetEnvironment(simulator)
+    var probeAckSinkForTesting: ((Data) -> Void)?
+
+    func registerProbeCandidateForTesting(_ connection: NWConnection, generation: UInt64) {
+        listenerGeneration = generation
+        let source = ObjectIdentifier(connection)
+        if candidateGate.register(source).accepted { provisionalConnections[source] = connection }
+    }
+
+    func consumeForTesting(_ datagram: Data, on connection: NWConnection, generation: UInt64,
+                           arrivalTime: TimeInterval = CACurrentMediaTime()) {
+        consume(datagram, on: connection, generation: generation, arrivalTime: arrivalTime)
+    }
+
     func installMediaProcessorForTesting(generation: UInt64, initialSequence: UInt16) {
         dispatchPrecondition(condition: .onQueue(networkQueue))
         activeGeneration = generation
@@ -1306,6 +1322,7 @@ final class WifiMediaReceiver {
     func activate(generation: UInt64) {
         dispatchPrecondition(condition: .onQueue(networkQueue))
         guard listenerGeneration == generation, endpointCommitted else { return }
+        cachedProbe = nil
         activeGeneration = generation
         if let sessionID {
             inputWriter.begin(
@@ -1450,6 +1467,7 @@ final class WifiMediaReceiver {
         activeGeneration = nil
         preservedSessionRecoveryGeneration = nil
         sessionID = nil
+        cachedProbe = nil
         probeRequestSrtp = nil
         probeAcknowledgementSrtp = nil
         feedbackSrtp = nil
@@ -1620,10 +1638,12 @@ final class WifiMediaReceiver {
     private func consume(
         _ datagram: Data,
         on connection: NWConnection,
-        generation: UInt64
+        generation: UInt64,
+        arrivalTime: TimeInterval = CACurrentMediaTime()
     ) {
         dispatchPrecondition(condition: .onQueue(networkQueue))
         let source = ObjectIdentifier(connection)
+        guard listenerGeneration == generation else { return }
         if provisionalConnections[source] === connection {
             var packet = datagram
             guard let probeRequestSrtp,
@@ -1668,15 +1688,25 @@ final class WifiMediaReceiver {
                    replacedConnection !== connection {
                     replacedConnection.cancel()
                 }
+                let reply = Data(acknowledgement.prefix(protectedLength))
+                if activeGeneration == nil {
+                    let expiresAt = arrivalTime + TimeInterval(WifiTransportTiming.hostProbeTimeoutMs) / 1_000
+                    cachedProbe = (datagram, reply, expiresAt)
+                }
                 onProbeAuthenticated(generation, sessionID)
-                connection.send(
-                    content: Data(acknowledgement.prefix(protectedLength)),
-                    completion: .contentProcessed { _ in })
+                sendProbeAcknowledgement(reply, on: connection)
             } catch {
                 securityDropCounters.recordCryptoFailure(error)
                 rejectProvisional(connection)
                 return
             }
+            return
+        }
+        // Only the selected peer can repeat its authenticated ciphertext before commit.
+        // Reusing the protected SCPA also preserves the SRTP sender packet index.
+        if self.connection === connection, let cachedProbe,
+           arrivalTime <= cachedProbe.expiresAt, cachedProbe.request == datagram {
+            sendProbeAcknowledgement(cachedProbe.acknowledgement, on: connection)
             return
         }
         guard activeGeneration == generation else { return }
@@ -1694,7 +1724,14 @@ final class WifiMediaReceiver {
             consumeAudio(datagram, generation: generation, sessionID: sessionID)
             return
         }
-        consumeMediaDatagram(datagram, arrivalTime: CACurrentMediaTime())
+        consumeMediaDatagram(datagram, arrivalTime: arrivalTime)
+    }
+
+    private func sendProbeAcknowledgement(_ acknowledgement: Data, on connection: NWConnection) {
+        #if targetEnvironment(simulator)
+        if let probeAckSinkForTesting { probeAckSinkForTesting(acknowledgement); return }
+        #endif
+        connection.send(content: acknowledgement, completion: .contentProcessed { _ in })
     }
 
     private func consumeMediaDatagram(_ packet: Data, arrivalTime: TimeInterval) {

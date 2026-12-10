@@ -534,9 +534,8 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
     @State private var copiedIP = false
     /// The current attempt is USB-C, so the status line never borrows the last Wi-Fi PC.
     @State private var usbChosen = false
-    @State private var isWifiBrowsing = false
     @State private var discoveryTimedOut = false
-    private var waitingForWifiPCs: Bool { isWifiBrowsing && discoveryManager.discoveredHosts.isEmpty }
+    private var waitingForWifiPCs: Bool { discoveryManager.isBrowsing && discoveryManager.discoveredHosts.isEmpty }
     @Environment(\.dynamicTypeSize) private var typeSize
     /// The last Wi-Fi PC by name or typed address; Reconnect uses the matching saved target.
     @AppStorage("ScreenCasting.client.lastWifiHostLabel") private var lastWifiHostLabel = ""
@@ -586,6 +585,24 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
         }
         .modifier(SessionLifecycle(owner: self))
         .modifier(idleOverlay)
+        .overlay {
+            if networkManager.connectionState == .streaming, !networkManager.isRemoteControlSession,
+               networkManager.effectiveDisplayState == nil, let message = networkManager.displayConfigurationFailureMessage {
+                VStack(spacing: 16) {
+                    Text(message).font(.headline).multilineTextAlignment(.center)
+                    HStack {
+                        Button("Disconnect") { networkManager.stop() }
+                        Button("Retry") { networkManager.retryInitialDisplayConfiguration() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                }
+                .padding()
+                .background(Color.inkSurface, in: RoundedRectangle(cornerRadius: 14))
+                .foregroundStyle(Color.inkText)
+                .padding()
+            }
+        }
         .animation(.easeInOut(duration: 0.3), value: streamManager.isConnected)
         // PIN entry overlay: shown when awaiting PIN or after auth failure
         .overlay {
@@ -821,13 +838,12 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                                    discoveredCount: discoveryManager.discoveredHosts.count,
                                    reconnectAttempt: networkManager.autoReconnectAttempt, usb: usbChosen,
                                    savedTarget: WifiReconnectTargetStore.load(), available: networkManager.hasReconnectTarget,
-                                   tailnetTarget: RemoteHostAddress.parse(hostLabel)?.isTailnet ?? false,
+                                   tailnetTarget: networkManager.dialedTailnet,
                                    discoveryTimedOut: discoveryTimedOut)
     }
 
     private func setWifiBrowsing(_ on: Bool) {
-        guard (!on || focus == nil), on != isWifiBrowsing else { return }
-        isWifiBrowsing = on
+        guard (!on || focus == nil), on != discoveryManager.isBrowsing else { return }
         if on { discoveryManager.startBrowsing() } else { discoveryManager.stopBrowsing() }
     }
 
@@ -912,13 +928,13 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
     private var lastWifiName: String { lastWifiHostLabel.isEmpty ? "your PC" : lastWifiHostLabel }
 
     private var reconnectTargetHost: String {
-        if let host = WifiReconnectTargetStore.load()?.host, !host.isEmpty { return host }
-        return lastWifiHostLabel
+        let target = WifiReconnectTargetStore.load()
+        return target?.host ?? target?.serviceName ?? lastWifiHostLabel
     }
 
     private var reconnectDisplay: DashboardPCDisplay {
         let host = reconnectTargetHost
-        let fallback = lastWifiHostLabel.isEmpty ? (host.isEmpty ? "your PC" : host) : lastWifiHostLabel
+        let fallback = host.isEmpty ? "your PC" : host
         guard !host.isEmpty else {
             return DashboardPCDisplay(title: fallback, addressSubtitle: nil, pin: nil)
         }
@@ -976,11 +992,11 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
     private var reconnectButton: some View {
         let display = reconnectDisplay
         let targetHost = reconnectTargetHost
-        let transport = DashboardTab.reconnectTransport(host: targetHost)
+        let transport = WifiReconnectTargetStore.load()?.kind == .service ? "Wi-Fi" : DashboardTab.reconnectTransport(host: targetHost)
         return Button {
             usbChosen = false
             enteredPIN = ""
-            lastHostLabel = lastWifiHostLabel
+            lastHostLabel = targetHost
             networkManager.reconnectLastPC()
         } label: {
             HStack(spacing: 12) {
@@ -1418,7 +1434,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                                                                     usb: owner.usbChosen),
                         isOpen: owner.$isSessionPanelOpen,
                         remoteInput: owner.remoteInput,
-                        tailnetTarget: RemoteHostAddress.parse(owner.hostIP.isEmpty ? owner.lastWifiHostLabel : owner.hostIP)?.isTailnet ?? false,
+                        tailnetTarget: owner.networkManager.dialedTailnet,
                         performance: owner.isHudVisible ? SessionPerformanceReadout(fps: Double(owner.streamManager.currentFPS),
                             frameReceiveMs: Double(owner.streamManager.frameReceiveMs), videoRxMbps: owner.networkManager.hudTelemetry.videoRxMbps) : nil,
                         onPillHeightChange: { owner.sessionPillHeight = $0 },
@@ -1775,7 +1791,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
 
     @MainActor private struct TailnetCastingPCs: View {
         let owner: SessionScreen
-        @StateObject private var presence = HostPresenceMonitor()
+        @StateObject private var presence = HostPresenceMonitor(port: 27015)
         @State private var paired: [String] = []
 
         var body: some View {
@@ -1884,7 +1900,15 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
             let hosts = owner.discoveryManager.discoveredHosts
             return VStack(alignment: .leading, spacing: 8) {
                 Text("PCs on this Wi-Fi").font(.footnote).foregroundStyle(Color.inkSecondary)
-                if hosts.isEmpty {
+                if owner.discoveryManager.status == .denied {
+                    Text("Allow Local Network access in Settings to find PCs on this Wi-Fi.")
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        Link("Open Settings", destination: url).buttonStyle(.bordered)
+                    }
+                } else if owner.discoveryManager.status == .failed {
+                    Text("Could not search for PCs on this Wi-Fi.")
+                    Button("Retry") { owner.setWifiBrowsing(true) }.buttonStyle(.bordered)
+                } else if hosts.isEmpty {
                     Text("None found yet. Open ScreenCasting on the PC and make sure both are on the same Wi-Fi.")
                         .font(.footnote)
                         .foregroundStyle(Color.inkSecondary)
@@ -1898,6 +1922,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                             Button {
                                 owner.usbChosen = false
                                 owner.enteredPIN = ""
+                                owner.hostIP = ""
                                 owner.lastHostLabel = host.name
                                 owner.lastWifiHostLabel = host.name
                                 owner.networkManager.connect(to: host.endpoint)

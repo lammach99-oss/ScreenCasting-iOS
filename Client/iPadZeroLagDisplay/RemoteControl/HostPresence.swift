@@ -18,8 +18,9 @@ enum HostPresence: Equatable {
 }
 
 @MainActor final class HostPresenceMonitor: ObservableObject {
-    typealias Prober = (RemoteHostAddress, @escaping @MainActor (Bool) -> Void) -> () -> Void
+    typealias Prober = (RemoteHostAddress, NWEndpoint.Port, @escaping @MainActor (Bool) -> Void) -> () -> Void
     @Published private(set) var states: [RemoteHostAddress: HostPresence] = [:]
+    private let port: NWEndpoint.Port
     private let prober: Prober
     private let checkingRetryNanoseconds: UInt64
     private var checkingRetries: [RemoteHostAddress: Task<Void, Never>] = [:]
@@ -30,7 +31,8 @@ enum HostPresence: Equatable {
     private var refresh: Task<Void, Never>?
     private var generation: UInt64 = 0
 
-    init(prober: @escaping Prober = TCPPresenceProbe.start, checkingRetryNanoseconds: UInt64 = 3_000_000_000) {
+    init(port: NWEndpoint.Port = 27020, prober: @escaping Prober = TCPPresenceProbe.start, checkingRetryNanoseconds: UInt64 = 3_000_000_000) {
+        self.port = port
         self.prober = prober
         self.checkingRetryNanoseconds = checkingRetryNanoseconds
     }
@@ -118,7 +120,7 @@ enum HostPresence: Equatable {
             checkingRetries.removeValue(forKey: host)?.cancel()
             let id = UUID()
             inFlight[host] = (id, {})
-            let cancel = prober(host) { [weak self] online in
+            let cancel = prober(host, port) { [weak self] online in
                 guard let self, self.generation == epoch, self.inFlight[host]?.id == id else { return }
                 self.inFlight.removeValue(forKey: host)
                 if online {
@@ -219,15 +221,15 @@ private final class TCPPresenceProbe {
     private let connection: NWConnection
     private var reply: (@MainActor (Bool) -> Void)?
 
-    private init(_ host: RemoteHostAddress, _ reply: @escaping @MainActor (Bool) -> Void) {
+    private init(_ host: RemoteHostAddress, _ port: NWEndpoint.Port, _ reply: @escaping @MainActor (Bool) -> Void) {
         self.reply = reply
         let endpoint = NWEndpoint.hostPort(host: RemoteHostAddress.networkHost(host.host),
-                                           port: NWEndpoint.Port(rawValue: NetworkManager.remoteControlPort)!)
+                                           port: port)
         connection = NWConnection(to: endpoint, using: .tcp)
     }
 
-    static func start(_ host: RemoteHostAddress, _ reply: @escaping @MainActor (Bool) -> Void) -> () -> Void {
-        let probe = TCPPresenceProbe(host, reply)
+    static func start(_ host: RemoteHostAddress, _ port: NWEndpoint.Port, _ reply: @escaping @MainActor (Bool) -> Void) -> () -> Void {
+        let probe = TCPPresenceProbe(host, port, reply)
         probe.queue.async { probe.begin() }
         return { probe.queue.async { probe.finish(false) } }
     }

@@ -158,7 +158,7 @@ final class RemoteHostDirectoryTests: XCTestCase {
             ("100.128.0.1", false),
             ("100.63.255.255", false),
             ("192.168.1.20", false),
-            ("office-pc", true),
+            ("office-pc", false),
             ("localhost", false),
             ("office-pc.tail1234.ts.net", true),
             ("example.com", false),

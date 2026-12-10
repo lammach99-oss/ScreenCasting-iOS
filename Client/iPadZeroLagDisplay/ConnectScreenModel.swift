@@ -31,12 +31,7 @@ enum DashboardTab {
     }
 
     static func reconnectTransport(host: String) -> String {
-        guard let address = RemoteHostAddress.parse(host) else { return "Wi-Fi" }
-        switch address.kind {
-        case .ipv4: return address.isTailnet ? "Tailscale" : "Wi-Fi"
-        case .dnsName: return address.host.hasSuffix(".ts.net") ? "Tailscale" : "Wi-Fi"
-        case .ipv6: return "Wi-Fi"
-        }
+        RemoteHostAddress.parse(host)?.isTailnet == true ? "Tailscale" : "Wi-Fi"
     }
 
     func showsReconnect(_ target: WifiReconnectTarget?, available: Bool) -> Bool {

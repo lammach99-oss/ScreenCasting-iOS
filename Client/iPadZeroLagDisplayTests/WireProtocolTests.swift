@@ -1552,7 +1552,7 @@ final class VirtualDisplayRotationRecoveryTests: XCTestCase {
             }
         }
 
-        func beginDisplayConfiguration() {
+        func beginDisplayConfiguration(accept: Bool = true) {
             var capabilities = Data(count: DisplayCapabilities.encodedSize)
             capabilities[0] = 1
             capabilities[1] = 1
@@ -1561,7 +1561,7 @@ final class VirtualDisplayRotationRecoveryTests: XCTestCase {
             capabilities.storeLittleEndian(UInt16(120), at: 12)
             control(.displayCapabilities, capabilities)
             request(.landscape)
-            ready(.landscape, id: 1)
+            if accept { ready(.landscape, id: 1) }
         }
 
         func request(_ orientation: ClientDisplayOrientation) {
@@ -1848,6 +1848,84 @@ final class VirtualDisplayRotationRecoveryTests: XCTestCase {
         XCTAssertTrue(manager.usbIdentityBoundForTesting)
         manager.networkQueueForTesting.sync { deadlines.last?() }
         XCTAssertFalse(manager.usbIdentityBoundForTesting)
+    }
+
+    func testWifiAndUSBAdvertiseDetailedFailuresOnEveryDisplayRequest() {
+        for usb in [false, true] {
+            let manager = NetworkManager()
+            defer { manager.stopForTesting() }
+            let feed = Feed(manager, usb: usb)
+            if !usb { manager.beginTransferWriterForTesting() }
+            let sent = expectation(description: "both display requests reached the control writer")
+            var flags: [UInt16] = []
+            manager.networkQueueForTesting.sync {
+                manager.controlSendForAudioTesting = { packet, completion in
+                    if packet.count >= WireProtocol.headerSize,
+                       packet[5] == WireMessageType.displayConfigurationRequest.rawValue {
+                        flags.append(packet.loadLittleEndian(UInt16.self, at: 6))
+                        if flags.count == 2 { sent.fulfill() }
+                    }
+                    completion(nil)
+                }
+            }
+            feed.beginDisplayConfiguration()
+            feed.request(.portrait)
+            wait(for: [sent], timeout: 2)
+            manager.networkQueueForTesting.sync {
+                XCTAssertEqual(flags, [0x0001, 0x0001], "USB transport: \(usb)")
+            }
+        }
+    }
+
+    func testDecodeDisplayStartupRefusals() {
+        let cases: [(UInt8, DisplayConfigurationFailureReason)] = [
+            (1, .unsupportedMode), (2, .applyFailed), (3, .remoteControlOwnsScreen),
+            (4, .extendRequiresElevation), (255, .unknown)
+        ]
+        for (byte, reason) in cases {
+            XCTAssertEqual(DisplayConfigurationFailed.decode(Data([1, byte, 0, 0, 4, 3, 2, 1])),
+                           DisplayConfigurationFailed(requestId: 0x01020304, reason: reason))
+        }
+        XCTAssertNil(DisplayConfigurationFailed.decode(Data([2, 255, 0, 0, 4, 3, 2, 1])))
+        XCTAssertNil(DisplayConfigurationFailed.decode(Data([1, 255])))
+    }
+
+    @MainActor func testDisplayStartupRefusalsPublishRecoveryInstructions() async throws {
+        let cases: [(UInt8, String)] = [
+            (3, "End the Remote control session on the PC, then try casting again."),
+            (4, "Restart ScreenCasting as administrator on the PC, or select Mirror, then try again."),
+            (255, "Could not apply this display mode.")
+        ]
+        for (reason, message) in cases {
+            let manager = NetworkManager()
+            defer { manager.stopForTesting() }
+            let feed = Feed(manager)
+            feed.beginDisplayConfiguration(accept: false)
+            feed.control(.displayConfigurationFailed, Data([1, reason, 0, 0, 1, 0, 0, 0]))
+            try await awaitFixtureCondition("display failure \(reason)") {
+                manager.displayConfigurationFailureMessage == message && !manager.isDisplayConfigurationPending
+            }
+        }
+    }
+
+    @MainActor func testFirstDisplayFailureClearsWhenRetriedAndAccepted() async throws {
+        let manager = NetworkManager()
+        defer { manager.stopForTesting() }
+        let feed = Feed(manager)
+        manager.useAutomaticOrientationForTesting()
+        manager.updateInterfaceOrientation(.landscape)
+        feed.beginDisplayConfiguration(accept: false)
+        feed.control(.displayConfigurationFailed, Data([1, 2, 0, 0, 1, 0, 0, 0]))
+        try await awaitFixtureCondition("initial display failure") {
+            manager.displayConfigurationFailureMessage == "Could not apply this display mode."
+        }
+        XCTAssertNil(manager.effectiveDisplayState)
+        manager.retryInitialDisplayConfiguration()
+        try await awaitFixtureCondition("display retry pending") {
+            manager.isDisplayConfigurationPending && manager.displayConfigurationFailureMessage == nil
+        }
+        feed.ready(.landscape, id: 2)
+        try await awaitFixtureCondition("retried display ready") { manager.effectiveDisplayState != nil }
     }
 
     func testUSBRejectedRotationWaitsForPreviousGeometry() {

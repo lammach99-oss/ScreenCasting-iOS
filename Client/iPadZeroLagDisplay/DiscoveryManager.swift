@@ -340,6 +340,7 @@ public class DiscoveryManager: ObservableObject {
         var id: String { "\(target.host)@\(target.discoveryLink?.index ?? 0)" }
         var intent: RemoteIntent { .discovered(serviceType: RemoteSessionPolicy.remoteServiceType, resolved: target) }
     }
+    @Published private(set) var isBrowsing = false
     @Published private(set) var status: Status = .browsing
     @Published private(set) var remoteRows: [RemoteRow] = []
     var discoveredRemoteIntents: [RemoteIntent] {
@@ -383,6 +384,7 @@ public class DiscoveryManager: ObservableObject {
         let generation = browseGeneration
         let browser = makeBrowser()
         self.browser = browser
+        isBrowsing = true
         browser.start(queue: browserQueue, results: { [weak self] endpoints in
             DispatchQueue.main.async {
                 guard let self, self.browseGeneration == generation else { return }
@@ -410,10 +412,9 @@ public class DiscoveryManager: ObservableObject {
                 switch state {
                 case .setup: break
                 case .ready: Self.logger.notice("[ScreenCasting][BONJOUR_READY]")
-                case .waiting: Self.logger.error("[ScreenCasting][BONJOUR_WAITING]")
-                case .failed:
-                    Self.logger.error("[ScreenCasting][BONJOUR_FAILED]")
+                case .waiting(let error), .failed(let error):
                     self.stopBrowsing()
+                    self.status = Self.failureStatus(error)
                 case .cancelled:
                     Self.logger.notice("[ScreenCasting][BONJOUR_CANCELLED]")
                     self.stopBrowsing()
@@ -424,6 +425,11 @@ public class DiscoveryManager: ObservableObject {
         Self.logger.notice("[ScreenCasting][BONJOUR_START]")
     }
 
+    private static func failureStatus(_ error: NWError) -> Status {
+        if case .dns(let code) = error, Int(code) == kDNSServiceErr_PolicyDenied { return .denied }
+        return .failed
+    }
+
     private func updateRemoteState(_ state: NWBrowser.State) {
         switch state {
         case .ready:
@@ -432,12 +438,7 @@ public class DiscoveryManager: ObservableObject {
         case .waiting(let error), .failed(let error):
             if case .failed = state { stopBrowsing() }
             browserReady = false
-            // Apple TN3179: Bonjour reports local network policy via NWError.dns.
-            if case .dns(let code) = error, Int(code) == kDNSServiceErr_PolicyDenied {
-                status = .denied
-            } else {
-                status = .failed
-            }
+            status = Self.failureStatus(error)
         case .cancelled: stopBrowsing()
         default: break
         }
@@ -512,6 +513,7 @@ public class DiscoveryManager: ObservableObject {
         if !remoteRows.isEmpty { remoteRows = [] }
         browser?.cancel()
         browser = nil
+        isBrowsing = false
         if !discoveredHosts.isEmpty { discoveredHosts = [] }
     }
 

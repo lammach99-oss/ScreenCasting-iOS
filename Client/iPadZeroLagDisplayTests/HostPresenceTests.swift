@@ -1,17 +1,33 @@
+import Network
 import XCTest
 @testable import iPadCasting
 
 final class HostPresenceTests: XCTestCase {
     @MainActor private final class Fake {
         var calls: [RemoteHostAddress] = []
+        var ports: [NWEndpoint.Port] = []
         var replies: [@MainActor (Bool) -> Void] = []
         var cancellations = 0
 
-        func probe(_ host: RemoteHostAddress, _ reply: @escaping @MainActor (Bool) -> Void) -> () -> Void {
+        func probe(_ host: RemoteHostAddress, _ port: NWEndpoint.Port, _ reply: @escaping @MainActor (Bool) -> Void) -> () -> Void {
+            ports.append(port)
             calls.append(host)
             replies.append(reply)
             return { self.cancellations += 1 }
         }
+    }
+
+    @MainActor func testCastingAndRemoteProbeTheirOwnService() throws {
+        let host = try XCTUnwrap(RemoteHostAddress.parse("192.0.2.1"))
+        let fake = Fake()
+        let casting = HostPresenceMonitor(port: 27015, prober: fake.probe)
+        let remote = HostPresenceMonitor(prober: fake.probe)
+        for monitor in [casting, remote] {
+            monitor.track([host])
+            monitor.start()
+            monitor.stop()
+        }
+        XCTAssertEqual(fake.ports, [27015, 27020])
     }
 
     @MainActor func testDebounceAndDiscovery() async throws {

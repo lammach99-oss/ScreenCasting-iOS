@@ -412,6 +412,19 @@ struct WifiReconnectTarget: Codable, Hashable {
 }
 
 enum WifiReconnectTargetPolicy {
+    static func isCasting(endpoint: NWEndpoint) -> Bool {
+        switch endpoint {
+        case .hostPort(_, let port): return port.rawValue == 27015
+        case .service(_, let type, _, _): return ["_screencasting._tcp", "_screencasting._tcp."].contains(type.lowercased())
+        default: return false
+        }
+    }
+
+    static func isTailnet(_ endpoint: NWEndpoint) -> Bool {
+        guard case .hostPort(let host, _) = endpoint else { return false }
+        return RemoteHostAddress.parse(String(describing: host))?.isTailnet == true
+    }
+
     static func target(from endpoint: NWEndpoint) -> WifiReconnectTarget? {
         switch endpoint {
         case .hostPort(let host, let port):

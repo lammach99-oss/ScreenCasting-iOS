@@ -531,7 +531,8 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         // The host drives the failure explicitly. Simulator scheduling must not expire USB proof.
         let now = ProcessInfo.processInfo.systemUptime
         network.connectionControlNowForTesting = { now }
-        network.usbIdentityCredentialLoadForTesting = { ConnectionControlProtocolTests.usbCredential }
+        let fixture = try USBControlTLSIntegrationTests.rollbackPeer()
+        network.usbIdentityCredentialLoadForTesting = { fixture.credential }
         func observeWrite(_ type: WireMessageType) -> XCTestExpectation {
             let sent = XCTestExpectation(description: "USB rollback fixture wrote \(type)")
             network.networkQueueForTesting.sync {
@@ -577,15 +578,17 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         // Identity and state injection above run synchronously on the network queue.
         XCTAssertTrue(network.usbIdentityBoundForTesting)
 
-        let wifiListener = try NWListener(using: .tcp)
+        let wifiListener = fixture.listener
         let wifiReady = XCTestExpectation(description: "test Wi-Fi endpoint ready")
         let wifiConnected = XCTestExpectation(description: "Wi-Fi attempt reached the test endpoint")
         var wifiPeer: NWConnection?
         wifiListener.stateUpdateHandler = { if case .ready = $0 { wifiReady.fulfill() } }
+        var connections = 0
         wifiListener.newConnectionHandler = { peer in
+            connections += 1
             wifiPeer = peer
             peer.start(queue: network.networkQueueForTesting)
-            wifiConnected.fulfill()
+            if connections == 2 { wifiConnected.fulfill() }
         }
         wifiListener.start(queue: network.networkQueueForTesting)
         defer { network.networkQueueForTesting.sync { wifiPeer?.cancel(); wifiListener.cancel() } }

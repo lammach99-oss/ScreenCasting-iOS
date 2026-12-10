@@ -123,6 +123,8 @@ struct DisplayCapabilities: Equatable {
 }
 
 struct DisplayConfigurationRequest: Equatable {
+    static let detailedFailureFlag: UInt16 = 0x0001
+
     let width: UInt32
     let height: UInt32
     let refreshHz: UInt32
@@ -170,8 +172,22 @@ struct DisplayReady: Equatable {
 }
 
 enum DisplayConfigurationFailureReason: UInt8, Equatable {
+    case unknown = 0
     case unsupportedMode = 1
     case applyFailed = 2
+    case remoteControlOwnsScreen = 3
+    case extendRequiresElevation = 4
+
+    var message: String {
+        switch self {
+        case .remoteControlOwnsScreen:
+            return "End the Remote control session on the PC, then try casting again."
+        case .extendRequiresElevation:
+            return "Restart ScreenCasting as administrator on the PC, or select Mirror, then try again."
+        case .unsupportedMode, .applyFailed, .unknown:
+            return "Could not apply this display mode."
+        }
+    }
 }
 
 struct DisplayConfigurationFailed: Equatable {
@@ -179,14 +195,12 @@ struct DisplayConfigurationFailed: Equatable {
     let reason: DisplayConfigurationFailureReason
 
     static func decode(_ data: Data) -> DisplayConfigurationFailed? {
-        guard data.count == 8,
-              data[0] == 1,
-              let reason = DisplayConfigurationFailureReason(rawValue: data[1]) else {
+        guard data.count == 8, data[0] == 1 else {
             return nil
         }
         return DisplayConfigurationFailed(
             requestId: data.loadLittleEndian(UInt32.self, at: 4),
-            reason: reason)
+            reason: DisplayConfigurationFailureReason(rawValue: data[1]) ?? .unknown)
     }
 }
 

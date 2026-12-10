@@ -60,6 +60,7 @@ public enum ConnectionReason: UInt16 {
         case .stoppedOnPC: return "Casting stopped on PC"
         case .noDevice: return "Connect a USB cable"
         case .multipleDevices: return "Connect only this iPad by USB"
+        case .wrongDevice where target == .wifi: return "The Wi-Fi address belongs to a different PC."
         case .wrongDevice, .proofFailed: return "USB connection could not be verified"
         case .deviceUnverified: return "USB cable detected, not verified"
         case .listenerClosed: return target == .wifi ? "Wi-Fi listener is unavailable on PC" : "USB listener is unavailable on iPad"
