@@ -3370,7 +3370,8 @@ public class NetworkManager: ObservableObject {
     public func setDesiredStreamSettings(
         bitrateMbps: Double,
         audioEnabled: Bool,
-        adaptiveBitrateEnabled: Bool
+        adaptiveBitrateEnabled: Bool,
+        bitrateEdited: Bool = true
     ) {
         let desired = ClientStreamSettingsPreference.normalized(
             bitrateMbps: bitrateMbps,
@@ -3399,7 +3400,8 @@ public class NetworkManager: ObservableObject {
             }
             let audioChanged = desired.audioEnabled != self.clientSettingsState.desired.audioEnabled
             let legacyAutoChanged = desired.adaptiveBitrateEnabled != self.clientSettingsState.desired.adaptiveBitrateEnabled
-            ClientStreamSettingsStore.save(desired, hostID: self.qualityHostID, defaults: self.streamSettingsDefaults)
+            ClientStreamSettingsStore.save(desired, hostID: self.qualityHostID, bitrateEdited: bitrateEdited,
+                                           defaults: self.streamSettingsDefaults)
             self.clientSettingsState.setDesired(desired)
             DispatchQueue.main.async {
                 guard self.connectionGenerationClock.current == generation else { return }
@@ -3429,6 +3431,17 @@ public class NetworkManager: ObservableObject {
             adaptiveBitrateEnabled: ClientStreamSettingsStore.load(defaults: streamSettingsDefaults).adaptiveBitrateEnabled)
     }
 
+    private var desiredSettingsForUpdate: ClientStreamSettingsPreference? {
+        let desired = clientSettingsState.desired.forSession(remote: remoteInputConnection, manualFallback: usesManualQualityFallback)
+        guard !remoteInputConnection, activeTransportKind == .wifi,
+              !ClientStreamSettingsStore.hasExplicitCastingBitrate(hostID: qualityHostID, defaults: streamSettingsDefaults)
+        else { return desired }
+        // Only the host knows the actual route cap. An audio or Auto change must carry its exact bitrate.
+        guard clientSettingsState.hasReceivedHostState else { return nil }
+        return ClientStreamSettingsPreference(bitrateMbps: clientSettingsState.effective.bitrateMbps,
+            audioEnabled: desired.audioEnabled, adaptiveBitrateEnabled: desired.adaptiveBitrateEnabled)
+    }
+
     @discardableResult
     private func sendDesiredSettingsIfPossible(
         reason: String
@@ -3437,7 +3450,7 @@ public class NetworkManager: ObservableObject {
         guard transportState == .streaming,
               wireAuthenticatedGeneration == connectionGeneration,
               committedTransportGeneration == connectionGeneration,
-              !awaitingCastingSettingsIdentity else {
+              !awaitingCastingSettingsIdentity, let desired = desiredSettingsForUpdate else {
             let result = DesiredSettingsSendResult.waitingForHost
             DispatchQueue.main.async {
                 self.settingsApplyStatus = DesiredSettingsSendPolicy.status(for: result)
@@ -3449,7 +3462,6 @@ public class NetworkManager: ObservableObject {
         if !remoteInputConnection, qualityOwnsPolicy, qualitySession?.current != nil, reason != "user_change" {
             return .waitingForHost
         }
-        let desired = clientSettingsState.desired.forSession(remote: remoteInputConnection, manualFallback: usesManualQualityFallback)
         let requestID = nextSettingsRequestID
         nextSettingsRequestID &+= 1
         let generation = clientSettingsState.generation
@@ -4854,7 +4866,7 @@ public class NetworkManager: ObservableObject {
         } else {
             resolvedOutcome = outcome
         }
-        let desiredForSession = clientSettingsState.desired.forSession(remote: remoteInputConnection, manualFallback: usesManualQualityFallback)
+        guard let desiredForSession = desiredSettingsForUpdate else { return }
         let decision = settingsReconciliationGate.decision(
             hostGeneration: state.generation,
             desired: desiredForSession,

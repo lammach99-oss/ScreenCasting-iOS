@@ -493,7 +493,7 @@ struct ClientStreamSettingsPreference: Equatable {
     /// A whole-Mbps control must not rewrite a host's fractional readback just
     /// because its display rounded. Explicit user changes still send exactly.
     func matchesReportedSettings(_ host: ClientStreamSettingsPreference) -> Bool {
-        bitrateMbps == host.bitrateMbps.rounded() && audioEnabled == host.audioEnabled &&
+        (bitrateMbps == host.bitrateMbps || bitrateMbps == host.bitrateMbps.rounded()) && audioEnabled == host.audioEnabled &&
             adaptiveBitrateEnabled == host.adaptiveBitrateEnabled
     }
 
@@ -548,10 +548,23 @@ enum ClientStreamSettingsStore {
         defaults.set(enabled, forKey: hostSettingKey("remoteAudio", hostID: hostID, remote: true))
     }
 
+    static func hasExplicitCastingBitrate(hostID: Data?, defaults: UserDefaults) -> Bool {
+        let sharedChoice = defaults.object(forKey: bitrateKey) != nil
+        guard let hostID else { return sharedChoice }
+        let explicitKey = hostSettingKey("manualBitrateExplicit", hostID: hostID)
+        if let explicit = defaults.object(forKey: explicitKey) as? Bool { return explicit }
+        // Older pairings stored the same 20 Mbps for an untouched seed and a manual save.
+        if load(hostID: hostID, defaults: defaults).bitrateMbps != ClientStreamSettingsPreference.defaultBitrateMbps {
+            return true
+        }
+        return (defaults.object(forKey: migratedCastingBitrateKey + ".explicit") as? Bool) ?? sharedChoice
+    }
+
     static func migrateCastingBitrate(defaults: UserDefaults) {
         // Existing credentials are looked up individually. Snapshot the old
         // shared value for each existing host that has no override yet.
         guard defaults.object(forKey: migratedCastingBitrateKey) == nil else { return }
+        defaults.set(defaults.object(forKey: bitrateKey) != nil, forKey: migratedCastingBitrateKey + ".explicit")
         defaults.set(load(defaults: defaults).bitrateMbps, forKey: migratedCastingBitrateKey)
     }
     static func migrateRemoteBitrate(defaults: UserDefaults) {
@@ -566,6 +579,9 @@ enum ClientStreamSettingsStore {
         guard defaults.object(forKey: key) == nil else { return }
         let target = phone && remote ? phoneRemoteDefaultMbps : load(defaults: defaults).bitrateMbps
         defaults.set(target, forKey: key)
+        if !remote {
+            defaults.set(defaults.object(forKey: bitrateKey) != nil, forKey: hostSettingKey("manualBitrateExplicit", hostID: hostID))
+        }
     }
 
     static func load(
@@ -599,6 +615,7 @@ enum ClientStreamSettingsStore {
         _ preference: ClientStreamSettingsPreference,
         hostID: Data? = nil,
         remote: Bool = false,
+        bitrateEdited: Bool = true,
         defaults: UserDefaults = .standard
     ) {
         let normalized = ClientStreamSettingsPreference.normalized(
@@ -610,8 +627,13 @@ enum ClientStreamSettingsStore {
             defaults.set(normalized.bitrateMbps, forKey: hostSettingKey("manualBitrateMbps", hostID: hostID, remote: true))
             return
         }
-        let key = hostID.map { hostSettingKey("manualBitrateMbps", hostID: $0) } ?? bitrateKey
-        defaults.set(normalized.bitrateMbps, forKey: key)
+        if bitrateEdited {
+            let key = hostID.map { hostSettingKey("manualBitrateMbps", hostID: $0) } ?? bitrateKey
+            defaults.set(normalized.bitrateMbps, forKey: key)
+            if let hostID {
+                defaults.set(true, forKey: hostSettingKey("manualBitrateExplicit", hostID: hostID))
+            }
+        }
         defaults.set(normalized.audioEnabled, forKey: audioKey)
         defaults.set(normalized.adaptiveBitrateEnabled, forKey: adaptiveKey)
     }
@@ -640,7 +662,7 @@ enum ClientSettingsWireCodec {
         payload[1] = supported.audioEnabled ? 1 : 0
         payload[3] = supported.adaptiveBitrateEnabled ? 1 : 0
         payload.storeLittleEndian(generation, at: 8)
-        payload.storeLittleEndian(UInt32(supported.bitrateMbps * 1_000_000), at: 16)
+        payload.storeLittleEndian(UInt32((supported.bitrateMbps * 1_000_000).rounded()), at: 16)
         return payload
     }
 }
@@ -756,6 +778,7 @@ struct ClientSettingsReconciliationGate {
 struct ClientSettingsStateModel {
     private(set) var desired: ClientStreamSettingsPreference
     private(set) var effective: ClientStreamSettingsPreference
+    private(set) var hasReceivedHostState = false
     private(set) var generation: UInt64 = 0
 
     init(desired: ClientStreamSettingsPreference) {
@@ -769,6 +792,7 @@ struct ClientSettingsStateModel {
         _ effective: ClientStreamSettingsPreference,
         generation: UInt64
     ) {
+        hasReceivedHostState = true
         self.effective = effective
         self.generation = generation
     }
@@ -778,6 +802,7 @@ struct ClientSettingsStateModel {
     }
 
     mutating func resetHostGeneration() {
+        hasReceivedHostState = false
         generation = 0
     }
 }

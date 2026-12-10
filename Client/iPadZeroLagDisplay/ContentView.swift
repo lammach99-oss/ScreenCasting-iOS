@@ -586,22 +586,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
         .modifier(SessionLifecycle(owner: self))
         .modifier(idleOverlay)
         .overlay {
-            if networkManager.connectionState == .streaming, !networkManager.isRemoteControlSession,
-               networkManager.effectiveDisplayState == nil, let message = networkManager.displayConfigurationFailureMessage {
-                VStack(spacing: 16) {
-                    Text(message).font(.headline).multilineTextAlignment(.center)
-                    HStack {
-                        Button("Disconnect") { networkManager.stop() }
-                        Button("Retry") { networkManager.retryInitialDisplayConfiguration() }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-                }
-                .padding()
-                .background(Color.inkSurface, in: RoundedRectangle(cornerRadius: 14))
-                .foregroundStyle(Color.inkText)
-                .padding()
-            }
+            CastingDisplayFailureOverlay(networkManager: networkManager)
         }
         .animation(.easeInOut(duration: 0.3), value: streamManager.isConnected)
         // PIN entry overlay: shown when awaiting PIN or after auth failure
@@ -659,6 +644,29 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
         }
         .sheet(isPresented: $isTransferPresented) {
             TransferCenterSheet(networkManager: networkManager)
+        }
+    }
+
+    @MainActor private struct CastingDisplayFailureOverlay: View {
+        @ObservedObject var networkManager: NetworkManager
+
+        var body: some View {
+            if networkManager.connectionState == .streaming, !networkManager.isRemoteControlSession,
+               networkManager.effectiveDisplayState == nil, let message = networkManager.displayConfigurationFailureMessage {
+                VStack(spacing: 16) {
+                    Text(message).font(.headline).multilineTextAlignment(.center)
+                    HStack {
+                        Button("Disconnect") { networkManager.stop() }
+                        Button("Retry") { networkManager.retryInitialDisplayConfiguration() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
+                }
+                .padding()
+                .background(Color.inkSurface, in: RoundedRectangle(cornerRadius: 14))
+                .foregroundStyle(Color.inkText)
+                .padding()
+            }
         }
     }
 
@@ -1894,20 +1902,30 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
         }
     }
 
+    @MainActor private struct DiscoveryFailureView: View {
+        let owner: SessionScreen
+
+        var body: some View {
+            if owner.discoveryManager.status == .denied {
+                Text("Allow Local Network access in Settings to find PCs on this Wi-Fi.")
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    Link("Open Settings", destination: url).buttonStyle(.bordered)
+                }
+            } else {
+                Text("Could not search for PCs on this Wi-Fi.")
+                Button("Retry") { owner.setWifiBrowsing(true) }.buttonStyle(.bordered)
+            }
+        }
+    }
+
     @MainActor private struct DiscoveredPCs: View {
         let owner: SessionScreen
         var body: some View {
             let hosts = owner.discoveryManager.discoveredHosts
             return VStack(alignment: .leading, spacing: 8) {
                 Text("PCs on this Wi-Fi").font(.footnote).foregroundStyle(Color.inkSecondary)
-                if owner.discoveryManager.status == .denied {
-                    Text("Allow Local Network access in Settings to find PCs on this Wi-Fi.")
-                    if let url = URL(string: UIApplication.openSettingsURLString) {
-                        Link("Open Settings", destination: url).buttonStyle(.bordered)
-                    }
-                } else if owner.discoveryManager.status == .failed {
-                    Text("Could not search for PCs on this Wi-Fi.")
-                    Button("Retry") { owner.setWifiBrowsing(true) }.buttonStyle(.bordered)
+                if owner.discoveryManager.status == .denied || owner.discoveryManager.status == .failed {
+                    DiscoveryFailureView(owner: owner)
                 } else if hosts.isEmpty {
                     Text("None found yet. Open ScreenCasting on the PC and make sure both are on the same Wi-Fi.")
                         .font(.footnote)

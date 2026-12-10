@@ -2564,6 +2564,25 @@ final class ClientStreamSettingsPreferenceTests: XCTestCase {
         XCTAssertEqual(network.effectiveBitrateMbps, 8)
         XCTAssertEqual(network.networkQueueForTesting.sync { updates }, [],
                        "Automatic Settings Update bitrates sent after the host reported 8 Mbps")
+
+        // Reconcile audio without rounding or replacing the host's bitrate.
+        payload[1] = 0
+        payload.storeLittleEndian(UInt64(2), at: 8)
+        payload.storeLittleEndian(UInt32(7_999_999), at: 16)
+        network.receiveCaptureTargetWireForTesting(type: .settingsState, payload: payload,
+            generation: peer.generation, connection: peer.connection)
+        await drain(network)
+        XCTAssertEqual(network.networkQueueForTesting.sync { updates }, [7_999_999])
+
+        // An explicit choice of the numerical default still owns the next reconciliation.
+        network.setDesiredStreamSettings(bitrateMbps: 20, audioEnabled: true, adaptiveBitrateEnabled: false)
+        await drain(network)
+        payload[1] = 1
+        payload.storeLittleEndian(UInt64(3), at: 8)
+        network.receiveCaptureTargetWireForTesting(type: .settingsState, payload: payload,
+            generation: peer.generation, connection: peer.connection)
+        await drain(network)
+        XCTAssertEqual(network.networkQueueForTesting.sync { updates }, [7_999_999, 20_000_000, 20_000_000])
     }
 
     func testCastingStillAutomaticallyReconcilesAudioAndAutoAndPreservesExactReadback() async throws {

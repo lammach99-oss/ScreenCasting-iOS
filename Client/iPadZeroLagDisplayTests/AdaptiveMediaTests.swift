@@ -70,6 +70,22 @@ final class AdaptiveMediaProtocolTests: XCTestCase {
         XCTAssertEqual(ClientStreamSettingsStore.load(defaults: defaults), legacy)
     }
 
+    func testSeededCastingBitrateStaysUntouchedUntilUserSelectsIt() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let host = Data(repeating: 1, count: 16)
+        ClientStreamSettingsStore.migrateCastingBitrate(defaults: defaults)
+        ClientStreamSettingsStore.initializeCastingBitrateForNewPairing(hostID: host, defaults: defaults)
+        let preference = ClientStreamSettingsPreference.normalized(bitrateMbps: 20, audioEnabled: false)
+        ClientStreamSettingsStore.save(preference, hostID: host, bitrateEdited: false, defaults: defaults)
+        XCTAssertFalse(ClientStreamSettingsStore.hasExplicitCastingBitrate(hostID: host, defaults: defaults))
+        ClientStreamSettingsStore.save(preference, hostID: host, defaults: defaults)
+        let reopened = try XCTUnwrap(UserDefaults(suiteName: suite))
+        XCTAssertTrue(ClientStreamSettingsStore.hasExplicitCastingBitrate(hostID: host, defaults: reopened))
+        XCTAssertFalse(ClientStreamSettingsStore.hasExplicitCastingBitrate(hostID: nil, defaults: reopened))
+    }
+
     func testCastingBitrateMigrationPreservesOldDefaultAndSeedsNewPairings() throws {
         let suite = "CastingBitrateMigration." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

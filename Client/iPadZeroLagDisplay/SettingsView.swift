@@ -295,11 +295,12 @@ import SwiftUI
             orientationMode: draftOrientationMode))
     }
 
-    private func saveDesiredSettings() {
+    private func saveDesiredSettings(bitrateEdited: Bool = false) {
         networkManager.setDesiredStreamSettings(
             bitrateMbps: draftBitrate,
             audioEnabled: draftAudioEnabled,
-            adaptiveBitrateEnabled: draftAdaptiveBitrateEnabled)
+            adaptiveBitrateEnabled: draftAdaptiveBitrateEnabled,
+            bitrateEdited: bitrateEdited)
     }
 
     private func deleteClientLogs() {
@@ -421,7 +422,7 @@ import SwiftUI
                         } maximumValueLabel: {
                             Text("100").font(.caption).foregroundStyle(owner.secondary).accessibilityHidden(true)
                         } onEditingChanged: { editing in
-                            if !editing { owner.saveDesiredSettings() }
+                            if !editing { owner.saveDesiredSettings(bitrateEdited: true) }
                         }
                         .frame(minHeight: 44)
                         .accessibilityValue(String(format: "%.0f megabits per second", owner.draftBitrate))

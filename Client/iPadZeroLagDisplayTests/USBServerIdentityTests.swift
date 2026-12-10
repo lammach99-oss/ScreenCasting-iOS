@@ -264,6 +264,8 @@ final class USBControlTLSIntegrationTests: XCTestCase {
         manager.seedRouteEndpointForTesting(port: wifiPort)
         manager.requestConnectionRoute(.wifi)
         try await expectRouteRequest(incumbent, target: .wifi)
+        // All preflight connections precede the route request. The next peer is the replacement.
+        let replacementIndex = wifi.peerCount
         try await send(incumbent, .connectionState, ConnectionSwitchStateTests.prepare(target: .wifi).encode())
         try await send(incumbent, .connectionState,
                        ConnectionSwitchStateTests.snapshot(revision: 3, route: .usb, hostState: .switching).encode())
@@ -271,7 +273,9 @@ final class USBControlTLSIntegrationTests: XCTestCase {
         try await waitUntil { manager.connectionSwitchState.pending?.accepted == true }
         incumbent.cancel()
 
-        let failedWifi = try await wifiPeer(wifi, index: 1)
+        let failedWifi = try await wifiPeer(wifi, index: replacementIndex)
+        // Fail the replacement after its TLS handshake and first application write.
+        _ = try await read(failedWifi, type: .clientHello)
         failedWifi.cancel()
         try await waitUntil { manager.connectionSwitchState.pending?.rollbackRoute == .usb }
         let transaction = try XCTUnwrap(manager.connectionSwitchState.pending?.request)
@@ -528,6 +532,8 @@ final class USBControlTLSIntegrationTests: XCTestCase {
             }
         }
 
+        var peerCount: Int { queue.sync { peers.count } }
+
         func peer(at index: Int) -> NWConnection? {
             queue.sync { peers.indices.contains(index) ? peers[index] : nil }
         }
@@ -703,6 +709,11 @@ final class USBControlTLSIntegrationTests: XCTestCase {
         let previous = keys.map { defaults.object(forKey: $0) }
         defer { for (key, value) in zip(keys, previous) { defaults.set(value, forKey: key) } }
 
+        try await send(host, .connectionSelectResult, terminal.encode())
+        let displayRequest = try await read(host, type: .displayConfigurationRequest,
+                                            flags: DisplayConfigurationRequest.detailedFailureFlag)
+        XCTAssertEqual(displayRequest.count, 20)
+
         let decoder = manager.decoderForTesting
         var buffer: CVPixelBuffer?
         XCTAssertEqual(CVPixelBufferCreate(nil, 2, 2, kCVPixelFormatType_32BGRA, nil, &buffer), kCVReturnSuccess)
@@ -722,9 +733,6 @@ final class USBControlTLSIntegrationTests: XCTestCase {
             }
         }
 
-        try await send(host, .connectionSelectResult, terminal.encode())
-        let displayRequest = try await read(host, type: .displayConfigurationRequest)
-        XCTAssertEqual(displayRequest.count, 20)
         try await send(host, .displayReady, displayRequest + Data([1, 0, 0, 0]))
         try await send(host, .video, Data([0, 0, 1, 0x26, 0x01]), flags: WireProtocol.videoFlagIDR, sequence: 1)
         await fulfillment(of: [decoded], timeout: 3)
