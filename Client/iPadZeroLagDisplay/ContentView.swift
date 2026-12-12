@@ -589,24 +589,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
         }
         .modifier(SessionLifecycle(owner: self))
         .modifier(idleOverlay)
-        .overlay {
-            if let session = networkManager.targetSession, !session.active {
-                TargetChooser(session: session, network: networkManager)
-            }
-        }
-        .confirmationDialog("Remote connection", isPresented: $choosingRemoteFlow, titleVisibility: .visible) {
-            Button("Check available screens") { networkManager.chooseRemoteTarget(targetRoute) }
-            Button("Classic existing screen") {
-                if let targetRoute { networkManager.connect(remote: targetRoute) }
-                else { networkManager.reconnectLastPC() }
-            }
-        }
-        .alert("Remote display", isPresented: Binding(
-            get: { networkManager.targetNotice != nil },
-            set: { if !$0 { networkManager.targetNotice = nil } }
-        )) {
-            Button("OK") { networkManager.targetNotice = nil }
-        } message: { Text(networkManager.targetNotice ?? "") }
+        .modifier(TargetFlow(owner: self))
         .overlay {
             CastingDisplayFailureOverlay(networkManager: networkManager)
         }
@@ -1251,6 +1234,34 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
         .allowsHitTesting(false)
     }
 
+
+    /// Target chooser, Remote flow choice and host notices. Kept out of `body` so the
+    /// type checker handles the modifier chain in reasonable time.
+    @MainActor private struct TargetFlow: ViewModifier {
+        let owner: SessionScreen
+        func body(content: Content) -> some View {
+            let network = owner.networkManager
+            content
+                .overlay {
+                    if let session = network.targetSession, !session.active {
+                        TargetChooser(session: session, network: network)
+                    }
+                }
+                .confirmationDialog("Remote connection", isPresented: owner.$choosingRemoteFlow, titleVisibility: .visible) {
+                    Button("Check available screens") { network.chooseRemoteTarget(owner.targetRoute) }
+                    Button("Classic existing screen") {
+                        if let route = owner.targetRoute { network.connect(remote: route) }
+                        else { network.reconnectLastPC() }
+                    }
+                }
+                .alert("Remote display", isPresented: Binding(
+                    get: { network.targetNotice != nil },
+                    set: { if !$0 { network.targetNotice = nil } }
+                )) {
+                    Button("OK") { network.targetNotice = nil }
+                } message: { Text(network.targetNotice ?? "") }
+        }
+    }
 
     @MainActor private struct SessionLifecycle: ViewModifier {
         let owner: SessionScreen
