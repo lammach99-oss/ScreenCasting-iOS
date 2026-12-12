@@ -1608,7 +1608,7 @@ public class NetworkManager: ObservableObject {
 
     /// Connect to the Windows host over TLS using host String IP & port.
     /// - Parameters:
-    ///   - host: Host IP or mDNS hostname (e.g. "192.168.1.10" or "LÂM-DESKTOP.local")
+    ///   - host: Host IP or mDNS hostname (e.g. "192.168.1.10" or "my-pc.local")
     ///   - port: TCP port the Windows NetworkManager listens on (default 27015)
     public func connect(to host: String, port: UInt16 = 27015) {
         guard capabilities.allowsCasting else {
