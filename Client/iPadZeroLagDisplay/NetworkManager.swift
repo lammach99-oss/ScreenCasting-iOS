@@ -835,9 +835,9 @@ public class NetworkManager: ObservableObject {
                 return
             }
             if self.capabilities.family == .pad {
-                let relative = self.remoteInputConnection ? self.remoteFeatures.accepted & 2 != 0
-                    : self.connectionAdvertisement & IPadPointerV2Command.capability != 0
-                let enabled = relative && self.cursorOwnerOnQueue == .hostActive
+                // Cast uses its Mirror ticket or Extend lifetime, independent of cursor ownership.
+                let enabled = !self.remoteInputConnection ||
+                    (self.remoteFeatures.accepted & 2 != 0 && self.cursorOwnerOnQueue == .hostActive)
                 guard IPadTrackpadPolicy.permitsWrite(data, enabled: enabled) else { completion(nil); return }
             }
             guard self.remoteFilePacketIsCurrent(data, startingWrite: true),
@@ -3246,7 +3246,6 @@ public class NetworkManager: ObservableObject {
     public func sendDirectTouchContact(_ command: DirectTouchContactCommand) {}
 
     public func sendPointerInput(_ command: PointerInputCommand) {
-        guard capabilities.family != .pad else { return }
         let requestedGeneration = connectionGenerationClock.current
         let requestedRevision = mirrorControl.gestureRevision
         let mayStart = mirrorControl.allowsLegacyVirtualInput
@@ -3260,7 +3259,7 @@ public class NetworkManager: ObservableObject {
                     inputSuppressed: self.displayRequestGate.isInputSuppressed) else {
                 return
             }
-            guard !self.remoteInputConnection || self.remoteFeatures.accepted & 2 == 0 else { return }
+            guard !self.remoteInputConnection || (self.capabilities.family == .phone && self.remoteFeatures.accepted & 2 == 0) else { return }
             guard self.legacyInputLifetime.accept(kind: .pointer, payload: command.encode(),
                 generation: requestedGeneration, revision: 0,
                 mayStart: mayStart && requestedRevision == self.mirrorControl.gestureRevision && self.mirrorControl.allowsLegacyVirtualInput && !self.displayRequestGate.isInputSuppressed) else { return }
@@ -6471,9 +6470,6 @@ public class NetworkManager: ObservableObject {
                   transportState == .streaming,
                   let command = CursorOwnershipCommand.decode(payload) else { return }
             cursorOwnerOnQueue = command.state
-            if capabilities.family == .pad, command.state != .hostActive {
-                controlChannelWriter.discardPending { !IPadTrackpadPolicy.permitsWrite($0, enabled: false) }
-            }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.connectionGenerationClock.current == generation else { return }
                 self.cursorOwnershipState = command.state

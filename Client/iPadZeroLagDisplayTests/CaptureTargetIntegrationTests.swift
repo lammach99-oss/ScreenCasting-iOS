@@ -647,7 +647,7 @@ final class CaptureTargetIntegrationTests: XCTestCase {
         var keys: [KeyboardInputCommand]=[], requests=0
         network.controlSendForAudioTesting={ bytes, done in
             if bytes[5] == 74 {
-                XCTAssertEqual(buttons.last?.action, .leftUp);XCTAssertEqual(contacts.last?.phase, .cancel)
+                XCTAssertEqual(buttons.last?.action, .leftUp);XCTAssertTrue(contacts.isEmpty)
                 XCTAssertEqual(keys.last?.action, .keyUp);requests+=1
             }
             done(nil)
@@ -678,10 +678,10 @@ final class CaptureTargetIntegrationTests: XCTestCase {
         container.touchView.keyboardCaptureEnabled=true;container.touchView.softwareResponderOwnsInput=false
         container.touchView.hardwareKeyUsageForTesting={ _ in .keyboardA }
         container.touchView.pressesBegan([UIPress()], with: nil)
-        XCTAssertEqual(buttons.last?.action, .leftDown);XCTAssertEqual(contacts.last?.phase, .down)
+        XCTAssertEqual(buttons.last?.action, .leftDown);XCTAssertTrue(contacts.isEmpty)
         XCTAssertEqual(keys.last?.action, .keyDown)
         network.requestCaptureTarget(1, catalogue: try XCTUnwrap(network.captureTargetState.catalogue))
-        XCTAssertEqual(buttons.last?.action, .leftUp);XCTAssertEqual(contacts.last?.phase, .cancel)
+        XCTAssertEqual(buttons.last?.action, .leftUp);XCTAssertTrue(contacts.isEmpty)
         XCTAssertEqual(keys.last?.action, .keyUp, "local held input retires before request queue admission")
         await drain(network);XCTAssertEqual(requests, 1)
     }

@@ -268,11 +268,11 @@ final class PhysicalMirrorControlTests: XCTestCase {
         }
         try receive(MirrorControlState(revision:1,epoch:1,source:0,mode:.virtualDisplay,token:zero,geometry:nil,firstFrame:nil,lastSent:nil))
         await drain();surface.configureInputForTesting(container,coordinator:coordinator);down(1)
-        XCTAssertEqual(buttons.map(\.action),[.leftDown]);XCTAssertEqual(contacts.map(\.phase),[.down])
+        XCTAssertEqual(buttons.map(\.action),[.leftDown]);XCTAssertTrue(contacts.isEmpty)
         surface.remoteKeyboardActive=false
         surface.configureInputForTesting(container,coordinator:coordinator)
-        XCTAssertEqual(buttons.map(\.action),[.leftDown,.leftUp]);XCTAssertEqual(contacts.map(\.phase),[.down,.cancel])
-        down(2);XCTAssertEqual(buttons.count,2);XCTAssertEqual(contacts.count,2)
+        XCTAssertEqual(buttons.map(\.action),[.leftDown,.leftUp]);XCTAssertTrue(contacts.isEmpty)
+        down(2);XCTAssertEqual(buttons.count,2);XCTAssertTrue(contacts.isEmpty)
         surface.remoteKeyboardActive=true
         if stopExtend {
             network.releaseMirrorControl()
@@ -282,9 +282,9 @@ final class PhysicalMirrorControlTests: XCTestCase {
         }
         await drain()
         surface.configureInputForTesting(container,coordinator:coordinator);down(3)
-        XCTAssertEqual(buttons.count,2);XCTAssertEqual(contacts.count,2)
+        XCTAssertEqual(buttons.count,2);XCTAssertTrue(contacts.isEmpty)
         ConnectedPresentationSurface.dismantleUIView(container,coordinator:coordinator)
-        XCTAssertEqual(buttons.count,2);XCTAssertEqual(contacts.count,2)
+        XCTAssertEqual(buttons.count,2);XCTAssertTrue(contacts.isEmpty)
     }
     @MainActor
     func testLostMonitorSwitchResponseHasBoundedUnknownSettlement() async throws {
@@ -937,6 +937,67 @@ extension PhysicalMirrorControlTests {
 
 #if targetEnvironment(simulator)
 extension PhysicalMirrorControlTests {
+    @MainActor private func drainCastInputPublication() async {
+        let published = expectation(description: "Mirror input revision published")
+        DispatchQueue.main.async { published.fulfill() }
+        await fulfillment(of: [published], timeout: 2)
+    }
+
+    @MainActor func testCastTrackpadClickAndKeyWithoutRemoteCursorNegotiation() async throws {
+        for physical in [false, true] {
+            let network = NetworkManager(capabilities: .init(family: .pad))
+            let sent = expectation(description: "Cast pointer and keyboard pairs")
+            sent.expectedFulfillmentCount = 4
+            var packets: [Data] = []
+            network.controlSendForAudioTesting = { bytes, done in
+                if bytes.count >= WireProtocol.headerSize,
+                   let type = WireMessageType(rawValue: bytes[5]),
+                   type == .pointerInput || type == .keyboardInput || type == .mirrorInput {
+                    packets.append(bytes)
+                    sent.fulfill()
+                }
+                done(nil)
+            }
+            let peer = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS)
+            defer { network.stopForTesting() }
+            network.beginTransferWriterForTesting()
+            network.networkQueueForTesting.sync { network.beginMirrorControlForTesting(generation: peer.generation) }
+            func receive(_ payload: Data) {
+                network.receiveMirrorWireForTesting(type: .mirrorState, payload: payload,
+                    generation: peer.generation, connection: peer.connection)
+            }
+            if physical {
+                receive(try state(1, 1, 1, .awaitingPresentation, zero, 100))
+                let decoder = try XCTUnwrap(network.mirrorDecoderGenerationForTesting)
+                network.recordRenderCompletion(sequence: 100, generation: decoder)
+                network.networkQueueForTesting.sync {}
+                receive(try state(2, 1, 1, .active, token, 100))
+                XCTAssertNotNil(network.mirrorTicketAtRegistration)
+            } else {
+                receive(try MirrorControlCodec.encodeState(MirrorControlState(revision: 1, epoch: 1,
+                    source: 0, mode: .virtualDisplay, token: zero, geometry: nil, firstFrame: nil, lastSent: nil)))
+            }
+            await drainCastInputPublication()
+            let input = IPadInputSession(automaticallyTicks: false)
+            input.bind(network, active: true)
+            XCTAssertTrue(input.canPoint)
+            XCTAssertTrue(input.canType)
+            input.engine.click(1, at: .zero)
+            input.engine.hardware(usage: 4, down: true)
+            input.engine.hardware(usage: 4, down: false)
+            await fulfillment(of: [sent], timeout: 2)
+            let writes = network.networkQueueForTesting.sync { packets }
+            let payloads = try writes.map { bytes -> Data in
+                let body = Data(bytes.dropFirst(WireProtocol.headerSize))
+                XCTAssertEqual(bytes[5] == WireMessageType.mirrorInput.rawValue, physical)
+                if physical { return try MirrorControlCodec.decodeInput(body).payload }
+                return body
+            }
+            XCTAssertEqual(payloads.compactMap { PointerInputCommand.decode($0)?.action }, [.leftDown, .leftUp])
+            XCTAssertEqual(payloads.compactMap { KeyboardInputCommand.decode($0)?.action }, [.keyDown, .keyUp])
+        }
+    }
+
     @MainActor func testExtendSerializedWireRetiresEveryOwnedDeviceAfterIneligibility() async throws {
         let network = NetworkManager()
         network.realtimeAudioPlaybackForTesting = { _ in XCTFail("input tests must never start audio") }
@@ -958,20 +1019,33 @@ extension PhysicalMirrorControlTests {
         let session = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS)
         defer { network.stopForTesting() }
         network.networkQueueForTesting.sync { network.beginMirrorControlForTesting(generation: session.generation) }
+        network.receiveCaptureTargetWireForTesting(type: .displayCapabilities, payload: CaptureTargetIntegrationTests.modes,
+            flags: 0x4000 | IPadPointerV2Command.capability, generation: session.generation, connection: session.connection)
         let extend = MirrorControlState(revision: 1, epoch: 1, source: 0, mode: .virtualDisplay,
             token: zero, geometry: nil, firstFrame: nil, lastSent: nil)
         network.receiveMirrorWireForTesting(type: .mirrorState, payload: try MirrorControlCodec.encodeState(extend),
             generation: session.generation, connection: session.connection)
         network.beginTransferWriterForTesting()
+        await drainCastInputPublication()
+        let revision = network.mirrorInputRevision
+        // Replace the retired direct contact and raw Pencil holds with two trackpad transactions.
+        func trackpadButtons(_ action: Int32) {
+            for button in [UInt8(2), UInt8(3)] {
+                network.sendIPadPointerV2(IPadPointerV2Command(kind: 2, button: button, a: action, b: 0,
+                    transaction: UInt32(button)), expectedGeneration: session.generation, revision: revision)
+            }
+        }
         func downs() {
             network.sendKeyboardInput(KeyboardInputCommand(action: .keyDown, virtualKey: 0x11))
             network.sendPointerInput(PointerInputCommand(action: .leftDown, x: 100, y: 200))
+            trackpadButtons(0)
             network.sendDirectTouchContact(DirectTouchContactCommand(phase: .down, pressure: 255, contactID: 9, x: 100, y: 200))
             network.sendTouchEvent(type: .down, x: 100, y: 200, pressure: 128)
         }
         func ups() {
             network.sendKeyboardInput(KeyboardInputCommand(action: .keyUp, virtualKey: 0x11))
             network.sendPointerInput(PointerInputCommand(action: .leftUp, x: 100, y: 200))
+            trackpadButtons(1)
             network.sendDirectTouchContact(DirectTouchContactCommand(phase: .cancel, pressure: 0, contactID: 9, x: 100, y: 200))
             network.sendTouchEvent(type: .up, x: 100, y: 200, pressure: 0)
         }
@@ -982,7 +1056,12 @@ extension PhysicalMirrorControlTests {
         await fulfillment(of: [upSent], timeout: 1)
         ups()
         network.setMirrorInputForeground(true)
-        network.networkQueueForTesting.sync { XCTAssertEqual(records.count, 8) }
+        network.networkQueueForTesting.sync {
+            XCTAssertEqual(records.count, 8)
+            XCTAssertEqual(records.map { $0[5] }, [38, 37, 83, 83, 38, 37, 83, 83])
+            XCTAssertEqual(records.compactMap { PointerInputCommand.decode(Data($0.dropFirst(16)))?.action }, [.leftDown, .leftUp])
+            XCTAssertEqual(records.compactMap { KeyboardInputCommand.decode(Data($0.dropFirst(16)))?.action }, [.keyDown, .keyUp])
+        }
         // A queued down cannot survive a complete pause/resume before queue admission.
         network.networkQueueForTesting.sync {
             network.sendKeyboardInput(KeyboardInputCommand(action: .keyDown, virtualKey: 0x41))

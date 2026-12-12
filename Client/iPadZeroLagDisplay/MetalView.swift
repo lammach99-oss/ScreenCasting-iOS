@@ -1131,7 +1131,7 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
             return coordinator.legacyLifetime.accept(kind: kind, payload: payload, generation: inputGeneration,
                 revision: binding, mayStart: legacyStartsEnabled && networkManager?.permitsLegacyVirtualInput == true && networkManager?.legacyInputIsCurrent(revision: binding) == true)
         }
-        // All pointer devices enter the session engine, including Pencil.
+        // Finger and Pencil gestures enter the trackpad engine only.
         touchView.onPencilInput = nil
         touchView.onSendTouchEvent = nil
         let keyInput = onKeyboardInput
@@ -1186,9 +1186,23 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
         container.configureClientCursor(ownership: networkManager.cursorOwnershipState,
             generation: networkManager.remoteKeyboardGeneration, active: remoteKeyboardActive)
         touchView.onDirectTouchContact = nil
-        touchView.onPointerInput = nil
         touchView.configureDirectTouch(active: false, generation: binding)
-        touchView.configureExternalPointer(active: false, generation: binding)
+        // Retire the previous external button through its original registration before rebinding.
+        let admitted = remoteKeyboardActive && (ticket != nil || legacy) &&
+            !networkManager.isRemoteControlSession && !networkManager.captureInputBlocked
+        touchView.configureExternalPointer(active: admitted, generation: binding)
+        let pointerInput = onPointerInput
+        touchView.onPointerInput = { [weak networkManager] command in
+            guard let networkManager, networkManager.acceptsFocusInput(focusTicket),
+                  networkManager.remoteKeyboardGeneration == inputGeneration,
+                  !networkManager.isRemoteControlSession else { return }
+            if let ticket {
+                networkManager.sendMirrorInput(ticket: ticket, kind: .pointer, payload: command.encode())
+            } else if legacySend(.pointer, command.encode()) {
+                if let pointerInput { pointerInput(command) }
+                else { networkManager.sendPointerInput(command) }
+            }
+        }
         let openSettings = onOpenSettings
         touchView.onOpenSettings = { [weak container] in
             container?.retireRemotePointerInputs()
@@ -1210,7 +1224,9 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
         sharedInput.requestSoftwareKeyboard = { [weak container] in container?.showSoftwareKeyboardFromInputBar() }
         sharedInput.engine.openSettings = { [weak touchView] in touchView?.onOpenSettings?() }
         sharedInput.engine.setHardwareCaptureEnabled(remoteKeyboardActive && !networkManager.captureInputBlocked)
-        sharedInput.bind(networkManager, active: sessionInputActive ?? remoteKeyboardActive)
+        // Standalone Cast surfaces supply their own keyboard sink. Shared sessions own wire delivery.
+        sharedInput.bind(networkManager, active: sessionInputActive ?? remoteKeyboardActive,
+                         legacyKeyboardInput: self.sharedInput == nil && keyInput != nil ? touchView.onKeyboardInput : nil)
         touchView.updatePencilIndicator()
         container.softwareTextView.keySourceRoutingEnabled = true
         container.softwareTextView.bindAccessory(to: softwareRoute == .blocked && networkManager.isRemoteControlSession ? nil : touchView.inputSession)
