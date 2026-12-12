@@ -310,7 +310,7 @@ public class NetworkManager: ObservableObject {
     }
     private var usbScdpConnection: NWConnection?
     private var legacyInputLifetime = InputLifetime()
-    private var activeDirectTouchCommand: DirectTouchContactCommand?
+    private var cursorOwnerOnQueue: CursorOwnershipState?
     @Published private(set) var transferSnapshot = DataTransferManager.Snapshot()
     private var dataTransfers: DataTransferManager?
     @Published private(set) var remoteFileStatus: String?
@@ -674,7 +674,7 @@ public class NetworkManager: ObservableObject {
     #endif
     private var standby = RemoteStandbyClient()
     @Published private(set) var videoStandby = RemoteStandbyStatus(generation: 0, negotiated: false, phase: .idle)
-    private var remoteFeatures = RemoteFeatureNegotiation(requestedFeatures: 0x1f | RemoteFeatureNegotiation.remoteVideoStandby)
+    private var remoteFeatures = RemoteFeatureNegotiation.trackpadSession()
     private var remoteMonitors = RemoteMonitorState()
     private let remoteMonitorControl = RemoteMonitorControlAuthority()
     private var remoteMonitorAdmission: (requestId: UInt64, inputRevision: UInt64, controlRevision: UInt64)?
@@ -720,7 +720,6 @@ public class NetworkManager: ObservableObject {
     @Published public private(set) var captureInputBlocked = false
     @Published private(set) var iPadPointerV2Supported = false
     @Published private(set) var iPadPointerV2Generation: UInt64 = 0
-    private var remoteDirectLifetime = InputLifetime()
     private var captureTargetVideo = CaptureTargetVideoBuffer()
     private var captureTargetMirrorRevisionAtTap: UInt64 = 0
     private var captureTargetDecodeStarted = false
@@ -834,6 +833,12 @@ public class NetworkManager: ObservableObject {
             guard let self else {
                 completion(.posix(.ECANCELED))
                 return
+            }
+            if self.capabilities.family == .pad {
+                let relative = self.remoteInputConnection ? self.remoteFeatures.accepted & 2 != 0
+                    : self.connectionAdvertisement & IPadPointerV2Command.capability != 0
+                let enabled = relative && self.cursorOwnerOnQueue == .hostActive
+                guard IPadTrackpadPolicy.permitsWrite(data, enabled: enabled) else { completion(nil); return }
             }
             guard self.remoteFilePacketIsCurrent(data, startingWrite: true),
                   self.remoteClipboardPacketIsCurrent(data, startingWrite: true) else { completion(.posix(.ECANCELED)); return }
@@ -1211,9 +1216,6 @@ public class NetworkManager: ObservableObject {
                 role: RemoteSlotRole = .primary, capabilities: ClientDeviceCapabilities) {
         self.capabilities = capabilities
         self.role = role
-        if !capabilities.allowsCasting {
-            remoteFeatures = RemoteFeatureNegotiation(requestedFeatures: capabilities.remoteInputFeatureMask | RemoteFeatureNegotiation.remoteVideoStandby)
-        }
         streamSettingsDefaults = userDefaults
         trustedHostCleanup = userDefaults.dictionary(forKey: Self.trustedHostCleanupKey) as? [String: Bool] ?? [:]
         remoteClipboardEnabled = userDefaults.bool(forKey: Clipboard.preferenceKey)
@@ -1387,12 +1389,11 @@ public class NetworkManager: ObservableObject {
             rejectAdmission(reason)
             return nil
         case .success(let address):
-            // Keep the browse interface so same-named services on two links dial their own link.
-            if case .discovered(_, let target) = intent, let link = target?.discoveryLink {
-                guard let host = link.dialHost(address.host) else { rejectAdmission(.unresolvedService); return nil }
-                return .hostPort(host: host, port: 27020)
+            guard let endpoint = RemoteSessionPolicy.endpoint(for: address, intent: intent) else {
+                rejectAdmission(.unresolvedService)
+                return nil
             }
-            return .hostPort(host: RemoteHostAddress.networkHost(address.host), port: 27020)
+            return endpoint
         }
     }
 
@@ -1463,7 +1464,7 @@ public class NetworkManager: ObservableObject {
 
     private func connectOnQueue(to endpoint: NWEndpoint, expectedFingerprint: String? = nil, intent: RemoteIntent? = nil,
                                 journalKind: ConnectionJournal.EndpointKind = .persistedTarget) {
-        if !capabilities.allowsCasting {
+        if intent != nil || !capabilities.allowsCasting {
             guard admittedEndpoint(intent ?? .discovered(serviceType: nil, resolved: nil)) == endpoint else { return }
             DispatchQueue.main.async { self.admissionError = nil }
         }
@@ -1488,7 +1489,7 @@ public class NetworkManager: ObservableObject {
         _ = connectionGenerationClock.advance()
         resetAutoAcceptOnQueue()
         advanceReceivedRevisionOnQueue()
-        resetDirectTouchSessionOnQueue()
+        resetPointerSessionOnQueue()
         #if targetEnvironment(simulator)
         testingSimulatedWifiSession = false
         #endif
@@ -1520,7 +1521,11 @@ public class NetworkManager: ObservableObject {
         reconnectWorkItem?.cancel()
         resetDisplaySession()
         #if targetEnvironment(simulator)
-        if let dialForTesting { dialForTesting(endpoint, expectedFingerprint); return }
+        if let dialForTesting {
+            setState(.connecting)
+            dialForTesting(endpoint, expectedFingerprint)
+            return
+        }
         #endif
         let parameters = buildTLSParameters(for: endpoint, expectedFingerprint: expectedFingerprint)
         let newConnection = makeWifiConnection(to: endpoint, using: parameters)
@@ -1692,7 +1697,6 @@ public class NetworkManager: ObservableObject {
             let diagnosticForegroundBefore = self.isForegroundActive
             self.recordAppAudioLifecycleDiagnostic(event: "will_resign_active", phase: "received", foregroundBefore: diagnosticForegroundBefore)
             defer { self.recordAppAudioLifecycleDiagnostic(event: "will_resign_active", phase: "applied", foregroundBefore: diagnosticForegroundBefore) }
-            self.cancelActiveDirectTouchOnQueue()
             self.isForegroundActive = false
             self.refreshClipboardOnQueue(forceDisable: true)
             self.updateRemoteAudioSuspensionOnQueue()
@@ -1919,6 +1923,7 @@ public class NetworkManager: ObservableObject {
     ///   - y:        Vertical position in logical pixels (0–65535 for normalised use).
     ///   - pressure: Normalised pressure mapped to 0–255 byte range.
     public func sendTouchEvent(type: TouchEventType, x: UInt16, y: UInt16, pressure: UInt8) {
+        guard capabilities.family != .pad else { return }
         let requestedGeneration = connectionGenerationClock.current
         let requestedRevision = mirrorControl.gestureRevision
         let mayStart = mirrorControl.allowsLegacyVirtualInput
@@ -2133,11 +2138,15 @@ public class NetworkManager: ObservableObject {
         if remoteClipboardLease.nonce != nil { tickRemoteClipboard() }
         let generation = connectionGeneration, context = remoteFeatures.context, features = remoteFeatures.accepted
         let ready = remoteFeatures.inputReady
+        // Remote video already includes the Windows cursor. Only Cast sends ownership messages.
+        if remoteInputConnection { cursorOwnerOnQueue = features & 2 != 0 ? .hostActive : nil }
+        let remote = remoteInputConnection, owner = cursorOwnerOnQueue
         let revision = remoteFeatures.revision
         remoteMonitors.receiveContext(context, session: remoteMonitors.session)
         publishRemoteMonitorsOnQueue()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.connectionGenerationClock.current == generation else { return }
+            if remote { self.cursorOwnershipState = owner }
             self.remoteInputContext = context; self.remoteInputFeatures = features; self.remoteInputReady = ready
             if contextChanged { self.remoteInputRevision &+= 1 }
             if self.focusManaged {
@@ -2213,7 +2222,7 @@ public class NetworkManager: ObservableObject {
         remoteFileAccess = nil
         retireRemoteFileIOOnQueue()
         remoteFilePacing = RemoteFileMediaPacing()
-        remoteFeatures = RemoteFeatureNegotiation(requestedFeatures: capabilities.remoteInputFeatureMask | RemoteFeatureNegotiation.remoteVideoStandby)
+        remoteFeatures = RemoteFeatureNegotiation.trackpadSession()
         standby = RemoteStandbyClient()
         publishStandbyOnQueue()
         remoteMonitors.begin(session: UUID(), acceptedFeatures: 0)
@@ -3139,11 +3148,9 @@ public class NetworkManager: ObservableObject {
             guard let key = RemoteScanKeyCommand.decode(payload) else { return false }
             return remoteFeatures.maySend(feature: 1, token: key.token)
         case .remotePointer:
-            guard let pointer = RemotePointerCommand.decode(payload) else { return false }
+            guard let pointer = RemotePointerCommand.decode(payload), pointer.kind != 0 else { return false }
             return remoteFeatures.maySend(feature: pointer.kind == 4 ? 0x12 : 2, token: pointer.token)
-        case .remoteDirectTouch:
-            guard let contact = RemoteDirectTouchCommand.decode(payload) else { return false }
-            return remoteFeatures.maySend(feature: 8, token: contact.token) && remoteFeatures.context?.desktop == 1
+        case .remoteDirectTouch: return false
         case .remoteCommittedText:
             guard let text = RemoteCommittedTextCommand.decode(payload) else { return false }
             return remoteFeatures.maySend(feature: 1, token: text.token)
@@ -3181,6 +3188,7 @@ public class NetworkManager: ObservableObject {
         }
     }
     public func sendRemotePointer(_ command: RemotePointerCommand, expectedGeneration: UInt64) {
+        guard command.kind != 0 else { return }
         networkQueue.async { [weak self] in
             guard let self, self.remoteInputConnection, self.connectionGeneration == expectedGeneration,
                   self.transportState == .streaming, self.committedTransportGeneration == expectedGeneration,
@@ -3207,10 +3215,9 @@ public class NetworkManager: ObservableObject {
         }
     }
 
-    private func resetDirectTouchSessionOnQueue() {
+    private func resetPointerSessionOnQueue() {
         legacyInputLifetime = InputLifetime()
-        remoteDirectLifetime = InputLifetime()
-        activeDirectTouchCommand = nil
+        cursorOwnerOnQueue = nil
         let generation = connectionGenerationClock.current
         DispatchQueue.main.async { [weak self] in
             guard let self, self.connectionGenerationClock.current == generation else { return }
@@ -3218,18 +3225,8 @@ public class NetworkManager: ObservableObject {
         }
     }
 
-    private func cancelActiveDirectTouchOnQueue() {
-        guard let command = activeDirectTouchCommand else { return }
-        activeDirectTouchCommand = nil
-        guard transportState == .streaming, committedTransportGeneration == connectionGeneration else { return }
-        let cancel = DirectTouchContactCommand(phase: .cancel, pressure: command.pressure,
-            contactID: command.contactID, x: command.x, y: command.y)
-        _ = legacyInputLifetime.accept(kind: .directTouch, payload: cancel.encode(),
-            generation: connectionGeneration, revision: 0, mayStart: false)
-        sendWireMessage(type: .directTouchContact, payload: cancel.encode(), sequence: 0)
-    }
-
     func sendIPadPointerV2(_ command: IPadPointerV2Command, expectedGeneration: UInt64, revision: UInt64) {
+        guard command.kind != 0 else { return }
         networkQueue.async { [weak self] in
             guard let self, self.connectionGeneration == expectedGeneration,
                   self.wireAuthenticatedGeneration == expectedGeneration,
@@ -3244,48 +3241,12 @@ public class NetworkManager: ObservableObject {
         }
     }
 
-    func sendRemoteDirectTouch(_ command: RemoteDirectTouchCommand, expectedGeneration: UInt64) {
-        guard capabilities.allowsCasting else { return }
-        networkQueue.async { [weak self] in
-            guard let self, self.remoteInputConnection, self.connectionGeneration == expectedGeneration,
-                  self.transportState == .streaming, self.committedTransportGeneration == expectedGeneration,
-                  self.remoteFeatures.maySend(feature: 8, token: command.token), self.remoteFeatures.context?.desktop == 1,
-                  command.terminal || (!self.displayRequestGate.isInputSuppressed && !self.captureAvailability.inputBlocked),
-                  let payload = command.encode() else { return }
-            let identity = DirectTouchContactCommand(phase: command.phase, pressure: 255, contactID: command.contactID, x: command.x,y: command.y)
-            guard self.remoteDirectLifetime.accept(kind: .directTouch, payload: identity.encode(),
-                generation: expectedGeneration, revision: command.token, mayStart: !self.captureAvailability.inputBlocked) else { return }
-            self.sendWireMessage(type: .remoteDirectTouch, payload: payload, sequence: 0)
-        }
-    }
-
-    public func sendDirectTouchContact(_ command: DirectTouchContactCommand) {
-        guard capabilities.allowsCasting else { return }
-        let requestedGeneration = connectionGenerationClock.current
-        let requestedRevision = mirrorControl.gestureRevision
-        let mayStart = mirrorControl.allowsLegacyVirtualInput
-        networkQueue.async { [weak self] in
-            guard let self, requestedGeneration == self.connectionGeneration,
-                  self.transportState == .streaming,
-                  self.committedTransportGeneration == requestedGeneration,
-                  command.contactID != 0,
-                  DirectTouchDeliveryPolicy.maySend(phase: command.phase,
-                    inputSuppressed: self.displayRequestGate.isInputSuppressed) else { return }
-            if command.phase == .down {
-                guard self.activeDirectTouchCommand == nil else { return }
-            } else {
-                guard self.activeDirectTouchCommand?.contactID == command.contactID else { return }
-            }
-            guard self.legacyInputLifetime.accept(kind: .directTouch, payload: command.encode(),
-                generation: requestedGeneration, revision: 0,
-                mayStart: mayStart && requestedRevision == self.mirrorControl.gestureRevision && self.mirrorControl.allowsLegacyVirtualInput && !self.displayRequestGate.isInputSuppressed) else { return }
-            self.activeDirectTouchCommand = command.phase == .up || command.phase == .cancel ? nil : command
-            self.sendWireMessage(type: .directTouchContact, payload: command.encode(), sequence: 0,
-                movement: command.phase == .update)
-        }
-    }
+    // Source compatibility only. Legacy direct packets remain decodable.
+    func sendRemoteDirectTouch(_ command: RemoteDirectTouchCommand, expectedGeneration: UInt64) {}
+    public func sendDirectTouchContact(_ command: DirectTouchContactCommand) {}
 
     public func sendPointerInput(_ command: PointerInputCommand) {
+        guard capabilities.family != .pad else { return }
         let requestedGeneration = connectionGenerationClock.current
         let requestedRevision = mirrorControl.gestureRevision
         let mayStart = mirrorControl.allowsLegacyVirtualInput
@@ -3718,7 +3679,7 @@ public class NetworkManager: ObservableObject {
         publishStandbyOnQueue()
         resetAutoAcceptOnQueue()
         advanceReceivedRevisionOnQueue()
-        resetDirectTouchSessionOnQueue()
+        resetPointerSessionOnQueue()
         listenerGeneration &+= 1
         decoder.invalidate()
         self.castingAudio?.reset()
@@ -3986,7 +3947,7 @@ public class NetworkManager: ObservableObject {
         _ = connectionGenerationClock.advance()
         resetAutoAcceptOnQueue()
         advanceReceivedRevisionOnQueue()
-        resetDirectTouchSessionOnQueue()
+        resetPointerSessionOnQueue()
         clientSettingsState.resetHostGeneration()
         settingsReconciliationGate.reset()
         usbScdpConnection = candidate
@@ -6505,10 +6466,14 @@ public class NetworkManager: ObservableObject {
             return
 
         case .cursorOwnership:
-            guard generation == connectionGeneration,
+            guard !remoteInputConnection, generation == connectionGeneration,
                   committedTransportGeneration == generation,
                   transportState == .streaming,
                   let command = CursorOwnershipCommand.decode(payload) else { return }
+            cursorOwnerOnQueue = command.state
+            if capabilities.family == .pad, command.state != .hostActive {
+                controlChannelWriter.discardPending { !IPadTrackpadPolicy.permitsWrite($0, enabled: false) }
+            }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.connectionGenerationClock.current == generation else { return }
                 self.cursorOwnershipState = command.state
@@ -8313,7 +8278,7 @@ public class NetworkManager: ObservableObject {
         publishStandbyOnQueue()
         resetAutoAcceptOnQueue()
         advanceReceivedRevisionOnQueue()
-        resetDirectTouchSessionOnQueue()
+        resetPointerSessionOnQueue()
         wireReceiveActiveGeneration = nil
         wireReceiveOutstanding = nil
         transferReceiveSuffix = nil
@@ -8546,6 +8511,14 @@ public class NetworkManager: ObservableObject {
         remoteAudioPlayback.setClockForTesting(clock)
     }
 
+    func trackpadRequestForTesting(afterReset: Bool) -> Data? {
+        networkQueue.sync {
+            if afterReset { resetRemoteInputOnQueue() }
+            var probe = remoteFeatures
+            guard probe.begin(now: 0) else { return nil }
+            return probe.pong(flags: RemoteFeatureNegotiation.supportedFlag, now: 0)
+        }
+    }
     func beginRemoteMonitorForTesting(acceptedFeatures: UInt64, requestRemoteFiles: Bool = false, requestUDP: Bool = false,
                                       requestRemoteAudio: Bool = false) {
         networkQueue.sync {
@@ -8848,7 +8821,7 @@ public class NetworkManager: ObservableObject {
             let generation = connectionGenerationClock.advance()
             resetAutoAcceptOnQueue()
             advanceReceivedRevisionOnQueue()
-            resetDirectTouchSessionOnQueue()
+            resetPointerSessionOnQueue()
             // Match production Wi-Fi setup: each connection has its own settings revisions and retry budget.
             clientSettingsState.resetHostGeneration()
             settingsReconciliationGate.reset()
@@ -9847,7 +9820,7 @@ public class NetworkManager: ObservableObject {
             self.wifiRollbackAttempt = 0
             self.connectionSwitch.deferRequestSend()
             self.connectionSelectedCredential = self.trustedCredential
-            self.resetDirectTouchSessionOnQueue()
+            self.resetPointerSessionOnQueue()
             self.publishConnectionControlOnQueue()
             self.startConnectionStatusTimerOnQueue()
             let generation = self.connectionGeneration, operation = self.connectionOperation
@@ -10770,6 +10743,7 @@ public class NetworkManager: ObservableObject {
         }
     }
     public func sendMirrorInput(ticket: MirrorInputTicket, kind: MirrorInputKind, payload: Data) {
+        guard IPadTrackpadPolicy.permitsMirror(kind, payload: payload) else { return }
         networkQueue.async { [weak self] in
             guard let self, ticket.session == self.connectionGeneration,
                   self.wireAuthenticatedGeneration == ticket.session,
@@ -11521,7 +11495,7 @@ struct RemoteSessionInputConfiguration: Equatable {
 
 @MainActor final class RemoteSessionInputState: ObservableObject {
     @Published var keyboard = RemoteKeyboardState(token: 0)
-    @Published private(set) var mouseMode: RemoteMouseMode = .auto
+    @Published private(set) var mouseMode: RemoteMouseMode = .trackpad
     @Published private(set) var configuration: RemoteSessionInputConfiguration?
     @Published private(set) var waitingForContext = false
     var sendKey: (RemoteScanKeyCommand, UInt64) -> Void = { _, _ in }
@@ -11536,7 +11510,7 @@ struct RemoteSessionInputConfiguration: Equatable {
     private var hardwareUsages: Set<Int> = []
     private var suppressedUsages: Set<Int> = []
     private var videoRect = CGRect.zero
-    private var mouse = RemoteMouseInput(context: nil, videoRect: .zero, generation: 0, inputReady: false)
+    private var mouse = RemoteMouseInput(context: nil, videoRect: .zero, generation: 0, mode: .trackpad, inputReady: false)
 
     var usesScanKeyboard: Bool { configuration?.remote == true && (configuration!.features & 1) != 0 }
     var usesEnhancedPointer: Bool { configuration?.remote == true && (configuration!.features & 2) != 0 }
@@ -11600,9 +11574,9 @@ struct RemoteSessionInputConfiguration: Equatable {
         }
         if changedConnection {
             blockedToken = nil
-            mouseMode = .auto
+            mouseMode = .trackpad
             mouse = RemoteMouseInput(context: nil, videoRect: videoRect,
-                generation: value.generation, mode: .auto, inputReady: false)
+                generation: value.generation, mode: .trackpad, inputReady: false)
         }
         configuration = value
         waitingForContext = blockedToken != nil && (value.context == nil || value.context?.token == 0 || blockedToken == value.context?.token)
@@ -11669,7 +11643,7 @@ struct RemoteSessionInputConfiguration: Equatable {
     func pointer(token: UInt64, generation: UInt64,
                  _ operation: (inout RemoteMouseInput) -> [RemotePointerCommand]) {
         guard pointerEnabled, self.token == token, self.generation == generation else { return }
-        operation(&mouse).forEach { sendPointer($0, generation) }
+        operation(&mouse).filter { $0.kind != 0 }.forEach { sendPointer($0, generation) }
     }
 
     func middleClick() {
@@ -11677,13 +11651,8 @@ struct RemoteSessionInputConfiguration: Equatable {
         pointer(token: t, generation: g) { $0.middleClick(token: t, generation: g) }
     }
 
-    func changeMouseMode(_ mode: RemoteMouseMode) {
-        guard pointerEnabled, mode != mouseMode else { return }
-        suspend(reason: 3)
-        mouseMode = mode
-        mouse = RemoteMouseInput(context: nil, videoRect: videoRect,
-            generation: generation, mode: mode, inputReady: false)
-    }
+    // Compatibility entry point for old mode selections. Sessions are always relative.
+    func changeMouseMode(_ mode: RemoteMouseMode) {}
 
     func suspend(reason: UInt8, preserveMonitorContext: Bool = false) {
         if reason == 1 || reason == 2 {
@@ -11715,7 +11684,7 @@ struct RemoteSessionInputConfiguration: Equatable {
 }
 
 extension ClientDeviceCapabilities {
-    var remoteInputFeatureMask: UInt64 { allowsCasting ? 0x1f : 0x17 } // Bit 3 requests direct touch.
+    var remoteInputFeatureMask: UInt64 { RemoteFeatureNegotiation.trackpadFeatures }
 }
 
 private extension WireMessageType {

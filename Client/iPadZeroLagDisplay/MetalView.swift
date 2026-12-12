@@ -367,6 +367,7 @@ public final class ConnectedPresentationContainer: UIView {
     private let gestureSurface = LocalViewportGestureView()
     private let fallbackViewportControls = LocalViewportControls()
     fileprivate lazy var phoneInput = IPadInputSession.phoneRemote()
+    fileprivate lazy var padInput = IPadInputSession()
     private var viewportControls: LocalViewportControls?
     private var viewportObservation: AnyCancellable?
     private var baseViewport: VideoContentViewport?
@@ -582,13 +583,14 @@ public final class ConnectedPresentationContainer: UIView {
 
     override public func didMoveToWindow() {
         super.didMoveToWindow()
-        if window == nil { retireRemotePointerInputs(); retireRemoteKeyboard() }
+        if window == nil { touchView.inputSession?.releaseAll(); retireRemotePointerInputs(); retireRemoteKeyboard() }
         else { hardwareMonitor.refresh(); updateKeyboardAuthority() }
         setNeedsLayout()
     }
 
     override public func layoutSubviews() {
         super.layoutSubviews()
+        if gestureSurface.bounds.size != bounds.size { touchView.retireViewportContacts() }
         gestureSurface.frame = bounds
         if viewportControls != nil, baseBounds != bounds.size {
             gestureSurface.interrupt()
@@ -1026,7 +1028,7 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
 
     public func makeUIView(context: Context) -> ConnectedPresentationContainer {
         let container = ConnectedPresentationContainer(frame: .zero, pencilInteractionsEnabled: pencilInteractionsEnabled,
-                                                      directTouchAllowed: directTouchAllowed)
+                                                      directTouchAllowed: false)
         configure(
             container,
             coordinator: context.coordinator,
@@ -1064,7 +1066,7 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
         let focus = networkManager.focusBinding
         let focusTicket = networkManager.focusInputTicket
         let inputAllowed = networkManager.acceptsFocusInput(focusTicket)
-        let remoteKeyboardActive = self.remoteKeyboardActive && inputAllowed
+        let remoteKeyboardActive = self.remoteKeyboardActive && inputAllowed && networkManager.trackpadBlockReason == nil
         let replacingBinding = focus != coordinator.focusBinding
         coordinator.renderer?.setPresentationMode(presentationMode)
 
@@ -1129,24 +1131,9 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
             return coordinator.legacyLifetime.accept(kind: kind, payload: payload, generation: inputGeneration,
                 revision: binding, mayStart: legacyStartsEnabled && networkManager?.permitsLegacyVirtualInput == true && networkManager?.legacyInputIsCurrent(revision: binding) == true)
         }
-        let pencilInput = onPencilInput
-        touchView.onPencilInput = { [weak container, weak networkManager] packet in
-            guard networkManager?.acceptsFocusInput(focusTicket) == true else { return }
-            pencilInput?(packet)
-            if packet.pointerFlags == 1 || packet.pointerFlags == 4 {
-                container?.recordKeyboardAuthority(reason: packet.pointerFlags == 1 ? "pencil_down" : "pencil_up")
-            }
-        }
-        let sendTouchEvent = onSendTouchEvent
-        touchView.onSendTouchEvent = { [weak networkManager] type, x, y, pressure in
-            guard networkManager?.acceptsFocusInput(focusTicket) == true, networkManager?.remoteKeyboardGeneration == inputGeneration else { return }
-            if let ticket {
-                networkManager?.sendMirrorInput(ticket: ticket, kind: .pencil,
-                    payload: NetworkManager.mirrorPencilPayload(type: type, x: x, y: y, pressure: pressure))
-            } else if legacySend(.pencil, NetworkManager.mirrorPencilPayload(type: type, x: x, y: y, pressure: pressure)) {
-                sendTouchEvent?(type, x, y, pressure)
-            }
-        }
+        // All pointer devices enter the session engine, including Pencil.
+        touchView.onPencilInput = nil
+        touchView.onSendTouchEvent = nil
         let keyInput = onKeyboardInput
         let inputToken = networkManager.remoteInputContext?.token
         touchView.onKeyboardInput = { [weak networkManager, weak remoteInput] command in
@@ -1198,24 +1185,10 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
 
         container.configureClientCursor(ownership: networkManager.cursorOwnershipState,
             generation: networkManager.remoteKeyboardGeneration, active: remoteKeyboardActive)
-        let directInput = onDirectTouchContact
-        touchView.onDirectTouchContact = { [weak networkManager] command in
-            guard networkManager?.acceptsFocusInput(focusTicket) == true, networkManager?.remoteKeyboardGeneration == inputGeneration else { return }
-            if let ticket { networkManager?.sendMirrorInput(ticket: ticket, kind: .directTouch, payload: command.encode()) }
-            else if legacySend(.directTouch, command.encode()) { directInput?(command) }
-        }
-        let admitted = remoteKeyboardActive && (ticket != nil || legacy)
-        touchView.configureDirectTouch(active: admitted, generation: binding)
-        touchView.configureExternalPointer(active: admitted, generation: binding)
-        let pointerInput = onPointerInput
-        touchView.onPointerInput = { [weak networkManager] command in
-            guard networkManager?.acceptsFocusInput(focusTicket) == true, networkManager?.remoteKeyboardGeneration == inputGeneration else { return }
-            if networkManager?.isRemoteControlSession == true {
-                if legacySend(.pointer, command.encode()) { networkManager?.sendPointerInput(command) }
-            }
-            else if let ticket { networkManager?.sendMirrorInput(ticket: ticket, kind: .pointer, payload: command.encode()) }
-            else if legacySend(.pointer, command.encode()) { pointerInput?(command) }
-        }
+        touchView.onDirectTouchContact = nil
+        touchView.onPointerInput = nil
+        touchView.configureDirectTouch(active: false, generation: binding)
+        touchView.configureExternalPointer(active: false, generation: binding)
         let openSettings = onOpenSettings
         touchView.onOpenSettings = { [weak container] in
             container?.retireRemotePointerInputs()
@@ -1231,17 +1204,15 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
             coordinator?.onTouchBoundsChanged?(bounds)
         }
 
-        if let sharedInput = sharedInput ?? (directTouchAllowed ? nil : container.phoneInput) {
-            touchView.inputSession = sharedInput
-            sharedInput.clearTextHistory = { [weak container] in container?.softwareTextView.clearCommittedHistory() }
-            sharedInput.requestSoftwareKeyboard = { [weak container] in container?.showSoftwareKeyboardFromInputBar() }
-            sharedInput.engine.openSettings = { [weak touchView] in touchView?.onOpenSettings?() }
-            sharedInput.engine.setHardwareCaptureEnabled(remoteKeyboardActive && !networkManager.captureInputBlocked)
-            sharedInput.bind(networkManager, active: sessionInputActive ?? remoteKeyboardActive)
-            if !directTouchAllowed { sharedInput.engine.mode = .trackpad }
-            touchView.updatePencilIndicator()
-            container.softwareTextView.keySourceRoutingEnabled = true
-        }
+        let sharedInput = self.sharedInput ?? (networkManager.capabilities.family == .phone ? container.phoneInput : container.padInput)
+        touchView.inputSession = sharedInput
+        sharedInput.clearTextHistory = { [weak container] in container?.softwareTextView.clearCommittedHistory() }
+        sharedInput.requestSoftwareKeyboard = { [weak container] in container?.showSoftwareKeyboardFromInputBar() }
+        sharedInput.engine.openSettings = { [weak touchView] in touchView?.onOpenSettings?() }
+        sharedInput.engine.setHardwareCaptureEnabled(remoteKeyboardActive && !networkManager.captureInputBlocked)
+        sharedInput.bind(networkManager, active: sessionInputActive ?? remoteKeyboardActive)
+        touchView.updatePencilIndicator()
+        container.softwareTextView.keySourceRoutingEnabled = true
         container.softwareTextView.bindAccessory(to: softwareRoute == .blocked && networkManager.isRemoteControlSession ? nil : touchView.inputSession)
         if !inputAllowed || networkManager.captureInputBlocked || !(sessionInputActive ?? remoteKeyboardActive) {
             container.cancelPanelKeyboardRequest()

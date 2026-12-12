@@ -138,6 +138,32 @@ final class ConnectScreenTests: XCTestCase {
         }
     }
 
+    func testRemoteAliasCannotOverridePinnedIdentity() throws {
+        final class Pins: TrustedHostCredentialBacking {
+            var values: [String: Data] = [:]
+            func load(fingerprint: String) -> Data? { values[fingerprint] }
+            func save(_ data: Data, fingerprint: String) -> Bool { values[fingerprint] = data; return true }
+            func delete(fingerprint: String) -> Bool { values[fingerprint] = nil; return true }
+        }
+        let pad = ClientDeviceCapabilities(family: .pad)
+        let alias = UUID().uuidString.lowercased()
+        let intent = RemoteIntent.discovered(serviceType: "_sc-remote._tcp", resolved: .init(host: alias, port: 27020))
+        let address = try RemoteSessionPolicy.admit(intent, for: pad).get()
+        let endpoint = try XCTUnwrap(RemoteSessionPolicy.endpoint(for: address, intent: intent))
+        let store = TrustedHostFingerprintStore(backing: Pins())
+        let pin = String(repeating: "A", count: 64)
+        XCTAssertTrue(store.save(pin, endpoint: endpoint, hostID: Data(count: 16)))
+        XCTAssertEqual(WifiHostIdentityPolicy.decide(presentedFingerprint: String(repeating: "B", count: 64),
+                                                     pinnedFingerprint: store.load(endpoint: endpoint)), .rejected)
+        XCTAssertEqual(store.load(endpoint: endpoint), pin)
+        XCTAssertThrowsError(try RemoteSessionPolicy.admit(.discovered(serviceType: "_sc-remote._tcp",
+            resolved: .init(host: alias, port: 27015)), for: pad).get())
+        XCTAssertThrowsError(try RemoteSessionPolicy.admit(.discovered(serviceType: "_screencasting._tcp",
+            resolved: .init(host: alias, port: 27020)), for: pad).get())
+        XCTAssertEqual(DashboardTab.remoteControl.serviceType, "_sc-remote._tcp")
+        XCTAssertEqual(DashboardTab.secondDisplay.serviceType, "_screencasting._tcp")
+    }
+
     func testDashboardDiscoveryTimeoutAndTabVisibility() throws {
         func status(_ tab: DashboardTab, _ state: ConnectionState, found: Int, timedOut: Bool) -> ConnectScreenStatus? {
             tab.status(state: state, pcName: nil, discoveredCount: found, reconnectAttempt: 0,

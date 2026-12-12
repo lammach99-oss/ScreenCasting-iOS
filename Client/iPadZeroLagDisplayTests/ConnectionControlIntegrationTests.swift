@@ -106,6 +106,81 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         func cancel() {}
     }
 
+    @MainActor func testPadRemoteUsesRemoteBrowserAndResults() async throws {
+        var browsers = [PhoneBrowser]()
+        var types = [String]()
+        var replies = [(RemoteServiceRecord?) -> Void]()
+        var cancellations = 0
+        let discovery = DiscoveryManager(capabilities: .init(family: .pad), browserForType: { type in
+            types.append(type)
+            let browser = PhoneBrowser()
+            browsers.append(browser)
+            return browser
+        }, resolveService: { _, _, _, reply in
+            replies.append(reply)
+            return { cancellations += 1 }
+        })
+        defer { discovery.stopBrowsing() }
+        func flush() async {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+        let endpoint = NWEndpoint.service(name: "A", type: "_sc-remote._tcp", domain: "local.", interface: nil)
+        let valid = RemoteServiceRecord(host: UUID().uuidString.lowercased(), port: 27020, addresses: [])
+        discovery.startBrowsing(for: .remoteControl)
+        let old = try XCTUnwrap(browsers.last)
+        old.publish([endpoint])
+        await flush()
+        let late = try XCTUnwrap(replies.first)
+        discovery.startBrowsing(for: .secondDisplay)
+        XCTAssertEqual(cancellations, 1)
+        let cast = try XCTUnwrap(browsers.last)
+        discovery.startBrowsing(for: .remoteControl)
+        XCTAssertEqual(types, ["_sc-remote._tcp", "_screencasting._tcp", "_sc-remote._tcp"])
+        late(valid)
+        cast.changeState?(.failed(.dns(-65570)))
+        cast.publish([endpoint])
+        let live = try XCTUnwrap(browsers.last)
+        live.changeState?(.ready)
+        live.publish([endpoint])
+        await flush()
+        XCTAssertEqual(discovery.status, .empty)
+        XCTAssertTrue(discovery.discoveredHosts.isEmpty)
+        XCTAssertEqual(replies.count, 2)
+        try XCTUnwrap(replies.last)(.init(host: valid.host, port: 27015, addresses: []))
+        await flush()
+        XCTAssertTrue(discovery.remoteRows.isEmpty)
+        live.publish([])
+        live.publish([endpoint])
+        await flush()
+        try XCTUnwrap(replies.last)(valid)
+        await flush()
+        let intent = try XCTUnwrap(discovery.discoveredRemoteIntents.first)
+        XCTAssertEqual(try RemoteSessionPolicy.admit(intent, for: .init(family: .pad)).get().host, valid.host)
+        live.publish([])
+        await flush()
+        XCTAssertThrowsError(try RemoteSessionPolicy.admit(intent, for: .init(family: .pad)).get())
+        live.changeState?(.waiting(.dns(-65570)))
+        await flush()
+        XCTAssertEqual(discovery.status, .denied)
+        XCTAssertTrue(discovery.isBrowsing)
+    }
+
+    @MainActor func testPadSerializesLANAndTailnetAttempts() async throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
+        let pad = NetworkManager(userDefaults: defaults, capabilities: .init(family: .pad))
+        var dials = [NWEndpoint]()
+        pad.dialForTesting = { endpoint, _ in dials.append(endpoint) }
+        let lan = UUID().uuidString.lowercased()
+        pad.connect(remote: .discovered(serviceType: "_sc-remote._tcp", resolved: .init(host: lan, port: 27020)))
+        pad.connect(remote: .manual(.init(host: lan + ".example", port: 27020)))
+        await drain(pad)
+        XCTAssertEqual(dials, [.hostPort(host: RemoteHostAddress.networkHost(lan), port: 27020)])
+        pad.stop()
+        await drain(pad)
+    }
+
     @MainActor func testPhoneDiscoveryAdmitsOnlyLiveRemoteResults() async throws {
         let browser = PhoneBrowser()
         var completions: [String: (RemoteServiceRecord?) -> Void] = [:]
@@ -265,6 +340,11 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         XCTAssertNil(target())
         bytes.sin6_scope_id = if_nametoindex("lo0")
         XCTAssertNotEqual(bytes.sin6_scope_id, 0)
+        let record = RemoteServiceRecord(host: nil, port: 27020, addresses: [withUnsafeBytes(of: &bytes) { Data($0) }])
+        XCTAssertNil(record.admittedTarget(type: RemoteSessionPolicy.remoteServiceType,
+                                           capabilities: .init(family: .pad), interfaceIndex: bytes.sin6_scope_id + 1))
+        XCTAssertNotNil(record.admittedTarget(type: RemoteSessionPolicy.remoteServiceType,
+                                              capabilities: .init(family: .pad), interfaceIndex: bytes.sin6_scope_id))
         XCTAssertTrue(try XCTUnwrap(target()).host.hasPrefix("fe80::1%"))
     }
 

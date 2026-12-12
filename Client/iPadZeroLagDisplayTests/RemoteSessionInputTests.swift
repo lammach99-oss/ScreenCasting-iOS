@@ -115,17 +115,42 @@ final class RemoteSessionInputTests: XCTestCase {
         XCTAssertFalse(state.pointerEnabled)
     }
 
-    @MainActor func testMouseModeRetiresBeforeChangeAndStartsAutoEachConnection() {
+    @MainActor func testMouseModeStaysTrackpadAcrossConnections() {
         let state = RemoteSessionInputState()
-        var resets: [UInt8] = []
-        state.sendReset = { reset, _ in resets.append(reset.reason) }
         ready(state)
         state.changeMouseMode(.direct)
-        XCTAssertEqual(state.mouseMode, .direct)
-        XCTAssertEqual(resets, [3])
-        XCTAssertFalse(state.pointerEnabled)
+        XCTAssertEqual(state.mouseMode, .trackpad)
+        XCTAssertTrue(state.pointerEnabled)
         ready(state, token: 8, generation: 11)
-        XCTAssertEqual(state.mouseMode, .auto)
+        XCTAssertEqual(state.mouseMode, .trackpad)
+    }
+
+    @MainActor func testRemoteTrackpadRejectsAbsoluteAcrossDevices() {
+        for device in RemoteMouseDevice.allCases {
+            let state = RemoteSessionInputState()
+            ready(state)
+            var output = [RemotePointerCommand]()
+            state.sendPointer = { command, _ in output.append(command) }
+            state.changeMouseMode(.direct)
+            let start = RemoteMouseSample(point: CGPoint(x: 50, y: 50), timestamp: 1,
+                touchCount: 1, tapCount: 1, device: device, buttons: [])
+            let move = RemoteMouseSample(point: CGPoint(x: 60, y: 55), timestamp: 1.1,
+                touchCount: 1, tapCount: 1, device: device, buttons: [])
+            state.pointer(token: 7, generation: 10) { $0.touchBegan(start, token: 7, generation: 10) }
+            state.pointer(token: 7, generation: 10) { $0.touchMoved(move, token: 7, generation: 10) }
+            state.pointer(token: 7, generation: 10) { _ in
+                [RemotePointerCommand(kind: 0, button: 0, token: 7, a: 1, b: 1)]
+            }
+            XCTAssertTrue(output.contains { $0.kind == 1 })
+            XCTAssertFalse(output.contains { $0.kind == 0 })
+        }
+    }
+
+    func testPadRequiresRelativeMovementAndHostCursor() {
+        XCTAssertNil(IPadTrackpadPolicy.reason(relative: true, cursor: .hostActive))
+        XCTAssertNotNil(IPadTrackpadPolicy.reason(relative: false, cursor: .hostActive))
+        XCTAssertNotNil(IPadTrackpadPolicy.reason(relative: true, cursor: .clientActive))
+        XCTAssertNotNil(IPadTrackpadPolicy.reason(relative: true, cursor: nil))
     }
 
     @MainActor func testHeldHardwareDoesNotReplayAfterTokenOrConnectionChange() {
@@ -142,7 +167,7 @@ final class RemoteSessionInputTests: XCTestCase {
         XCTAssertEqual(keys.map(\.token), [7, 8])
     }
 
-    @MainActor func testNewConnectionResetsActualMouseTranslatorToAuto() {
+    @MainActor func testNewConnectionKeepsRelativeMouseTranslator() {
         let state = RemoteSessionInputState()
         var pointers: [RemotePointerCommand] = []
         state.sendPointer = { pointer, _ in pointers.append(pointer) }

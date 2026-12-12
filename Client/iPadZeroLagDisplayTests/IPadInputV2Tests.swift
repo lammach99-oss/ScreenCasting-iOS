@@ -694,6 +694,58 @@ final class IPadInputV2Tests: XCTestCase {
             XCTAssertEqual(messages,1,v.name)
         }
     }
+    @MainActor func testSavedDirectCannotSendOnPad() throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
+        defaults.set("direct", forKey: IPadInputSession.touchModeKey)
+        let pad = ClientDeviceCapabilities(family: .pad)
+        XCTAssertEqual(pad.remoteInputFeatureMask, 0x17)
+        #if targetEnvironment(simulator)
+        let network = NetworkManager(userDefaults: defaults, capabilities: pad)
+        defer { network.stopForTesting() }
+        #endif
+        for generation in UInt64(1)...2 {
+            let session = IPadInputSession(defaults: defaults, clock: { 0 }, automaticallyTicks: false)
+            var negotiation = RemoteFeatureNegotiation.trackpadSession()
+            XCTAssertTrue(negotiation.begin(now: 0))
+            let request = try XCTUnwrap(negotiation.pong(flags: 0x4000, now: 0))
+            #if targetEnvironment(simulator)
+            XCTAssertEqual(network.trackpadRequestForTesting(afterReset: generation == 2), request)
+            #endif
+            XCTAssertEqual(try XCTUnwrap(RemoteFeaturesMessage.decode(request)).features & 0x1f, 0x17)
+            XCTAssertFalse(negotiation.result(flags: 0, payload: RemoteFeaturesMessage(features: 0x1f).encode()))
+            XCTAssertEqual(negotiation.accepted, 0)
+            var events = [IPadInputEvent]()
+            session.configure(identity: String(generation), point: true, type: true, direct: true,
+                              zoom: true, reason: nil) { events.append($0) }
+            session.selectTouchMode(.direct)
+            XCTAssertEqual(session.touchMode, .trackpad)
+            XCTAssertFalse(session.canDirect)
+            let engine = session.engine
+            let end = CGPoint(x: 30, y: 20)
+            let target = CGPoint(x: 0.5, y: 0.4)
+            engine.begin(id: 1, pencil: false, point: .zero, normalized: .zero)
+            engine.move(id: 1, point: end, normalized: target)
+            engine.end(id: 1, point: end, normalized: target, cancelled: false)
+            session.click(.left)
+            session.moveAccessibleTarget(.right, coarse: true)
+            engine.hover(point: end, normalized: target)
+            engine.pencilHover(at: .zero)
+            let beforePencil = events.count
+            engine.begin(id: 2, pencil: true, point: .zero, normalized: .zero)
+            engine.move(id: 2, point: end, normalized: target)
+            session.releaseAll()
+            XCTAssertTrue(events.contains(.pointer(1, 0, 30, 20)))
+            XCTAssertTrue(events.dropFirst(beforePencil).contains { if case .pointer(1, _, _, _) = $0 { return true }; return false })
+            XCTAssertTrue(events.contains { if case .button(1, 1, _) = $0 { return true }; return false })
+            for event in events {
+                switch event {
+                case .touch, .pointer(0, _, _, _): XCTFail("Unexpected absolute input")
+                default: break
+                }
+            }
+        }
+    }
+
     func testNegotiationIntersectionAndNoSpeculativeNewMessage() {
         var n = RemoteFeatureNegotiation(requestedFeatures: 0x1f)
         XCTAssertTrue(n.begin(now: 0)); XCTAssertNil(n.pong(flags: 0,now: 0))
@@ -902,33 +954,42 @@ extension IPadInputEngineTests {
         var out: [IPadInputEvent] = []; e.emit = { out.append($0) }
         e.tapKey(0xe3); XCTAssertEqual(out,[.key(0x100,0),.key(0x100,1)])
     }
-    func testActualRoutesRetireTheirEncodedContactAndGateOldHosts() throws {
+    func testSerializationRejectsAbsoluteAndDirectButAllowsReleasesWhenBlocked() throws {
+        let absolute = try XCTUnwrap(IPadPointerV2Command(kind: 0, button: 0, a: 10, b: 20).encode())
+        let relative = try XCTUnwrap(IPadPointerV2Command(kind: 1, button: 0, a: 10, b: 20).encode())
+        let up = try XCTUnwrap(IPadPointerV2Command(kind: 2, button: 1, a: 1, b: 0, transaction: 1).encode())
+        XCTAssertFalse(IPadTrackpadPolicy.permitsMirror(.pencil, payload: Data(count: 8)))
+        XCTAssertFalse(IPadTrackpadPolicy.permitsMirror(.directTouch, payload: Data()))
+        XCTAssertFalse(IPadTrackpadPolicy.permitsMirror(.pointer, payload: Data()))
+        XCTAssertFalse(IPadTrackpadPolicy.permitsMirror(.iPadPointerV2, payload: absolute))
+        XCTAssertTrue(IPadTrackpadPolicy.permitsMirror(.iPadPointerV2, payload: relative))
+        func packet(_ payload: Data) -> Data {
+            var header = Data(count: WireProtocol.headerSize)
+            header[5] = WireMessageType.iPadPointerV2.rawValue
+            return header + payload
+        }
+        XCTAssertFalse(IPadTrackpadPolicy.permitsWrite(packet(absolute), enabled: true))
+        XCTAssertFalse(IPadTrackpadPolicy.permitsWrite(packet(relative), enabled: false))
+        XCTAssertTrue(IPadTrackpadPolicy.permitsWrite(packet(relative), enabled: true))
+        XCTAssertTrue(IPadTrackpadPolicy.permitsWrite(packet(up), enabled: false))
+    }
+
+    func testActualRoutesRejectAbsoluteAndDirectAndGateOldHosts() throws {
         let context = RemoteInputContextCommand(state: 1,desktop: 1,token: 7,desktopEpoch: 8,left: 0,top: 0,width: 1920,height: 1080)
         let token = MirrorToken(low: 3,high: 4)
         let ticket = MirrorInputTicket(session: 5,uiRevision: 6,epoch: 7,source: 8,token: token)
         for kind in 0...2 {
-            var now: TimeInterval = 0; let e = IPadInputEngine(clock: { now }); e.enabled = true; e.directAvailable = true
             let route = IPadInputRoute(generation: 5,revision: 6,remote: kind == 2,features: 0x1f,context: context,ticket: kind == 1 ? ticket : nil,pointerV2: true)
-            var packets: [IPadInputRoute.Packet] = []
-            e.emit = { if let p = route.encode($0) { packets.append(p) } }
-            e.begin(id: 1,pencil: false,point: .zero,normalized: .zero); e.retire()
-            XCTAssertEqual(packets.count,2)
-            let terminal = try XCTUnwrap(packets.last)
-            if kind == 2 { XCTAssertEqual(terminal.type,.remoteDirectTouch); XCTAssertEqual(RemoteDirectTouchCommand.decode(terminal.payload)?.phase,.cancel) }
-            else { XCTAssertEqual(terminal.type,.directTouchContact); XCTAssertEqual(DirectTouchContactCommand.decode(terminal.payload)?.phase,.cancel) }
-            if kind == 1 {
-                let envelope = MirrorInputEnvelope(epoch: ticket.epoch,source: ticket.source,token: token,sequence: 1,kind: .directTouch,payload: terminal.payload)
-                let decoded = try MirrorControlCodec.decodeInput(MirrorControlCodec.encodeInput(envelope))
-                XCTAssertEqual(decoded.source,ticket.source); XCTAssertEqual(decoded.kind,.directTouch)
-            }
-            packets.removeAll(); now = 5; e.tick(); e.move(id: 1,point: .zero,normalized: .zero)
-            XCTAssertTrue(packets.isEmpty)
+            XCTAssertNil(route.encode(.touch(.down,1,.zero,255)))
+            XCTAssertNil(route.encode(.pointer(0,0,123,456)))
+            let move = try XCTUnwrap(route.encode(.pointer(1,0,10,-5)))
+            XCTAssertEqual(move.type, kind == 2 ? .remotePointer : .iPadPointerV2)
         }
         for remote in [true,false] {
             let old = IPadInputRoute(generation: 5,revision: 6,remote: remote,features: 3,context: context,ticket: nil,pointerV2: false)
             XCTAssertNil(old.encode(.pointer(4,0,120,0)))
             if remote { XCTAssertNil(old.encode(.touch(.down,1,.zero,255))) }
-            else { XCTAssertNil(old.encode(.pointer(1,0,1,1))); XCTAssertNotNil(old.encode(.touch(.down,1,.zero,255))) }
+            else { XCTAssertNil(old.encode(.pointer(1,0,1,1))); XCTAssertNil(old.encode(.touch(.down,1,.zero,255))) }
             XCTAssertNotNil(old.encode(.key(4,0)))
         }
     }
@@ -938,9 +999,9 @@ extension IPadInputEngineTests {
         let session = IPadInputSession(defaults: defaults,clock: { 0 },automaticallyTicks: false)
         var first: [IPadInputEvent] = [], second: [IPadInputEvent] = []
         session.configure(identity: "first",point: true,type: true,direct: true,zoom: true,reason: nil) { first.append($0) }
-        session.engine.begin(id: 1,pencil: false,point: .zero,normalized: .zero)
+        session.engine.begin(id: 1,pencil: false,point: .zero,normalized: .zero,tapCount: 2)
         session.configure(identity: "first",point: false,type: false,direct: true,zoom: false,reason: "paused") { second.append($0) }
-        XCTAssertEqual(first.last,.touch(.cancel,1,.zero,255)); XCTAssertTrue(second.isEmpty)
+        XCTAssertEqual(first.last,.button(1,1,1)); XCTAssertTrue(second.isEmpty)
         session.configure(identity: "first",point: false,type: false,direct: true,zoom: false,reason: "paused") { second.append($0) }
         session.engine.tick(); session.engine.hardware(usage: 4,down: true); XCTAssertTrue(second.isEmpty)
         session.configure(identity: "second",point: true,type: true,direct: true,zoom: true,reason: nil) { second.append($0) }
@@ -1016,7 +1077,7 @@ extension IPadInputEngineTests {
         var order: [String] = []
         session.configure(identity: "owned",point: true,type: true,direct: true,zoom: true,reason: nil) { e in
             switch e {
-            case .touch(.cancel,_,_,_): order.append("contact")
+            case .button(1,1,_): order.append("button")
             case .key(4,1): order.append("key")
             case .key(0xe0,1): order.append("modifier")
             default: break
@@ -1024,8 +1085,8 @@ extension IPadInputEngineTests {
         }
         session.retireQueuedInput = { order.append("queue") }
         session.engine.hardware(usage: 0xe3,down: true); session.engine.hardware(usage: 4,down: true)
-        session.engine.begin(id: 1,pencil: false,point: .zero,normalized: .zero)
-        session.releaseAll(); XCTAssertEqual(order,["queue","contact","key","modifier"])
+        session.engine.begin(id: 1,pencil: false,point: .zero,normalized: .zero,tapCount: 2)
+        session.releaseAll(); XCTAssertEqual(order,["queue","button","key","modifier"])
     }
     func testKeyboardDisconnectKeepsBarOwnerAndReleasesPhysicalKeys() {
         let e = IPadInputEngine(clock: { 0 }); e.typeEnabled = true
@@ -1049,7 +1110,9 @@ extension IPadInputEngineTests {
                     switch device {
                     case "key": e.hardware(usage: 4,down: true)
                     case "button": e.external(point: .zero,normalized: .zero,buttons: 4)
-                    default: e.begin(id: 1,pencil: device == "pencil",point: .zero,normalized: .zero)
+                    default:
+                        e.mode = .trackpad
+                        e.begin(id: 1,pencil: device == "pencil",point: .zero,normalized: .zero,tapCount: 2)
                     }
                     packets.removeAll(); e.enabled = false; e.typeEnabled = false; e.retire()
                     XCTAssertEqual(packets.count,1,device)
@@ -1058,12 +1121,9 @@ extension IPadInputEngineTests {
                     case "key":
                         if remote { XCTAssertEqual(RemoteScanKeyCommand.decode(packet.payload)?.action,1) }
                         else { XCTAssertEqual(KeyboardInputCommand.decode(packet.payload)?.action,.keyUp) }
-                    case "button", "pencil": // Precise Pencil owns a mouse button, never native touch.
+                    default:
                         if remote { XCTAssertEqual(RemotePointerCommand.decode(packet.payload)?.a,1) }
                         else { XCTAssertTrue(IPadPointerV2Command.decode(packet.payload)?.terminal == true) }
-                    default:
-                        if remote { XCTAssertEqual(RemoteDirectTouchCommand.decode(packet.payload)?.phase,.cancel) }
-                        else { XCTAssertEqual(DirectTouchContactCommand.decode(packet.payload)?.phase,.cancel) }
                     }
                     if mirror {
                         let kind = try XCTUnwrap(MirrorInputKind(rawValue: packet.type.rawValue))
@@ -1085,7 +1145,7 @@ extension IPadInputEngineTests {
         XCTAssertTrue(migrated.scrollInertiaEnabled); XCTAssertFalse(migrated.reverseScrollEnabled)
         migrated.selectTouchMode(.direct); migrated.setScrollInertia(false); migrated.setReverseScroll(true)
         let restored = IPadInputSession(defaults: defaults,clock: { 0 },automaticallyTicks: false)
-        XCTAssertEqual(restored.touchMode,.direct); XCTAssertFalse(restored.scrollInertiaEnabled); XCTAssertTrue(restored.reverseScrollEnabled)
+        XCTAssertEqual(restored.touchMode,.trackpad); XCTAssertFalse(restored.scrollInertiaEnabled); XCTAssertTrue(restored.reverseScrollEnabled)
     }
 }
 

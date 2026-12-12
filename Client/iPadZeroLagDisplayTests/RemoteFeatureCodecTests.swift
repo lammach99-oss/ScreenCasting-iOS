@@ -12,7 +12,7 @@ final class RemoteFeatureCodecTests: XCTestCase {
             XCTAssertTrue(features.begin(now: 0))
             let bytes = try XCTUnwrap(features.pong(flags: RemoteClipboardProtocol.marker, now: 1,
                 requestRemoteFiles: capabilities.allowsFileTransfer, requestClipboard: true))
-            let expected: UInt64 = family == .phone ? 0x17 : 0x11f
+            let expected: UInt64 = family == .phone ? 0x17 : 0x117
             XCTAssertEqual(RemoteFeaturesMessage.decode(bytes)?.features, expected | RemoteClipboardProtocol.features)
         }
     }
@@ -104,10 +104,10 @@ final class RemoteFeatureCodecTests: XCTestCase {
     func testPhaseARecognizesButDoesNotRequestNewFeatures() throws {
         let new: UInt64 = 0x700
         XCTAssertEqual(RemoteFeatureNegotiation.knownFeatures & new, new)
-        var negotiation = RemoteFeatureNegotiation(requestedFeatures: 0x1f | new)
+        var negotiation = RemoteFeatureNegotiation(requestedFeatures: RemoteFeatureNegotiation.trackpadFeatures | new)
         XCTAssertTrue(negotiation.begin(now: 0))
         let request = try XCTUnwrap(negotiation.pong(flags: RemoteFeatureNegotiation.supportedFlag, now: 1))
-        XCTAssertEqual(RemoteFeaturesMessage.decode(request)?.features, 0x1f)
+        XCTAssertEqual(RemoteFeaturesMessage.decode(request)?.features, 0x17)
         XCTAssertFalse(negotiation.result(flags: 0, payload: RemoteFeaturesMessage(features: new).encode()))
         XCTAssertEqual(negotiation.accepted, 0)
     }
@@ -171,13 +171,13 @@ final class RemoteFeatureCodecTests: XCTestCase {
 
     func testRemoteAudioRequestsFeatureOnlyWithOptInAndAcceptsViewOnlyGrant() throws {
         for preferred in [false, true] {
-            var negotiation = RemoteFeatureNegotiation(requestedFeatures: 0x1f)
+            var negotiation = RemoteFeatureNegotiation(requestedFeatures: RemoteFeatureNegotiation.trackpadFeatures)
             XCTAssertTrue(negotiation.begin(now: 0))
             let request = try XCTUnwrap(negotiation.pong(flags: 0x4000, now: 1, requestRemoteAudio: preferred))
-            XCTAssertEqual(RemoteFeaturesMessage.decode(request)?.features, preferred ? 0x21f : 0x1f)
+            XCTAssertEqual(RemoteFeaturesMessage.decode(request)?.features, preferred ? 0x217 : 0x17)
             XCTAssertEqual(negotiation.result(flags: 0, payload: RemoteFeaturesMessage(features: 0x200).encode()), preferred)
         }
-        var legacy = RemoteFeatureNegotiation(requestedFeatures: 0x1f)
+        var legacy = RemoteFeatureNegotiation(requestedFeatures: RemoteFeatureNegotiation.trackpadFeatures)
         XCTAssertTrue(legacy.begin(now: 0))
         XCTAssertNil(legacy.pong(flags: 0, now: 1, requestRemoteAudio: true))
     }
@@ -304,13 +304,13 @@ final class RemoteFeatureCodecTests: XCTestCase {
     }
 
     func testRemoteFilesRequestRequiresMarkedTimelyPongAndMatchingResult() throws {
-        var oldHost = RemoteFeatureNegotiation(requestedFeatures: 0x1f)
+        var oldHost = RemoteFeatureNegotiation(requestedFeatures: RemoteFeatureNegotiation.trackpadFeatures)
         XCTAssertTrue(oldHost.begin(now: 0))
         XCTAssertNil(oldHost.pong(flags: 0, now: 1, requestRemoteFiles: true))
         let initialProbe = Data(repeating: 1, count: 16)
         let retryProbe = Data(repeating: 2, count: 16)
         for reply in [initialProbe, retryProbe] {
-            var late = RemoteFeatureNegotiation(requestedFeatures: 0x1f)
+            var late = RemoteFeatureNegotiation(requestedFeatures: RemoteFeatureNegotiation.trackpadFeatures)
             XCTAssertTrue(late.begin(now: 0))
             late.recordProbe(initialProbe, clipboard: false)
             XCTAssertTrue(late.expire(now: 2))
@@ -320,15 +320,15 @@ final class RemoteFeatureCodecTests: XCTestCase {
             XCTAssertNil(late.consumeProbeReply(initialProbe))
             XCTAssertNil(late.consumeProbeReply(retryProbe))
             let lateRequest = try XCTUnwrap(late.pong(flags: 0x4000, now: 2.5, requestRemoteFiles: true))
-            XCTAssertEqual(RemoteFeaturesMessage.decode(lateRequest)?.features, 0x11f)
-            XCTAssertTrue(late.result(flags: 0, payload: RemoteFeaturesMessage(features: 0x11f).encode()))
-            XCTAssertEqual(late.accepted, 0x11f)
+            XCTAssertEqual(RemoteFeaturesMessage.decode(lateRequest)?.features, 0x117)
+            XCTAssertTrue(late.result(flags: 0, payload: RemoteFeaturesMessage(features: 0x117).encode()))
+            XCTAssertEqual(late.accepted, 0x117)
         }
-        for mask in [UInt64(0x1f), 0x11f] {
-            var peer = RemoteFeatureNegotiation(requestedFeatures: 0x1f)
+        for mask in [UInt64(0x17), 0x117] {
+            var peer = RemoteFeatureNegotiation(requestedFeatures: RemoteFeatureNegotiation.trackpadFeatures)
             XCTAssertTrue(peer.begin(now: 0))
             let request = try XCTUnwrap(peer.pong(flags: 0x4000, now: 1, requestRemoteFiles: true))
-            XCTAssertEqual(RemoteFeaturesMessage.decode(request)?.features, 0x11f)
+            XCTAssertEqual(RemoteFeaturesMessage.decode(request)?.features, 0x117)
             XCTAssertEqual(peer.accepted, 0)
             XCTAssertTrue(peer.result(flags: 0, payload: RemoteFeaturesMessage(features: mask).encode()))
             XCTAssertEqual(peer.accepted & 0x100, mask & 0x100)

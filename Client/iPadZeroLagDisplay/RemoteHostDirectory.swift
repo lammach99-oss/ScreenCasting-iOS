@@ -135,7 +135,17 @@ enum RemoteAdmissionRejection: Error, Equatable {
 enum RemoteSessionPolicy {
     static let remoteServiceType = "_sc-remote._tcp"
 
-    /// Every success is a Remote IP dial on NetworkManager.remoteControlPort.
+    /// A discovered address keeps its original scoped link until the final dial.
+    static func endpoint(for address: RemoteHostAddress, intent: RemoteIntent) -> NWEndpoint? {
+        guard let port = NWEndpoint.Port(rawValue: NetworkManager.remoteControlPort) else { return nil }
+        if case .discovered(_, let target) = intent, let link = target?.discoveryLink {
+            guard link.isLive, let host = link.dialHost(address.host) else { return nil }
+            return .hostPort(host: host, port: port)
+        }
+        return .hostPort(host: RemoteHostAddress.networkHost(address.host), port: port)
+    }
+
+    /// Every success is a Remote dial on NetworkManager.remoteControlPort.
     static func admit(_ intent: RemoteIntent, for capabilities: ClientDeviceCapabilities,
                       current: RemoteIntent.ResumeContext? = nil) -> Result<RemoteHostAddress, RemoteAdmissionRejection> {
         guard capabilities.allowsRemoteControl else { return .failure(.unsupportedFamily) }

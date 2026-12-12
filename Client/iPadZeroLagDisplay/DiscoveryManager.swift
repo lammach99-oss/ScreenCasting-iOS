@@ -352,7 +352,8 @@ public class DiscoveryManager: ObservableObject {
     private let resolveService: ServiceResolver
     private var resolutions: [DiscoveryAdvertisement.Key: (id: UUID, cancel: () -> Void)] = [:]
     private var resolved: [DiscoveryAdvertisement.Key: RemoteRow] = [:]
-    private let makeBrowser: () -> any DiscoveryBrowser
+    private let makeBrowser: (String) -> any DiscoveryBrowser
+    private(set) var purpose: DashboardTab?
     private var browser: (any DiscoveryBrowser)?
     private var browseGeneration: UInt64 = 0
     private let browserQueue = DispatchQueue(label: "com.iPadCasting.discovery", qos: .userInitiated)
@@ -371,33 +372,35 @@ public class DiscoveryManager: ObservableObject {
              return { resolver.cancel() }
          }) {
         self.capabilities = capabilities
-        let type = capabilities.allowsCasting ? "_screencasting._tcp" : RemoteSessionPolicy.remoteServiceType
-        self.makeBrowser = { browserForType(type) }
+        self.makeBrowser = browserForType
         self.resolveService = resolveService
     }
 
-    /// Starts scanning for local ScreenCasting services (`_screencasting._tcp`).
     public func startBrowsing() {
-        stopBrowsing()
+        startBrowsing(for: capabilities.allowsCasting ? .secondDisplay : .remoteControl)
+    }
 
-        guard capabilities.allowsRemoteControl else { return }
+    func startBrowsing(for tab: DashboardTab) {
+        stopBrowsing()
+        guard capabilities.allowsRemoteControl, tab.remoteControlMode || capabilities.allowsCasting else { return }
+        purpose = tab
         let generation = browseGeneration
-        let browser = makeBrowser()
+        let browser = makeBrowser(tab.serviceType)
         self.browser = browser
         isBrowsing = true
         browser.start(queue: browserQueue, results: { [weak self] endpoints in
             DispatchQueue.main.async {
                 guard let self, self.browseGeneration == generation else { return }
-                if !self.capabilities.allowsCasting {
+                if tab.remoteControlMode {
+                    guard self.status != .denied, self.status != .failed else { return }
                     self.updateRemoteResults(Set(endpoints), generation: generation)
                     return
                 }
-                let hosts = endpoints.map { advertisement -> DiscoveredHost in
+                let hosts = endpoints.compactMap { advertisement -> DiscoveredHost? in
                     let endpoint = advertisement.key.endpoint
-                    if case .service(let name, _, _, _) = endpoint {
-                        return DiscoveredHost(name: name, endpoint: endpoint)
-                    }
-                    return DiscoveredHost(name: "ScreenCasting Host", endpoint: endpoint)
+                    guard case .service(let name, let type, _, _) = endpoint,
+                          [tab.serviceType, tab.serviceType + "."].contains(type.lowercased()) else { return nil }
+                    return DiscoveredHost(name: name, endpoint: endpoint)
                 }
                 self.discoveredHosts = hosts
                 Self.logger.notice("[ScreenCasting][BONJOUR_RESULTS] count=\(hosts.count, privacy: .public)")
@@ -405,7 +408,7 @@ public class DiscoveryManager: ObservableObject {
         }, state: { [weak self] state in
             DispatchQueue.main.async {
                 guard let self, self.browseGeneration == generation else { return }
-                if !self.capabilities.allowsCasting {
+                if tab.remoteControlMode {
                     self.updateRemoteState(state)
                     return
                 }
@@ -437,6 +440,7 @@ public class DiscoveryManager: ObservableObject {
             publishRemoteResults()
         case .waiting(let error), .failed(let error):
             if case .failed = state { stopBrowsing() }
+            else { clearRemoteResults() }
             browserReady = false
             status = Self.failureStatus(error)
         case .cancelled: stopBrowsing()
@@ -501,16 +505,21 @@ public class DiscoveryManager: ObservableObject {
         }
     }
 
-    /// Stops browsing for local mDNS services.
-    public func stopBrowsing() {
-        browseGeneration &+= 1
+    private func clearRemoteResults() {
         resolutions.values.forEach { $0.cancel() }
         resolutions.removeAll()
         resolved.values.forEach { $0.target.discoveryLink?.invalidate() }
         resolved.removeAll()
+        if !remoteRows.isEmpty { remoteRows = [] }
+    }
+
+    /// Stops browsing for local mDNS services.
+    public func stopBrowsing() {
+        purpose = nil
+        browseGeneration &+= 1
+        clearRemoteResults()
         browserReady = false
         status = .browsing
-        if !remoteRows.isEmpty { remoteRows = [] }
         browser?.cancel()
         browser = nil
         isBrowsing = false

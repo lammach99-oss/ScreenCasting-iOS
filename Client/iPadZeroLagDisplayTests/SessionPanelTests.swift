@@ -394,17 +394,37 @@ final class SessionPanelTests: XCTestCase {
         }
     }
 
+    @MainActor func testViewportAndFocusChangesRetireHeldTrackpadInput() {
+        let session = IPadInputSession(clock: { 0 }, automaticallyTicks: false)
+        let view = PencilUIKitView(frame: .zero)
+        view.inputSession = session
+        var events = [IPadInputEvent]()
+        session.configure(identity: "surface", point: true, type: true, direct: true, zoom: true,
+                          reason: nil) { events.append($0) }
+        session.engine.begin(id: 1, pencil: false, point: .zero, normalized: .zero, tapCount: 2)
+        view.retireViewportContacts()
+        session.engine.end(id: 1, point: .zero, normalized: .zero, cancelled: false)
+        XCTAssertEqual(events, [.button(1, 0, 1), .button(1, 1, 1)])
+        events.removeAll()
+        session.engine.begin(id: 2, pencil: true, point: .zero, normalized: .zero)
+        session.retireFocus()
+        session.engine.move(id: 2, point: CGPoint(x: 10, y: 10), normalized: CGPoint(x: 1, y: 1))
+        XCTAssertEqual(events, [.button(1, 0, 2), .button(1, 1, 2)])
+        XCTAssertFalse(session.canPoint)
+        XCTAssertFalse(session.canType)
+    }
+
     @MainActor func testPanelOpeningRetiresPointerBeforePhysicalModifier() {
         let session = IPadInputSession(clock: { 0 }, automaticallyTicks: false)
         var events: [IPadInputEvent] = []
         session.configure(identity: "panel", point: true, type: true, direct: true, zoom: true,
                           reason: nil, sink: { events.append($0) })
-        session.engine.mode = .direct
+        session.engine.mode = .trackpad
         session.engine.hardware(usage: 0xe0, down: true)
-        session.engine.begin(id: 1, pencil: false, point: .zero, normalized: .zero)
+        session.engine.begin(id: 1, pencil: false, point: .zero, normalized: .zero, tapCount: 2)
         events.removeAll()
         session.panelPresentationChanged(true)
-        XCTAssertEqual(events, [.touch(.cancel, 1, .zero, 255), .key(0xe0, 1)])
+        XCTAssertEqual(events, [.button(1, 1, 1), .key(0xe0, 1)])
         session.panelPresentationChanged(false)
         events.removeAll()
         session.engine.hardware(usage: 0xe0, down: true)
@@ -469,7 +489,7 @@ final class SessionPanelTests: XCTestCase {
         var events: [IPadInputEvent] = []
         input.configure(identity: "panel", point: true, type: true, direct: true, zoom: true,
                         reason: nil, sink: { events.append($0) })
-        input.engine.mode = .direct
+        input.engine.mode = .trackpad
         input.engine.hardware(usage: 0xe1, down: true)
         var opened = 0
         input.engine.openSettings = {
@@ -488,10 +508,71 @@ final class SessionPanelTests: XCTestCase {
         }
         XCTAssertEqual(opened, 1)
         XCTAssertEqual(events.filter { $0 == .key(0xe1, 1) }.count, 1)
-        XCTAssertEqual(events.filter { if case .touch(.cancel, _, _, _) = $0 { return true }; return false }.count, 1)
+        XCTAssertFalse(events.contains { if case .touch = $0 { return true }; return false })
         let retired = events
         input.releaseAll()
         XCTAssertEqual(events, retired, "Panel retirement must remain idempotent")
+    }
+
+    @MainActor func testCastStillUsesCursorOwnershipMessages() async {
+        let network = NetworkManager(capabilities: .init(family: .pad))
+        defer { network.stopForTesting() }
+        let peer = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: false)
+        await drainPanelPublications(network)
+        XCTAssertNil(network.cursorOwnershipState)
+        for owner in [CursorOwnershipState.hostActive, .clientActive] {
+            network.receiveCaptureTargetWireForTesting(type: .cursorOwnership,
+                payload: CursorOwnershipCommand(state: owner).encode(), generation: peer.generation, connection: peer.connection)
+            await drainPanelPublications(network)
+            XCTAssertEqual(network.cursorOwnershipState, owner)
+        }
+    }
+
+    @MainActor func testRemoteCursorOwnershipIsBoundToConnection() async throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
+        let network = NetworkManager(userDefaults: defaults, capabilities: .init(family: .pad))
+        let context = RemoteMonitorStateTests.context()
+        let move = RemotePointerCommand(kind: 1, button: 0, token: context.token, a: 4, b: -2)
+        let sent = expectation(description: "Relative movement reaches the Remote writer without message 42")
+        network.controlSendForAudioTesting = { data, done in
+            if data.count >= WireProtocol.headerSize, data[5] == WireMessageType.remotePointer.rawValue,
+               RemotePointerCommand.decode(Data(data.dropFirst(WireProtocol.headerSize))) == move {
+                sent.fulfill()
+            }
+            done(nil)
+        }
+        defer { network.stopForTesting() }
+        let peer = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 0x17)
+        await drainPanelPublications(network)
+        XCTAssertNil(network.trackpadBlockReason)
+        XCTAssertEqual(network.cursorOwnershipState, .hostActive)
+        network.receiveRemoteMonitorContextForTesting(context, keyframe: true)
+        await drainPanelPublications(network)
+        let input = IPadInputSession(defaults: defaults, automaticallyTicks: false)
+        input.bind(network, active: true)
+        XCTAssertTrue(input.canPoint)
+        XCTAssertTrue(input.canType)
+        input.engine.nudge(CGPoint(x: 4, y: -2))
+        await fulfillment(of: [sent], timeout: 2)
+        for owner in [CursorOwnershipState.hostActive, .clientActive] {
+            network.receiveCaptureTargetWireForTesting(type: .cursorOwnership,
+                payload: CursorOwnershipCommand(state: owner).encode(), generation: peer.generation, connection: peer.connection)
+            await drainPanelPublications(network)
+            XCTAssertNil(network.trackpadBlockReason)
+            XCTAssertEqual(network.cursorOwnershipState, .hostActive)
+        }
+        _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.receiveCaptureTargetWireForTesting(type: .cursorOwnership,
+            payload: CursorOwnershipCommand(state: .hostActive).encode(), generation: peer.generation, connection: peer.connection)
+        await drainPanelPublications(network)
+        XCTAssertNil(network.cursorOwnershipState)
+        XCTAssertNotNil(network.trackpadBlockReason)
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 1)
+        await drainPanelPublications(network)
+        XCTAssertNil(network.cursorOwnershipState)
+        XCTAssertEqual(network.trackpadBlockReason, "View only. This PC does not support relative pointer movement.")
     }
 
     /// Exercise the previously unopened branch, including every eagerly built input section.
@@ -505,7 +586,7 @@ final class SessionPanelTests: XCTestCase {
             defer { network.stopForTesting() }
             network.beginTransferWriterForTesting()
             if variant == "remote" {
-                network.beginRemoteMonitorForTesting(acceptedFeatures: 0x1f)
+                network.beginRemoteMonitorForTesting(acceptedFeatures: 0x17)
             } else if variant != "unavailable" {
                 network.receiveCaptureTargetWireForTesting(type: .displayCapabilities,
                     payload: CaptureTargetIntegrationTests.modes, flags: variant.hasPrefix("typed") ? 0x7c00 : 0x6000,
@@ -761,16 +842,12 @@ final class SessionPanelTests: XCTestCase {
         XCTAssertEqual(locked.reason, "Screen switching is off on the PC.")
     }
 
-    func testTouchChoicesNeverPresentUnsupportedDirectAsSelected() {
-        let unsupported = RemoteTouchPresentation(mode: .direct, canPoint: true, canDirect: false)
-        XCTAssertFalse(unsupported.directSelected)
-        XCTAssertFalse(unsupported.enabled(.direct))
-        XCTAssertTrue(unsupported.enabled(.trackpad))
-        let denied = RemoteTouchPresentation(mode: .trackpad, canPoint: false, canDirect: true)
-        XCTAssertFalse(denied.enabled(.direct))
-        XCTAssertFalse(denied.enabled(.trackpad))
-        XCTAssertTrue(RemoteTouchPresentation(mode: .direct, canPoint: true, canDirect: true).directSelected)
-        XCTAssertEqual(unsupported.helper, "Direct sends Windows touch. Trackpad moves the PC mouse pointer.")
+    func testSavedDirectShowsTrackpadHelpOnly() {
+        for mode in [GestureGuideMode.casting, .remote(.direct), .input(.direct)] {
+            XCTAssertEqual(mode.touchMode, .trackpad)
+            XCTAssertTrue(GestureGuideContent.helper(for: mode).contains("Trackpad"))
+            XCTAssertFalse(GestureGuideContent.items(for: mode).contains { $0.result.contains("absolute") })
+        }
     }
 
     func testSharedInputControlsAreNotGatedOnRemoteNegotiation() throws {
@@ -793,9 +870,9 @@ final class SessionPanelTests: XCTestCase {
     func testUnavailableDirectIsHiddenAndAvailableModesKeepTheirHints() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         let controls = try String(contentsOf: root.appendingPathComponent("iPadZeroLagDisplay/RemoteControl/RemoteMouseControls.swift"), encoding: .utf8)
-        XCTAssertTrue(controls.contains("if presentation.enabled(.direct)"))
-        XCTAssertTrue(controls.contains("inputSession.unavailableReason ?? RemoteTouchPresentation.directUnavailable"))
-        XCTAssertTrue(controls.contains(": presentation.helper"))
+        XCTAssertFalse(controls.contains("modeButton(.direct"))
+        XCTAssertTrue(controls.contains("Trackpad"))
+        XCTAssertTrue(controls.contains("inputSession.unavailableReason"))
     }
 
     func testActionsReflowByAvailableWidthAndAccessibilityTextSize() {
@@ -1129,11 +1206,11 @@ extension SessionPanelTests {
 extension SessionPanelTests {
     func testPencilHelpMatchesTouchAndPointerCapabilities() {
         let casting = GestureGuideContent.helper(for: .input(.direct)) + GestureGuideContent.pencil(for: .input(.direct))
-        XCTAssertTrue(casting.contains("always points absolutely"))
+        XCTAssertTrue(casting.contains("moves the pointer relatively"))
         XCTAssertTrue(casting.contains("No Windows pen, pressure or tilt"))
         XCTAssertFalse(casting.contains("acts like a pen"))
         let trackpad = GestureGuideContent.pencil(for: .input(.trackpad))
-        XCTAssertTrue(trackpad.contains("always points absolutely"))
+        XCTAssertTrue(trackpad.contains("moves the pointer relatively"))
         XCTAssertTrue(trackpad.contains("No Windows pen, pressure or tilt"))
     }
 }

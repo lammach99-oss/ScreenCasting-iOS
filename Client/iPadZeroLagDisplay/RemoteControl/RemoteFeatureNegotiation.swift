@@ -130,7 +130,12 @@ struct RemoteFeatureNegotiation {
     static let phaseAFeatures = remoteFileFeature | remoteAudioFeature | remoteSecureDesktopFeature | remoteSasAvailabilityFeature
     static let knownFeatures: UInt64 = 0x1f | realtimeFeatures | remoteVideoStandby | RemoteWakeInfo.feature | phaseAFeatures | RemoteClipboardProtocol.features
     private var requestedFeatures: UInt64
-    // Input-only callers retain their mask; remote sessions explicitly request 0x1f.
+    static let trackpadFeatures: UInt64 = 0x17
+    static func trackpadSession() -> Self {
+        Self(requestedFeatures: trackpadFeatures | remoteVideoStandby)
+    }
+
+    // Keep explicit masks available to the compatibility codec.
     init(requestedFeatures: UInt64 = 3) {
         let deferred = RemoteClipboardProtocol.features | Self.realtimeFeatures
         self.requestedFeatures = requestedFeatures & ~(Self.phaseAFeaturesEnabled ? deferred : deferred | Self.phaseAFeatures)

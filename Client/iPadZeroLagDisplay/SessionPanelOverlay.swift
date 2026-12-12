@@ -270,8 +270,8 @@ struct SessionConnectionPresentation {
     private var session: SessionPanelSnapshot {
         // Opening the panel pauses surface input. Panel input still uses the shared session's capabilities.
         let canUseRemoteInput = networkManager.isRemoteControlSession && (inputSession.canPoint || inputSession.canType)
-        let control: ScreenPickerSnapshot.Control = canUseRemoteInput
-            ? .on : picker.control
+        let control: ScreenPickerSnapshot.Control = networkManager.trackpadBlockReason != nil
+            ? .viewOnly : (canUseRemoteInput ? .on : picker.control)
         return .make(hostLabel: hostLabel, transport: networkManager.transferSnapshot.transport,
                      connection: networkManager.connectionState, control: control, mirrorLabel: picker.currentLabel,
                      kind: kind, tailnet: tailnetTarget)
@@ -1028,9 +1028,11 @@ struct SessionConnectionPresentation {
     @MainActor private struct TouchSection: View {
         let owner: SessionPanelOverlay
         var body: some View {
-            if owner.inputPresentation.showsTouch {
+            if let reason = owner.networkManager.trackpadBlockReason {
+                Text(reason).font(.subheadline).fixedSize(horizontal: false, vertical: true)
+            } else if owner.inputPresentation.showsTouch {
                 VStack(alignment: .leading, spacing: 8) {
-                    owner.sectionTitle("Touch")
+                    owner.sectionTitle("Trackpad")
                     RemoteMouseControls()
                     owner.separator()
                     owner.moreInput
@@ -1062,7 +1064,7 @@ struct SessionConnectionPresentation {
                     Toggle("Reverse scroll direction", isOn: Binding(get: { owner.inputSession.reverseScrollEnabled },
                                                                       set: { owner.inputSession.setReverseScroll($0) }))
                         .font(.subheadline).frame(minHeight: 44).disabled(!owner.inputSession.canPoint)
-                    Text("Inertia affects finger wheel scrolling. Reverse affects wheel direction. Windows controls native one-finger touch pan.")
+                    Text("Inertia affects finger wheel scrolling. Reverse affects wheel direction.")
                         .font(.footnote).foregroundStyle(Color(ink: SessionInk.secondary))
                         .fixedSize(horizontal: false, vertical: true)
                     owner.actionButton("Gesture help", icon: "hand.draw", compact: true,

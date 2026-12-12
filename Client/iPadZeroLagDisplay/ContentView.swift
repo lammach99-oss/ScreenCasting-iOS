@@ -595,6 +595,9 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: isPINPhase)
         .onChange(of: networkManager.connectionState) { _, newState in connectionStateChanged(newState) }
+        .onChange(of: remoteControlMode) { _, _ in
+            updateWifiBrowsing(for: networkManager.connectionState)
+        }
         .onChange(of: discoveryManager.discoveredHosts) { _, hosts in
             networkManager.updateDiscoveredWifiEndpoints(hosts.map(\.endpoint))
         }
@@ -757,7 +760,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
         let inputActive = pairInputAllowed && scenePhase == .active && !isSheetPresented && !showGestureGuide
         return RemoteSessionInputConfiguration(remote: networkManager.isRemoteControlSession,
             connected: streamManager.isConnected,
-            active: inputActive && !isSessionPanelOpen,
+            active: inputActive && !isSessionPanelOpen && networkManager.trackpadBlockReason == nil,
             generation: networkManager.remoteKeyboardGeneration,
             features: networkManager.remoteInputFeatures, context: networkManager.remoteInputContext,
             ready: networkManager.remoteInputReady, revision: networkManager.remoteInputRevision,
@@ -851,8 +854,11 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
     }
 
     private func setWifiBrowsing(_ on: Bool) {
-        guard (!on || focus == nil), on != discoveryManager.isBrowsing else { return }
-        if on { discoveryManager.startBrowsing() } else { discoveryManager.stopBrowsing() }
+        if !on {
+            if discoveryManager.isBrowsing { discoveryManager.stopBrowsing() }
+        } else if focus == nil, discoveryManager.purpose != dashboardTab {
+            discoveryManager.startBrowsing(for: dashboardTab)
+        }
     }
 
     /// Idle auto-disconnect: armed only while the scene is active; a rendered picture of the
@@ -898,7 +904,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
         switch state {
         case .listening: setWifiBrowsing(false)
         case .idle, .disconnected: setWifiBrowsing(true)
-        case .connecting, .awaitingHostIdentity, .awaitingPIN, .submittingPIN, .authFailed, .streaming: setWifiBrowsing(!usbChosen)
+        case .connecting, .awaitingHostIdentity, .awaitingPIN, .submittingPIN, .authFailed, .streaming: setWifiBrowsing(remoteControlMode || !usbChosen)
         }
     }
 
@@ -1292,7 +1298,8 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                     owner.lastHostLabel = entry.host
                     owner.lastWifiHostLabel = entry.host
                     owner.recentRemoteHosts = RecentRemoteHostStore.record(host: entry.host, remoteControl: entry.remoteControl)
-                    owner.networkManager.connect(to: entry.host, port: entry.port)
+                    if entry.remoteControl { owner.networkManager.connect(remote: .recent(entry)) }
+                    else { owner.networkManager.connect(to: entry.host, port: entry.port) }
                 } label: {
                     recentConnectLabel(entry, connected: live, display: display, modeText: modeText)
                 }
@@ -1519,20 +1526,6 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                         }
                     },
                     onTouchBoundsChanged: { _ in },
-                    onPencilInput: { _ in },
-                    onSendTouchEvent: { type, x, y, pressure in
-                        owner.networkManager.sendTouchEvent(
-                            type: type,
-                            x: x,
-                            y: y,
-                            pressure: pressure)
-                    },
-                    onDirectTouchContact: { command in
-                        owner.networkManager.sendDirectTouchContact(command)
-                    },
-                    onPointerInput: { command in
-                        owner.networkManager.sendPointerInput(command)
-                    },
                     onOpenSettings: {
                         // The 3-finger tap opens the session panel; Settings is one tap inside it.
                         owner.isSessionPanelOpen = true
@@ -1687,6 +1680,8 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                 TailnetCastingPCs(owner: owner)
                 owner.discoveredPCs
                 owner.usbCard
+            } else {
+                RemoteLANPCs(owner: owner)
             }
             owner.ipEntry
             if owner.dashboardTab == .remoteControl {
@@ -1918,6 +1913,39 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
         }
     }
 
+    @MainActor private struct RemoteLANPCs: View {
+        let owner: SessionScreen
+        var body: some View {
+            let discovery = owner.discoveryManager
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Remote PCs on this Wi-Fi").font(.footnote).foregroundStyle(Color.inkSecondary)
+                if discovery.status == .denied || discovery.status == .failed {
+                    DiscoveryFailureView(owner: owner)
+                } else if discovery.remoteRows.isEmpty {
+                    Text("No Remote PCs found yet. You can also enter the PC's address.")
+                        .font(.footnote).foregroundStyle(Color.inkSecondary)
+                } else {
+                    ForEach(discovery.remoteRows) { row in
+                        Button {
+                            guard owner.dashboardTab == .remoteControl, discovery.status == .browsing,
+                                  row.target.discoveryLink?.isLive == true else { return }
+                            owner.usbChosen = false
+                            owner.enteredPIN = ""
+                            owner.lastHostLabel = row.displayName
+                            owner.hostIP = ""
+                            owner.networkManager.connect(remote: row.intent)
+                        } label: {
+                            Label(row.displayName, systemImage: "desktopcomputer")
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .disabled(owner.isConnectBusy)
+                    }
+                }
+            }
+        }
+    }
+
     @MainActor private struct DiscoveredPCs: View {
         let owner: SessionScreen
         var body: some View {
@@ -1938,6 +1966,8 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                     VStack(spacing: 0) {
                         ForEach(Array(hosts.enumerated()), id: \.element.id) { index, host in
                             Button {
+                                guard owner.dashboardTab == .secondDisplay,
+                                      owner.discoveryManager.discoveredHosts.contains(host) else { return }
                                 owner.usbChosen = false
                                 owner.enteredPIN = ""
                                 owner.hostIP = ""
@@ -1996,9 +2026,11 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                             owner.lastHostLabel = host
                             owner.lastWifiHostLabel = host
                             owner.recentRemoteHosts = RecentRemoteHostStore.record(host: host, remoteControl: owner.remoteControlMode)
-                            owner.networkManager.connect(
-                                to: host,
-                                port: owner.manualHostPort)
+                            if owner.dashboardTab == .remoteControl {
+                                owner.networkManager.connect(remote: .manual(.init(host: host, port: owner.manualHostPort)))
+                            } else {
+                                owner.networkManager.connect(to: host, port: owner.manualHostPort)
+                            }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.large)
@@ -2128,7 +2160,7 @@ struct SecureDesktopCover: View {
                 pin = ""
                 // A rename made from in-session Settings must show on My PCs after disconnect.
                 customNames = PhonePCNameStore().all
-                if phase == .active { discovery.startBrowsing() }
+                if phase == .active { discovery.startBrowsing(for: .remoteControl) }
             }
         }
         .onDisappear { discovery.stopBrowsing(); network.setRemoteClipboardSceneActive(false) }
@@ -2330,7 +2362,7 @@ struct SecureDesktopCover: View {
         case .active:
             network.applicationDidBecomeActive()
             confirmedActive = true
-            if network.connectionState != .streaming { discovery.startBrowsing() }
+            if network.connectionState != .streaming { discovery.startBrowsing(for: .remoteControl) }
         case .inactive, .background:
             settings = false
             addingPC = false

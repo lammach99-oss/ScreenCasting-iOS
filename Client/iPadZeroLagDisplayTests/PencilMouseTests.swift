@@ -127,27 +127,29 @@ import UIKit
         let ticket = MirrorInputTicket(session: 5, uiRevision: 6, epoch: 7, source: 8,
             token: MirrorToken(low: 3, high: 4))
         for kind in 0...2 {
-            let e = engine()
+            let e = IPadInputEngine(clock: { 0 }, trackpadOnly: true)
+            e.enabled = true
             let route = IPadInputRoute(generation: 5, revision: 6, remote: kind == 2, features: 2,
                 context: context, ticket: kind == 1 ? ticket : nil, pointerV2: true)
             var packets: [IPadInputRoute.Packet] = []
             e.emit = { if let packet = route.encode($0) { packets.append(packet) } }
             e.togglePencilRight(); e.begin(id: 1, pencil: true, point: .zero, normalized: .zero)
             e.enabled = false; e.typeEnabled = false; e.retire(); e.retire()
-            XCTAssertEqual(packets.count, 3)
+            XCTAssertEqual(packets.count, 2, "A stationary tip sends only button down and up")
+            guard packets.count == 2 else { continue }
             if kind == 2 {
-                let down = try XCTUnwrap(RemotePointerCommand.decode(packets[1].payload))
-                let up = try XCTUnwrap(RemotePointerCommand.decode(packets[2].payload))
+                let down = try XCTUnwrap(RemotePointerCommand.decode(packets[0].payload))
+                let up = try XCTUnwrap(RemotePointerCommand.decode(packets[1].payload))
                 XCTAssertEqual(down.kind, 2); XCTAssertEqual(down.button, 2)
                 XCTAssertEqual(down.a, 0); XCTAssertEqual(up.a, 1); XCTAssertEqual(up.token, 7)
             } else {
-                let down = try XCTUnwrap(IPadPointerV2Command.decode(packets[1].payload))
-                let up = try XCTUnwrap(IPadPointerV2Command.decode(packets[2].payload))
+                let down = try XCTUnwrap(IPadPointerV2Command.decode(packets[0].payload))
+                let up = try XCTUnwrap(IPadPointerV2Command.decode(packets[1].payload))
                 XCTAssertEqual(down.button, 2); XCTAssertEqual(down.transaction, 1)
                 XCTAssertEqual(up.transaction, down.transaction); XCTAssertTrue(up.terminal)
                 if kind == 1 {
                     let envelope = MirrorInputEnvelope(epoch: ticket.epoch, source: ticket.source, token: ticket.token,
-                        sequence: 1, kind: try XCTUnwrap(MirrorInputKind(rawValue: packets[2].type.rawValue)), payload: packets[2].payload)
+                        sequence: 1, kind: try XCTUnwrap(MirrorInputKind(rawValue: packets[1].type.rawValue)), payload: packets[1].payload)
                     XCTAssertEqual(try MirrorControlCodec.decodeInput(MirrorControlCodec.encodeInput(envelope)).token, ticket.token)
                 }
             }
@@ -213,7 +215,9 @@ import UIKit
         view.contentViewport = VideoContentViewport(rect: CGRect(x: 0.25, y: 0, width: 0.5, height: 1))
         view.layoutSubviews()
         view.routePencilHover(state: .began, point: CGPoint(x: 200, y: 150))
-        XCTAssertEqual(events.last, .pointer(0, 0, 32768, 32768))
+        XCTAssertTrue(events.isEmpty, "First hover anchors relative motion")
+        view.routePencilHover(state: .changed, point: CGPoint(x: 250, y: 150))
+        XCTAssertEqual(events.last, .pointer(1, 0, 300, 0))
         let count = events.count
         view.routePencilHover(state: .changed, point: CGPoint(x: 10, y: 150))
         XCTAssertEqual(events.count, count, "Letterbox cannot move the PC pointer")

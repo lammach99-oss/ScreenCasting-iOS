@@ -74,14 +74,11 @@ struct PhonePointerBatch {
 
     init(defaults: UserDefaults = .standard, clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }, automaticallyTicks: Bool = true) {
         self.defaults = defaults; self.automaticallyTicks = automaticallyTicks
-        if let raw = defaults.string(forKey: Self.touchModeKey), let mode = IPadTouchMode(rawValue: raw) {
-            touchMode = mode
-        } else if defaults.object(forKey: RemoteMouseModeStore.key) != nil {
-            touchMode = RemoteMouseModeStore.load(defaults: defaults).resolved(for: .finger) == .direct ? .direct : .trackpad
-        } else { touchMode = .direct }
+        // Ignore both generations of the old Direct preference without rewriting them.
+        touchMode = .trackpad
         scrollInertiaEnabled = defaults.object(forKey: Self.inertiaKey) as? Bool ?? true
         reverseScrollEnabled = defaults.bool(forKey: Self.reverseKey)
-        engine = IPadInputEngine(clock: clock)
+        engine = IPadInputEngine(clock: clock, trackpadOnly: true)
         engine.mode = touchMode; engine.inertiaEnabled = scrollInertiaEnabled; engine.reverseScroll = reverseScrollEnabled
         engine.emit = { [weak self] event in
             guard let self else { return }
@@ -118,10 +115,9 @@ struct PhonePointerBatch {
         self.identity = identity; self.sink = sink
         if canPoint != point { canPoint = point }
         if canType != type { canType = type }
-        if canDirect != direct { canDirect = direct }
-        let nextReason = reason ?? (touchMode == .direct && !direct ? "Direct touch requires an updated PC host" : nil)
-        if unavailableReason != nextReason { unavailableReason = nextReason }
-        engine.enabled = point && (touchMode == .direct || trackpadAvailable); engine.directAvailable = direct; engine.zoomAvailable = zoom
+        if unavailableReason != reason { unavailableReason = reason }
+        engine.enabled = point && trackpadAvailable
+        engine.zoomAvailable = zoom
         engine.typeEnabled = type
         if point || type { startTickingIfNeeded() }
         else { tickTimer?.invalidate(); tickTimer = nil }
@@ -146,15 +142,8 @@ struct PhonePointerBatch {
         modifiers[modifier] = state
         engine.setModifier(modifier, state)
     }
-    func selectTouchMode(_ mode: IPadTouchMode) {
-        guard touchMode != mode else { return }
-        guard mode != .trackpad || trackpadAvailable else {
-            unavailableReason = "Trackpad requires an updated PC host"; return
-        }
-        releaseAll(); touchMode = mode; engine.mode = mode
-        defaults.set(mode.rawValue, forKey: Self.touchModeKey)
-        unavailableReason = mode == .direct && !canDirect ? "Direct touch requires an updated PC host" : nil
-    }
+    // Old callers may still restore a mode. No preference can enable touch injection.
+    func selectTouchMode(_ mode: IPadTouchMode) {}
     func setScrollInertia(_ enabled: Bool) {
         scrollInertiaEnabled = enabled; engine.inertiaEnabled = enabled
         engine.cancelInertia(); defaults.set(enabled, forKey: Self.inertiaKey)
@@ -170,7 +159,7 @@ struct PhonePointerBatch {
         }
     }
     func beginDrag() {
-        guard canPoint, touchMode != .direct || canDirect else { return }; clearTextHistory?()
+        guard canPoint else { return }; clearTextHistory?()
         engine.withoutCommandRestoration { engine.armDrag() }
     }
     func releaseDrag() { engine.releaseDrag() }
@@ -209,6 +198,7 @@ struct PhonePointerBatch {
     func moveAccessibleTarget(_ direction: IPadNudgeDirection, coarse: Bool) {
         guard canPoint else { return }; clearTextHistory?()
         let step: CGFloat = coarse ? 0.05 : 0.005
+        let previous = accessibleTarget
         switch direction {
         case .up: accessibleTarget.y -= step
         case .down: accessibleTarget.y += step
@@ -216,7 +206,10 @@ struct PhonePointerBatch {
         case .right: accessibleTarget.x += step
         }
         accessibleTarget.x = min(1, max(0, accessibleTarget.x)); accessibleTarget.y = min(1, max(0, accessibleTarget.y))
-        engine.withoutCommandRestoration { engine.accessibleMove(to: accessibleTarget) }
+        let size = sourceSize ?? CGSize(width: 1200, height: 800)
+        let delta = CGPoint(x: (accessibleTarget.x - previous.x) * size.width,
+                            y: (accessibleTarget.y - previous.y) * size.height)
+        engine.withoutCommandRestoration { engine.nudge(delta) }
     }
     func showSoftwareKeyboard() { guard canType else { return }; requestSoftwareKeyboard?() }
     static func preview() -> IPadInputSession { IPadInputSession(automaticallyTicks: false) }

@@ -389,10 +389,10 @@ final class RemoteUdpLaneTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         XCTAssertTrue(RemoteUdpLane.preferred(in: defaults))
         defaults.set(false, forKey: RemoteUdpLane.preferenceKey)
-        var exchange = RemoteFeatureNegotiation(requestedFeatures: 0x201f)
+        var exchange = RemoteFeatureNegotiation.trackpadSession()
         XCTAssertTrue(exchange.begin(now: 0))
         let request = exchange.pong(flags: 0x4000, now: 1, requestRealtimeVideo: RemoteUdpLane.preferred(in: defaults))
-        XCTAssertEqual(request, Data([1,0,0,0,0,0,0,0,0x1f,0x20,0,0,0,0,0,0]))
+        XCTAssertEqual(request, Data([1,0,0,0,0,0,0,0,0x17,0x20,0,0,0,0,0,0]))
     }
 
     func testDescriptionsAndJournalAreRedacted() throws {

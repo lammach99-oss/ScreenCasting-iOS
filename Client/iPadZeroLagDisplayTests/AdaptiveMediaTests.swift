@@ -550,8 +550,8 @@ final class AdaptiveMediaProtocolTests: XCTestCase {
         }
         XCTAssertEqual(discarded,1); XCTAssertEqual(messages,1); XCTAssertEqual(failures,0)
     }
-    @MainActor func testMediaScalingKeepsHeldDirectContactAndSourceRelativeDeltas() throws {
-        let engine=IPadInputEngine(clock:{0}); engine.enabled=true; engine.directAvailable=true
+    @MainActor func testMediaScalingKeepsHeldTrackpadDragAndSourceRelativeDeltas() throws {
+        let engine=IPadInputEngine(clock:{0}, trackpadOnly:true); engine.enabled=true; engine.armDrag()
         var out:[IPadInputEvent]=[]; engine.emit={out.append($0)}
         engine.begin(id:1,pencil:false,point:.zero,normalized:.zero)
         for scale in [1.0,0.75,0.5] {
@@ -564,11 +564,11 @@ final class AdaptiveMediaProtocolTests: XCTestCase {
             engine.relativeScale=CGPoint(x:source.width/rect.width,y:source.height/rect.height)
             engine.move(id:1,point:CGPoint(x:600,y:400),normalized:CGPoint(x:0.5,y:0.5))
             XCTAssertEqual(engine.relativeScale,CGPoint(x:2,y:2))
-            XCTAssertFalse(out.contains { if case .touch(.up,_,_,_)=$0 { return true }; if case .touch(.cancel,_,_,_)=$0 { return true }; return false })
+            XCTAssertFalse(out.contains(.button(1, 1, 1)))
         }
         engine.end(id:1,point:CGPoint(x:600,y:400),normalized:CGPoint(x:0.5,y:0.5),cancelled:false)
-        XCTAssertEqual(out.filter { if case .touch(.down,_,_,_)=$0 { return true }; return false }.count,1)
-        XCTAssertEqual(out.filter { if case .touch(.up,_,_,_)=$0 { return true }; return false }.count,1)
+        engine.releaseDrag()
+        XCTAssertEqual(out, [.button(1, 0, 1), .pointer(1, 0, 1200, 800), .button(1, 1, 1)])
     }
     #if targetEnvironment(simulator)
     @MainActor func testCastingTLSRequiresARenderedIDRAndDeclinesToSavedManual() async throws {
@@ -1265,8 +1265,8 @@ final class AdaptiveMediaProtocolTests: XCTestCase {
 
     @MainActor func testRemoteScaledMediaKeepsTouchPencilAndMouseDragInDesktopCoordinates() throws {
         let container = CGRect(x: 0, y: 0, width: 1200, height: 800)
-        let engine = IPadInputEngine(clock: { 0 })
-        engine.enabled = true; engine.directAvailable = true
+        let engine = IPadInputEngine(clock: { 0 }, trackpadOnly: true)
+        engine.enabled = true
         var events: [IPadInputEvent] = []
         engine.emit = { events.append($0) }
         var priorViewport: VideoContentViewport?
@@ -1290,11 +1290,18 @@ final class AdaptiveMediaProtocolTests: XCTestCase {
             let normalized = try XCTUnwrap(viewport.normalizedPoint(for: center, in: container))
             XCTAssertEqual(normalized, CGPoint(x: 0.5, y: 0.5))
             if priorViewport == nil {
+                let rect = viewport.contentRect(in: container)
+                engine.relativeScale = CGPoint(x: state.desktopSize.width / rect.width, y: state.desktopSize.height / rect.height)
+                engine.pencilExtent = state.desktopSize
+                let next = CGPoint(x: center.x + rect.width / 4, y: center.y)
+                let mapped = try XCTUnwrap(viewport.normalizedPoint(for: next, in: container))
                 engine.begin(id: 1, pencil: false, point: center, normalized: normalized)
-                XCTAssertTrue(events.contains(.touch(.down, 1, normalized, 255)))
-                engine.end(id: 1, point: center, normalized: normalized, cancelled: false)
+                engine.move(id: 1, point: next, normalized: mapped)
+                XCTAssertEqual(events, [.pointer(1, 0, 960, 0)])
+                engine.end(id: 1, point: next, normalized: mapped, cancelled: false)
+                engine.pencilHover(at: mapped)
                 engine.pencilHover(at: normalized)
-                XCTAssertTrue(events.contains(.pointer(0, 0, 32768, 32768)))
+                XCTAssertEqual(events.last, .pointer(1, 0, -960, 0))
                 engine.pencilHover(at: nil)
                 engine.external(point: center, normalized: normalized, buttons: 1)
             } else {

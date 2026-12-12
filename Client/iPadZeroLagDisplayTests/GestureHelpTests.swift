@@ -49,15 +49,15 @@ final class GestureHelpTests: XCTestCase {
         XCTAssertEqual(GestureHint.zoom.toastText, "Zoom")
     }
 
-    func testDirectAndTrackpadExplainNativeTouchAndMouseDifferences() throws {
+    func testSavedDirectAndTrackpadExplainTheSameMouseGestures() throws {
         func result(_ gesture: String, mode: IPadTouchMode) throws -> String {
             try XCTUnwrap(GestureGuideContent.items(for: .input(mode)).first { $0.gesture == gesture }?.result)
         }
-        XCTAssertEqual(try result("Tap", mode: .direct), "Touch tap")
+        XCTAssertEqual(try result("Tap", mode: .direct), "Left click")
         XCTAssertEqual(try result("Tap", mode: .trackpad), "Left click")
-        XCTAssertEqual(try result("Stationary hold", mode: .direct), "Native Windows press-and-hold; no extra right click")
+        XCTAssertEqual(try result("Stationary hold", mode: .direct), "Right click; cancels the left tap")
         XCTAssertEqual(try result("Stationary hold", mode: .trackpad), "Right click; cancels the left tap")
-        XCTAssertTrue(try result("Drag control", mode: .direct).contains("touch"))
+        XCTAssertTrue(try result("Drag control", mode: .direct).contains("left mouse"))
         XCTAssertTrue(try result("Drag control", mode: .trackpad).contains("left mouse"))
         for mode in [IPadTouchMode.direct, .trackpad] {
             XCTAssertEqual(try result("Next tap while dragging", mode: mode), "Release only; no extra click")
@@ -79,12 +79,12 @@ final class GestureHelpTests: XCTestCase {
     func testPencilHelpDescribesTheSamePreciseMouseInBothModes() throws {
         for mode in [IPadTouchMode.direct, .trackpad] {
             let description = GestureGuideContent.pencil(for: .input(mode))
-            XCTAssertTrue(description.contains("always points absolutely"))
+            XCTAssertTrue(description.contains("moves the pointer relatively"))
             XCTAssertTrue(description.contains("5 seconds")); XCTAssertTrue(description.contains("400 ms"))
             XCTAssertTrue(description.contains("No Windows pen, pressure or tilt"))
             XCTAssertFalse(description.contains("native touch contact"))
             XCTAssertEqual(try XCTUnwrap(GestureGuideContent.items(for: .input(mode))
-                .first { $0.gesture == "Pencil" }?.result), "Precise absolute mouse; tip drags with left button")
+                .first { $0.gesture == "Pencil" }?.result), "Relative movement and left-button drag")
         }
     }
 }

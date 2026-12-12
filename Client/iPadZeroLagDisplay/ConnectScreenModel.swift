@@ -8,6 +8,7 @@ enum DashboardTab {
         self = remoteControl ? .remoteControl : .secondDisplay
     }
 
+    var serviceType: String { remoteControlMode ? RemoteSessionPolicy.remoteServiceType : "_screencasting._tcp" }
     var remoteControlMode: Bool { self == .remoteControl }
     var port: UInt16 { remoteControlMode ? NetworkManager.remoteControlPort : 27015 }
 

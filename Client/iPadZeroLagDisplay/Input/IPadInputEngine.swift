@@ -18,7 +18,14 @@ enum IPadInputEvent: Equatable {
     var openSettings: (() -> Void)?
     var physicalKeyIsDown: ((UInt16) -> Bool?)?
     var enabled = false, typeEnabled = false, directAvailable = false, zoomAvailable = false
-    var mode: IPadTouchMode = .direct
+    private let trackpadOnly: Bool
+    private var selectedMode: IPadTouchMode = .direct
+    var mode: IPadTouchMode {
+        get { trackpadOnly ? .trackpad : selectedMode }
+        set { selectedMode = newValue }
+    }
+    private var pencilAnchor: CGPoint?
+    var pencilExtent = CGSize(width: 1200, height: 800)
     var inertiaEnabled = true, reverseScroll = false
     var relativeScale = CGPoint(x: 1,y: 1)
     private(set) var drag: IPadDragState = .idle { didSet { changed?() } }
@@ -99,7 +106,8 @@ enum IPadInputEvent: Equatable {
     private var inertiaStarted: TimeInterval?, inertiaLast: TimeInterval = 0
     private var inertiaDistance: CGFloat = 0
 
-    init(clock: @escaping () -> TimeInterval) {
+    init(clock: @escaping () -> TimeInterval, trackpadOnly: Bool = false) {
+        self.trackpadOnly = trackpadOnly
         self.clock = clock; pencilMouse = PencilMouseState(clock: clock)
     }
     func togglePencilRight() {
@@ -108,6 +116,7 @@ enum IPadInputEvent: Equatable {
     }
     func pencilHover(at p: CGPoint?) {
         guard p == nil || pencilMayStart else { return }
+        if p == nil { pencilAnchor = nil }
         applyPencil(pencilMouse.hover(at: p))
     }
     /// Palm retirement is scoped to direct fingers and their synthetic drag.
@@ -137,7 +146,16 @@ enum IPadInputEvent: Equatable {
             switch effect {
             case .claimFingers: claimPencilScope()
             case let .move(p):
-                if externalButtons.isEmpty { send(.pointer(0, 0, normalized(p.x), normalized(p.y))) }
+                guard externalButtons.isEmpty else { pencilAnchor = nil; continue }
+                if trackpadOnly {
+                    if let anchor = pencilAnchor {
+                        relativePixels(CGPoint(x: (p.x - anchor.x) * pencilExtent.width,
+                                         y: (p.y - anchor.y) * pencilExtent.height))
+                    }
+                    pencilAnchor = p
+                } else {
+                    send(.pointer(0, 0, normalized(p.x), normalized(p.y)))
+                }
             case let .button(b, down): button(b, down)
             }
         }
@@ -145,6 +163,7 @@ enum IPadInputEvent: Equatable {
     }
     private func beginPencil(id: UInt64, at p: CGPoint) {
         guard pencilMayStart, !quarantine.contains(id), pencilMouse.activeID == nil else { return }
+        pencilAnchor = nil
         let effects = pencilMouse.begin(id: id, at: p, pointerAvailable: externalButtons.isEmpty)
         guard !effects.isEmpty else { return }
         // Retire the previous scope before acquiring this action's modifiers.
@@ -155,7 +174,7 @@ enum IPadInputEvent: Equatable {
     private func endPencil(id: UInt64, at p: CGPoint?, cancelled: Bool) {
         guard pencilMouse.activeID == id else { return }
         applyPencil(pencilMouse.end(id: id, at: p, cancelled: cancelled || !pencilMayStart))
-        pencil = nil; endAction("pencil")
+        pencilAnchor = nil; pencil = nil; endAction("pencil")
     }
     private func send(_ e: IPadInputEvent) { emit?(e) }
     private func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat { hypot(a.x - b.x, a.y - b.y) }
@@ -376,7 +395,13 @@ enum IPadInputEvent: Equatable {
             send(.button(b, 1, transaction))
         }
     }
+    func nudge(_ delta: CGPoint) {
+        guard enabled else { return }
+        cancelInertia()
+        relativePixels(delta)
+    }
     func accessibleMove(to p: CGPoint) {
+        guard !trackpadOnly else { return }
         guard enabled else { return }; cancelInertia()
         if drag == .latched, mode == .direct, let n = native {
             touch(.update,id: n.id,at: p)
@@ -550,7 +575,11 @@ enum IPadInputEvent: Equatable {
         }
     }
     private func relative(_ delta: CGPoint) {
-        fractional.x += delta.x * relativeScale.x; fractional.y += delta.y * relativeScale.y
+        relativePixels(CGPoint(x: delta.x * relativeScale.x, y: delta.y * relativeScale.y))
+    }
+    private func relativePixels(_ delta: CGPoint) {
+        guard delta.x.isFinite, delta.y.isFinite else { return }
+        fractional.x += delta.x; fractional.y += delta.y
         let x = Int32(max(-32767,min(32767,fractional.x.rounded(.towardZero))))
         let y = Int32(max(-32767,min(32767,fractional.y.rounded(.towardZero))))
         fractional.x -= CGFloat(x); fractional.y -= CGFloat(y)
@@ -719,7 +748,7 @@ enum IPadInputEvent: Equatable {
         physicalEvidence.removeAll(); actionPhysicalEvidence.removeAll(); uncertainModifiers.removeAll()
         commandEvidence.removeAll(); preferredCommandSide = 0xe3; currentPointerCommand = nil; currentPointerCommandSides.removeAll()
         lastPointerActionEnd = clock()
-        pencil = nil; drag = .idle
+        pencilAnchor = nil; pencil = nil; drag = .idle
         hoverAnchor = nil; neutralRequired = true; resetGesture()
     }
 }
