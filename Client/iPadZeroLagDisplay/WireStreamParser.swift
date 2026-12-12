@@ -103,6 +103,7 @@ final class WireStreamParser {
     private let allowsSasAvailability: () -> Bool
     private let allowsRemoteAudio: () -> Bool
     private let allowsRemoteClipboard: () -> Bool
+    private let allowsRemoteAVC: () -> Bool
     private let allowsRemoteTargets: () -> Bool
     private var state: State = .header
     private var headerBytes = Data(count: WireProtocol.headerSize)
@@ -116,6 +117,7 @@ final class WireStreamParser {
          allowsSecureDesktop: @escaping () -> Bool = { false },
          allowsSasAvailability: @escaping () -> Bool = { false },
          allowsRemoteAudio: @escaping () -> Bool = { false },
+         allowsRemoteAVC: @escaping () -> Bool = { false },
          allowsRemoteTargets: @escaping () -> Bool = { false },
          allowsRemoteClipboard: @escaping () -> Bool = { false }) {
         self.generation = generation
@@ -124,6 +126,7 @@ final class WireStreamParser {
         self.allowsSasAvailability = allowsSasAvailability
         self.allowsRemoteAudio = allowsRemoteAudio
         self.allowsRemoteClipboard = allowsRemoteClipboard
+        self.allowsRemoteAVC = allowsRemoteAVC
         self.allowsRemoteTargets = allowsRemoteTargets
     }
 
@@ -286,6 +289,13 @@ final class WireStreamParser {
             return
         }
 
+        if (135...138).contains(type.rawValue) {
+            guard allowsRemoteAVC(), flags == 0,
+                  (type == .videoConfigV2 && (58...32824).contains(payloadLength)) ||
+                  (type == .videoFailureV1 && payloadLength == 24) else {
+                state = .failed; payload = Data(); onEvent(.failure(.invalidHeader)); return
+            }
+        }
         if (129...134).contains(type.rawValue) {
             guard allowsRemoteTargets(), flags == 0,
                   (type == .targetOffer && (36...6692).contains(payloadLength) && payloadLength % 4 == 0) ||
@@ -519,12 +529,14 @@ final class WireParserQueueDomain {
          allowsSecureDesktop: @escaping () -> Bool = { false },
          allowsSasAvailability: @escaping () -> Bool = { false },
          allowsRemoteAudio: @escaping () -> Bool = { false },
+         allowsRemoteAVC: @escaping () -> Bool = { false },
          allowsRemoteTargets: @escaping () -> Bool = { false },
          allowsRemoteClipboard: @escaping () -> Bool = { false }) {
         self.queue = queue
         parser = WireStreamParser(generation: generation, allowsRemoteFiles: allowsRemoteFiles,
                                   allowsSecureDesktop: allowsSecureDesktop, allowsSasAvailability: allowsSasAvailability,
-                                  allowsRemoteAudio: allowsRemoteAudio, allowsRemoteTargets: allowsRemoteTargets,
+                                  allowsRemoteAudio: allowsRemoteAudio, allowsRemoteAVC: allowsRemoteAVC,
+                                  allowsRemoteTargets: allowsRemoteTargets,
                                   allowsRemoteClipboard: allowsRemoteClipboard)
     }
 

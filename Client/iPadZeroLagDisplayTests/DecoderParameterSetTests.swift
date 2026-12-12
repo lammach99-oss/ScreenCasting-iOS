@@ -205,3 +205,200 @@ private final class DecoderSessionFactorySpy {
         return succeeds
     }
 }
+
+extension DecoderParameterSetTests {
+    // AvcDecoderTests.cs Sps(), Pps(), Idr(), Delta() at 320 x 192.
+    private var remoteAVCConfig: Data {
+        Data([2,0,73,0,2,1,66,30, 9,0,0,0,0,0,0,0,
+              64,1,192,0,64,1,192,0, 60,0,1,0,192,198,45,0,
+              8,1,1,1,13,1,4,2, 1,0,0,0,13,0,4,0, 0,0,0,0,0,0,0,0,
+              103,66,192,30,218,5,6,105,184,8,104,8,16,104,206,60,128])
+    }
+
+    func testRemoteAVCGoldenControlsAndDecoderRejection() throws {
+        XCTAssertEqual(RemoteAVCConfiguration.preferences,
+                       Data([1,0,24,0,2,2,1,1,0,15,112,8,60,0,100,52,0,0,0,0,0,0,0,0]))
+        let config = try XCTUnwrap(RemoteAVCConfiguration(remoteAVCConfig))
+        let ready = Data([2,0,24,0,2,1,0,0,9,0,0,0,0,0,0,0,64,1,192,0,0,0,0,0])
+        XCTAssertNil(config.ack(serial: 8, ready: true))
+        XCTAssertEqual(config.ack(serial: 9, ready: true), ready)
+        var rejected = ready
+        rejected[6] = 2
+        XCTAssertEqual(config.ack(serial: 9, ready: false), rejected)
+        var failed = Data([1,0,24,0,2,2,3,0,9,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0])
+        XCTAssertTrue(RemoteAVCConfiguration.validFailure(failed))
+        failed[8] = 0
+        XCTAssertFalse(RemoteAVCConfiguration.validFailure(failed))
+        for i in [0,2,4,5,6,7,8,16,20,24,28,32,36,38,40,41,44,46,48,56,65,69,70] {
+            var bad = remoteAVCConfig
+            bad[i] = bad[i] == 0 ? 1 : 0
+            XCTAssertNil(RemoteAVCConfiguration(bad), "offset " + String(i))
+        }
+    }
+
+    func testRemoteAVCRequiresMatchingSetsIDRAndSliceReference() throws {
+        let config = try XCTUnwrap(RemoteAVCConfiguration(remoteAVCConfig))
+        let sets = Data([0,0,0,13]) + config.sps + Data([0,0,0,4]) + config.pps
+        let idr = Data([0,0,0,244,101,184,74]) + Data(repeating: 39, count: 240) + Data([128])
+        let delta = Data([0,0,0,5,65,226,40,7,140])
+        XCTAssertTrue(config.accepts(sets + idr, restart: true))
+        XCTAssertTrue(config.accepts(delta, restart: false))
+        XCTAssertFalse(config.accepts(idr, restart: true))
+        XCTAssertFalse(config.accepts(sets + delta, restart: true))
+        XCTAssertFalse(config.accepts(sets + idr, restart: false))
+        var wrong = sets + idr
+        wrong[5] = 77
+        XCTAssertFalse(config.accepts(wrong, restart: true))
+        wrong = sets + idr
+        wrong[sets.count + 5] = 0xb4
+        XCTAssertFalse(config.accepts(wrong, restart: true))
+    }
+
+    func testRemoteAVCSecureDesktopOrChangedSourceRequiresReconnect() throws {
+        let config = try XCTUnwrap(RemoteAVCConfiguration(remoteAVCConfig))
+        func source(_ x: Int32 = 0, _ width: UInt32 = 320, _ desktop: UInt8 = 1,
+                    _ epoch: UInt64 = 1, _ token: UInt64 = 1) -> RemoteInputContextCommand {
+            .init(state: 1, desktop: desktop, token: token, desktopEpoch: epoch,
+                  left: x, top: 0, width: width, height: 192)
+        }
+        XCTAssertTrue(config.matches(source()))
+        XCTAssertFalse(config.matches(source(0, 640)))
+        XCTAssertTrue(RemoteAVCConfiguration.sameSource(source(), source(0, 320, 1, 1, 2)))
+        for changed in [source(1), source(0, 640), source(0, 320, 2), source(0, 320, 1, 2)] {
+            XCTAssertFalse(RemoteAVCConfiguration.sameSource(source(), changed))
+        }
+    }
+}
+
+extension DecoderParameterSetTests {
+    func testCastH264DeltaNALHeadersKeepLengthPrefixAndSkipOnlyAVCSets() throws {
+        for header: UInt8 in [0x41, 0x43, 0x45] {
+            let sample = Data([0,0,0,2,0x67,1, 0,0,0,2,0x68,2, 0,0,0,2,header,3])
+            let ranges = try XCTUnwrap(LengthPrefixedNALScanner.ranges(in: sample))
+            XCTAssertEqual(HevcCanonicalAccessUnit.frameRange(in: sample, nalRanges: ranges, codec: .h264), 12..<18)
+            XCTAssertEqual(HevcCanonicalAccessUnit.frameRange(in: sample, nalRanges: Array(ranges.suffix(1)),
+                codec: .h264), 12..<18)
+            XCTAssertNil(HevcCanonicalAccessUnit.frameRange(in: sample, nalRanges: Array(ranges.suffix(1))))
+        }
+    }
+
+    func testAVCDeltaKeepsFourByteLengthEvenWhenHeaderLooksLikeHEVCVPS() throws {
+        let bytes = Data([0,0,0,5,65,226,40,7,140])
+        let ranges = try XCTUnwrap(LengthPrefixedNALScanner.ranges(in: bytes))
+        XCTAssertEqual(HevcCanonicalAccessUnit.frameRange(in: bytes, nalRanges: ranges, codec: .h264), 0..<9)
+        XCTAssertNil(HevcCanonicalAccessUnit.frameRange(in: bytes, nalRanges: ranges))
+    }
+
+    func testRemoteAVCConfigTimeoutDuplicateFocusParkAndFreshRestart() throws {
+        let config = try XCTUnwrap(RemoteAVCConfiguration(remoteAVCConfig))
+        var stream = RemoteAVCStream()
+        stream.deadline = 9
+        XCTAssertFalse(stream.prepare(config, now: 9))
+        XCTAssertTrue(stream.prepare(config, now: 1))
+        XCTAssertFalse(stream.prepare(config, now: 2))
+        XCTAssertNil(stream.installed(serial: 8, generation: 1, ready: true))
+        let delta = Data([0,0,0,5,65,226,40,7,140])
+        let sets = Data([0,0,0,13]) + config.sps + Data([0,0,0,4]) + config.pps
+        let restart = sets + Data([0,0,0,244,101,184,74]) + Data(repeating: 39, count: 240) + Data([128])
+        XCTAssertEqual(stream.admit(restart, flags: 3, generation: 1, parked: false), .reject)
+        let ack = try XCTUnwrap(stream.installed(serial: 9, generation: 1, ready: true))
+        XCTAssertEqual(stream.admit(restart, flags: 3, generation: 1, parked: false), .reject)
+        var staleAck = ack
+        staleAck[8] = 8
+        XCTAssertFalse(stream.startACK(staleAck))
+        XCTAssertTrue(stream.startACK(ack))
+        XCTAssertFalse(stream.startACK(ack))
+        XCTAssertEqual(stream.admit(delta, flags: 2, generation: 1, parked: false), .reject)
+        XCTAssertEqual(stream.admit(restart, flags: 1, generation: 1, parked: false), .reject)
+        XCTAssertEqual(stream.admit(restart, flags: 3, generation: 1, parked: false), .decode)
+        stream.park()
+        XCTAssertEqual(stream.admit(restart, flags: 3, generation: 1, parked: true), .drop)
+        XCTAssertTrue(stream.resume(serial: 9, generation: 2))
+        XCTAssertEqual(stream.admit(delta, flags: 2, generation: 2, parked: false), .drop)
+        XCTAssertEqual(stream.admit(restart, flags: 3, generation: 2, parked: false), .decode)
+        XCTAssertEqual(stream.admit(delta, flags: 2, generation: 2, parked: false), .decode)
+        stream = RemoteAVCStream()
+        XCTAssertNil(stream.installed(serial: 9, generation: 2, ready: true))
+    }
+
+    #if targetEnvironment(simulator)
+    func testRemoteAVCStaleSuccessfulDecodeCannotUnlockReconnectedDecoder() throws {
+        let decoder = DecoderManager()
+        defer { decoder.invalidate() }
+        let config = try XCTUnwrap(RemoteAVCConfiguration(remoteAVCConfig))
+        decoder.replaceAVCFormatForTesting = { _, _ in true }
+        XCTAssertTrue(decoder.configureH264(sps: config.sps, pps: config.pps))
+        var buffer: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 2, 2, kCVPixelFormatType_32BGRA, nil, &buffer), kCVReturnSuccess)
+        let pixel = try XCTUnwrap(buffer)
+        decoder.setMailboxClockForTesting(to: 100)
+        decoder.onFrameDecoded = { _, _, _ in XCTFail("Stale frame escaped") }
+        decoder.submitDecodeForTesting = { _ in
+            decoder.beginSession(generation: 99)
+            return pixel
+        }
+        decoder.processInputData(Data([0,0,0,3,101,184,74]), sequence: 2, isIDR: true,
+                                 isLengthPrefixed: true, receivedAt: 100)
+        decoder.sessionQueueForTesting.sync {}
+        decoder.submitDecodeForTesting = nil
+        XCTAssertEqual(decoder.currentSessionGeneration, 99)
+        XCTAssertFalse(decoder.hasDecodedAVCRootForTesting)
+        decoder.invalidate()
+        XCTAssertTrue(decoder.usingHEVCForTesting)
+    }
+
+    func testRemoteAVCWriterPreparesBeforeACKAndRejectsUnavailableDecoder() throws {
+        for ready in [false, true] {
+            let suite = UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let network = NetworkManager(userDefaults: defaults)
+            defer { network.stopForTesting() }
+            let sent = expectation(description: "AVC decoder ACK")
+            var writes = [Data]()
+            var prepared = false
+            network.controlSendForAudioTesting = { bytes, done in
+                writes.append(bytes)
+                if bytes[5] == 137 {
+                    XCTAssertTrue(prepared)
+                    sent.fulfill()
+                }
+                done(nil)
+            }
+            let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+            network.beginTransferWriterForTesting()
+            network.decoderForTesting.replaceAVCFormatForTesting = { _, _ in prepared = true; return ready }
+            network.beginRemoteMonitorForTesting(acceptedFeatures: 0x04000003, requestUDP: true, offerAVC: true)
+            network.requestCurrentSettingsForTesting(generation: owner.generation)
+            network.receiveCaptureTargetWireForTesting(type: .videoConfigV2, payload: remoteAVCConfig,
+                                                       generation: owner.generation, connection: owner.connection)
+            wait(for: [sent], timeout: 2)
+            let controls = writes.filter { $0[5] >= 135 }
+            XCTAssertEqual(controls.map { $0[5] }, [135,137])
+            XCTAssertEqual(controls.first.map { Data($0.dropFirst(16)) }, RemoteAVCConfiguration.preferences)
+            let ack = try XCTUnwrap(controls.last)
+            XCTAssertEqual(ack[22], ready ? 0 : 2)
+            XCTAssertEqual(ack[24], 9)
+            XCTAssertFalse(writes.contains { $0[5] == WireMessageType.settingsGet.rawValue || $0[5] == 126 })
+            guard ready else { continue }
+            network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: 1,
+                desktopEpoch: 1, left: 0, top: 0, width: 320, height: 192), keyframe: false)
+            let config = try XCTUnwrap(RemoteAVCConfiguration(remoteAVCConfig))
+            let sets = Data([0,0,0,13]) + config.sps + Data([0,0,0,4]) + config.pps
+            let restart = sets + Data([0,0,0,244,101,184,74]) + Data(repeating: 39, count: 240) + Data([128])
+            var decoded: UInt64?
+            network.captureTargetDecodeForTesting = { _, _, decoder in decoded = decoder }
+            network.receiveCaptureTargetWireForTesting(type: .video, payload: restart, flags: 3, sequence: 23,
+                                                       generation: owner.generation, connection: owner.connection)
+            let generation = try XCTUnwrap(decoded)
+            XCTAssertFalse(network.remoteInputReadyForTesting)
+            let size = CGSize(width: 320, height: 192)
+            network.recordCapturePresentation(sequence: 23, generation: generation &+ 1, sourceSize: size)
+            network.recordCapturePresentation(sequence: 24, generation: generation, sourceSize: size)
+            XCTAssertFalse(network.remoteInputReadyForTesting)
+            network.recordCapturePresentation(sequence: 23, generation: generation, sourceSize: size)
+            XCTAssertTrue(network.remoteInputReadyForTesting)
+        }
+    }
+    #endif
+}

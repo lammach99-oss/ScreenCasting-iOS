@@ -4,6 +4,8 @@ import Network
 /// One selection per pinned TLS connection. Inventory may refresh until selection.
 struct RemoteTargetSession {
     typealias T = RemoteTargetProtocol
+    // Negotiate the chooser before the offer. Only an explicit Start selects a display.
+    static let requestedFeatures: UInt64 = T.targetIntentV1 | T.remoteExtendV1 | 3
     let generation: UInt64
     private(set) var status: T.Status?
     private(set) var revision: UInt64 = 0
@@ -44,7 +46,8 @@ struct RemoteTargetSession {
         case let .offer(session, revision, ttl, physical, extended, rows):
             guard !stopping, access == nil,
                   status == nil || (status == .available && session == nonce && revision > self.revision),
-                  features & T.remoteExtendV1 != 0 || extended != .available else { return false }
+                  features & T.remoteExtendV1 != 0 ||
+                    (extended != .available && !rows.contains(where: { $0.kind == .extend })) else { return false }
             nonce = session
             self.revision = revision
             deadline = now + Double(ttl) / 1000

@@ -672,3 +672,18 @@ final class RemoteUdpLaneTests: XCTestCase {
         XCTAssertFalse(p.lane.needsTimer)
     }
 }
+
+extension RemoteUdpLaneTests {
+    func testClassicAVCExcludesUDPAndIncompatibleFeaturesEvenWhenPreferred() throws {
+        var f = RemoteFeatureNegotiation.trackpadSession()
+        XCTAssertTrue(f.begin(now: 0, offerAVC: true))
+        let bytes = try XCTUnwrap(f.pong(flags: 0x4000, now: 1, requestSecureDesktop: true,
+                                       requestRemoteAudio: true, requestRealtimeVideo: true))
+        XCTAssertEqual(RemoteFeaturesMessage.decode(bytes)?.features, 0x04000013)
+        XCTAssertFalse(f.result(flags: 0, payload: RemoteFeaturesMessage(features: 0x04040013).encode(), now: 1))
+        var next = RemoteFeatureNegotiation.trackpadSession()
+        XCTAssertTrue(next.begin(now: 0))
+        let legacy = try XCTUnwrap(next.pong(flags: 0x4000, now: 1, requestRealtimeVideo: true))
+        XCTAssertEqual(RemoteFeaturesMessage.decode(legacy)?.features, 0x242017)
+    }
+}

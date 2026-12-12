@@ -393,6 +393,7 @@ import SwiftUI
             let manualFallback = owner.networkManager.legacyAutomaticBitrateUnavailable
             let automaticBitrate = owner.draftAdaptiveBitrateEnabled && owner.supportsAudioAndAuto && !manualFallback
             Section {
+                RemoteVideoPicker(network: owner.networkManager)
                 AdaptiveQualityControls(network: owner.networkManager, switchTint: owner.switchTint)
                 Toggle("Automatic bitrate", isOn: Binding(
                     get: { automaticBitrate },
@@ -737,4 +738,57 @@ private extension Notification.Name {
 
 enum PhoneSettingsSection: String, CaseIterable {
     case quality = "Connection", clipboard = "Clipboard", trusted = "Trusted PCs", diagnostics = "Advanced"
+}
+
+@MainActor private struct RemoteVideoMenu: View {
+    @Binding var selection: RemoteVideoPreference
+
+    var body: some View {
+        Picker("Video", selection: $selection) {
+            Text("Automatic (HEVC)").tag(RemoteVideoPreference.automatic)
+            Text("Compatibility (H.264)").tag(RemoteVideoPreference.compatibility)
+        }
+        .pickerStyle(.menu)
+        .font(.subheadline)
+        .tint(Color(uiColor: SessionInk.accent))
+        .frame(minHeight: 44)
+    }
+}
+
+@MainActor struct SavedRemoteVideoPicker: View {
+    let network: NetworkManager
+    let target: WifiReconnectTarget
+    @State private var preference: RemoteVideoPreference?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let preference {
+                RemoteVideoMenu(selection: Binding(get: { preference }, set: { update($0) }))
+                    .accessibilityHint("Applies the next time you connect to this PC.")
+            }
+        }
+        .onAppear { update(nil) }
+    }
+
+    private func update(_ mode: RemoteVideoPreference?) {
+        guard let endpoint = target.endpoint else { return }
+        network.savedRemoteVideo(for: endpoint, setting: mode) { preference = $0 }
+    }
+}
+
+@MainActor struct RemoteVideoPicker: View {
+    @ObservedObject var network: NetworkManager
+
+    var body: some View {
+        if let preference = network.remoteVideoPreference, network.isRemoteControlSession {
+            RemoteVideoMenu(selection: Binding(get: { preference }, set: { network.setRemoteVideoPreference($0) }))
+                .accessibilityHint("Changing video reconnects to this PC.")
+            if let transport = network.remoteVideoTransport {
+                Text("\(transport) · Changing video reconnects to this PC.")
+                    .font(.footnote)
+                    .foregroundStyle(Color(uiColor: SessionInk.secondary))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
 }

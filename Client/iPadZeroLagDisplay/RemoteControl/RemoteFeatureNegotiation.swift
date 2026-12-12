@@ -128,7 +128,8 @@ struct RemoteFeatureNegotiation {
     static let remoteSecureDesktopFeature: UInt64 = 0x400
     static let remoteSasAvailabilityFeature: UInt64 = 0x800
     static let phaseAFeatures = remoteFileFeature | remoteAudioFeature | remoteSecureDesktopFeature | remoteSasAvailabilityFeature
-    static let knownFeatures: UInt64 = 0x1f | realtimeFeatures | remoteVideoStandby | RemoteWakeInfo.feature | phaseAFeatures | RemoteClipboardProtocol.features
+    static let videoSelection: UInt64 = 1 << 26
+    static let knownFeatures: UInt64 = videoSelection | 0x1f | realtimeFeatures | remoteVideoStandby | RemoteWakeInfo.feature | phaseAFeatures | RemoteClipboardProtocol.features
     private var requestedFeatures: UInt64
     static let trackpadFeatures: UInt64 = 0x17
     static func trackpadSession() -> Self {
@@ -147,6 +148,10 @@ struct RemoteFeatureNegotiation {
         return RemoteStandbyClient.containsParameterSetIDR(bytes, ranges: ranges)
     }
 
+    static func physicalTargetSession() -> Self {
+        Self(requestedFeatures: RemoteTargetProtocol.targetIntentV1 | 3)
+    }
+
     static func targetSession() -> Self {
         Self(requestedFeatures: RemoteTargetProtocol.targetIntentV1 | RemoteTargetProtocol.remoteExtendV1 | 0x13)
     }
@@ -154,7 +159,7 @@ struct RemoteFeatureNegotiation {
 
     // Keep explicit masks available to the compatibility codec.
     init(requestedFeatures: UInt64 = 3) {
-        let deferred = RemoteClipboardProtocol.features | Self.realtimeFeatures
+        let deferred = RemoteClipboardProtocol.features | Self.realtimeFeatures | Self.videoSelection
         self.requestedFeatures = requestedFeatures & ~(Self.phaseAFeaturesEnabled ? deferred : deferred | Self.phaseAFeatures)
     }
     private enum Phase { case initial, pong, result, legacy, complete }
@@ -165,6 +170,7 @@ struct RemoteFeatureNegotiation {
     private var retried = false
     private var probeChallenges: [Data: Bool] = [:]
     var nextPongDeadline: TimeInterval? {
+        if phase == .result && offeringAVC { return deadline }
         guard phase == .pong else { return nil }
         return retried ? deadline : retryAt
     }
@@ -175,10 +181,19 @@ struct RemoteFeatureNegotiation {
     private var freshKeyframe = false
     private(set) var revision: UInt64 = 0
 
-    mutating func begin(now: TimeInterval) -> Bool {
+    private(set) var offeringAVC = false
+    var selectedAVC: Bool { accepted & Self.videoSelection != 0 }
+    var blocksLegacyMedia: Bool { offeringAVC || selectedAVC }
+    private var avcDecoder: UInt64?
+    private var avcSubmissions: [UInt32] = []
+
+    mutating func lockLegacyVideo() { offeringAVC = false }
+
+    mutating func begin(now: TimeInterval, offerAVC: Bool = false) -> Bool {
         guard phase == .initial else { return false }
         retryAt = now + Self.pongTimeout
-        deadline = retryAt + Self.pongTimeout
+        offeringAVC = offerAVC && !staged
+        deadline = offeringAVC ? retryAt : retryAt + Self.pongTimeout
         phase = .pong
         return true
     }
@@ -197,8 +212,10 @@ struct RemoteFeatureNegotiation {
 
     // True requests one retry. Either outstanding pong can finish the probe before the deadline.
     mutating func expire(now: TimeInterval) -> Bool {
+        if phase == .result && offeringAVC && now >= deadline { lockLegacyVideo() }
         guard phase == .pong else { return false }
         if now >= deadline {
+            lockLegacyVideo()
             phase = .legacy
             probeChallenges.removeAll()
             return false
@@ -211,7 +228,7 @@ struct RemoteFeatureNegotiation {
                        requestSecureDesktop: Bool = false, requestRemoteAudio: Bool = false, requestWake: Bool = false, requestClipboard: Bool = false,
                        requestRealtimeVideo: Bool = false) -> Data? {
         guard phase == .pong else { return nil }
-        guard now < deadline, flags & Self.supportedFlag != 0 else { phase = .legacy; return nil }
+        guard now < deadline, flags & Self.supportedFlag != 0 else { lockLegacyVideo(); phase = .legacy; return nil }
         if staged {
             phase = .result
             return RemoteFeaturesMessage(features: requestedFeatures).encode()
@@ -224,9 +241,15 @@ struct RemoteFeatureNegotiation {
         if requestClipboard, flags & RemoteClipboardProtocol.marker == RemoteClipboardProtocol.marker, requestedFeatures & 3 == 3 {
             requestedFeatures |= RemoteClipboardProtocol.features
         }
+        if offeringAVC {
+            // Only trackpad, keyboard, files, clipboard and wake can coexist with ordered AVC.
+            requestedFeatures &= 0x13 | Self.remoteFileFeature | RemoteClipboardProtocol.features | RemoteWakeInfo.feature
+            requestedFeatures |= Self.videoSelection
+            deadline = now + (requestRemoteFiles ? 5 : 2)
+        }
         phase = .result; return RemoteFeaturesMessage(features: requestedFeatures).encode()
     }
-    mutating func result(flags: UInt16, payload: Data) -> Bool {
+    mutating func result(flags: UInt16, payload: Data, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
         guard phase == .result else { return false }; phase = .legacy
         guard flags == 0, let message = RemoteFeaturesMessage.decode(payload),
               staged ? RemoteTargetProtocol.validFeatures(message.features) : message.features & ~Self.knownFeatures == 0,
@@ -235,6 +258,8 @@ struct RemoteFeatureNegotiation {
               message.features & Self.remoteSasAvailabilityFeature == 0 || message.features & Self.remoteSecureDesktopFeature != 0,
               message.features & (4 | Self.remoteFileFeature) == 0 || message.features & 3 == 3 else { return false }
         accepted = message.features
+        if !offeringAVC || now >= deadline { accepted &= ~Self.videoSelection }
+        offeringAVC = false
         if accepted & (RemoteClipboardProtocol.features | 3) != (RemoteClipboardProtocol.features | 3) {
             accepted &= ~RemoteClipboardProtocol.features
         }
@@ -247,8 +272,42 @@ struct RemoteFeatureNegotiation {
         videoDesktopEpoch = value.state == 1 && value.desktop == 1 ? value.desktopEpoch : nil
         return true
     }
-    mutating func invalidateInput() { revision &+= 1; context = nil; freshKeyframe = false }
-    mutating func keyframeArrived() { if !staged && context?.state == 1 { freshKeyframe = true } }
+    mutating func invalidateInput() {
+        revision &+= 1
+        context = nil
+        freshKeyframe = false
+        parkAVC()
+    }
+    mutating func keyframeArrived() {
+        if !staged && !selectedAVC && context?.state == 1 { freshKeyframe = true }
+    }
+
+    mutating func parkAVC() {
+        guard selectedAVC else { return }
+        avcDecoder = nil
+        avcSubmissions.removeAll(keepingCapacity: true)
+        freshKeyframe = false
+    }
+
+    // Metal may skip the IDR. Only accept frames submitted in the same context and decode chain.
+    mutating func noteAVCSubmission(sequence: UInt32, decoder: UInt64, restart: Bool) {
+        guard selectedAVC, !freshKeyframe else { return }
+        if restart {
+            avcDecoder = decoder
+            avcSubmissions.removeAll(keepingCapacity: true)
+        }
+        guard avcDecoder == decoder else { return }
+        if avcSubmissions.count == 64 { avcSubmissions.removeFirst() }
+        avcSubmissions.append(sequence)
+    }
+
+    mutating func presentAVC(sequence: UInt32, decoder: UInt64) -> Bool {
+        guard selectedAVC, decoder == avcDecoder, avcSubmissions.contains(sequence) else { return false }
+        avcDecoder = nil
+        avcSubmissions.removeAll(keepingCapacity: true)
+        freshKeyframe = context?.state == 1
+        return true
+    }
     mutating func acknowledgePresentation(_ session: RemoteTargetSession) {
         guard staged, session.active, let context, session.accepts(context) else { return }
         freshKeyframe = true

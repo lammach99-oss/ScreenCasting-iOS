@@ -512,7 +512,25 @@ struct ClientStreamSettingsPreference: Equatable {
     }
 }
 
+enum RemoteVideoPreference: String {
+    case automatic = "auto"
+    case compatibility = "avc-v1"
+
+    func offersAVC(probe: () -> Bool) -> Bool {
+        self == .compatibility && probe()
+    }
+}
+
 enum ClientStreamSettingsStore {
+    static func remoteVideo(hostID: Data, defaults: UserDefaults = .standard) -> RemoteVideoPreference {
+        let key = hostSettingKey("VideoCodec", hostID: hostID, remote: true)
+        return defaults.string(forKey: key).flatMap(RemoteVideoPreference.init(rawValue:)) ?? .automatic
+    }
+
+    static func saveRemoteVideo(_ value: RemoteVideoPreference?, hostID: Data, defaults: UserDefaults = .standard) {
+        defaults.set(value?.rawValue, forKey: hostSettingKey("VideoCodec", hostID: hostID, remote: true))
+    }
+
     private static let bitrateKey =
         "ScreenCasting.client.desiredBitrateMbps.v1"
     private static let migratedCastingBitrateKey =

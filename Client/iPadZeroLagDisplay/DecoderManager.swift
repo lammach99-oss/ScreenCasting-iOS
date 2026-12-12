@@ -102,12 +102,14 @@ enum LengthPrefixedNALScanner {
 struct HevcCanonicalAccessUnit {
     static func frameRange(
         in data: Data,
-        nalRanges: [Range<Data.Index>]
+        nalRanges: [Range<Data.Index>],
+        codec: VideoDecoderCodec = .hevc
     ) -> Range<Data.Index>? {
         for range in nalRanges where !range.isEmpty {
-            let nalType = (data[range.lowerBound] >> 1) & 0x3f
-            guard nalType != 32, nalType != 33, nalType != 34 else {
-                continue
+            let header = data[range.lowerBound]
+            switch codec {
+            case .hevc: if (32...34).contains((header >> 1) & 0x3f) { continue }
+            case .h264: if (7...8).contains(header & 0x1f) { continue }
             }
             guard let lower = data.index(
                 range.lowerBound,
@@ -424,6 +426,9 @@ public final class DecoderManager {
     #if targetEnvironment(simulator)
     private let testingLifecycleLock = NSLock()
     private var testingMailboxTime: TimeInterval?
+    var replaceAVCFormatForTesting: ((Data, Data) -> Bool)?
+    var hasDecodedAVCRootForTesting: Bool { queue.sync { hasDecodedH264Idr } }
+    var usingHEVCForTesting: Bool { queue.sync { activeCodec == .hevc } }
     var replaceHEVCFormatForTesting: ((Data, Data, Data) -> Bool)?
     var submitDecodeForTesting: ((UInt32) -> CVPixelBuffer?)?
 
@@ -606,6 +611,15 @@ public final class DecoderManager {
         return localSessionGeneration
     }
 
+    // Use the Windows 320 x 192 baseline vector and the actual output requirements.
+    // A disposable session keeps the live HEVC decoder untouched during the probe.
+    static func canDecodeRemoteAVC() -> Bool {
+        let probe = DecoderManager()
+        defer { probe.invalidate() }
+        return probe.configureH264(sps: Data([103,66,192,30,218,5,6,105,184,8,104,8,16]),
+                                   pps: Data([104,206,60,128]))
+    }
+
     /// Installs the H.264 decoder before the control channel acknowledges the
     /// configuration.  Canonical four-byte NAL-length samples can then arrive.
     public func configureH264(sps: Data, pps: Data) -> Bool {
@@ -781,7 +795,7 @@ public final class DecoderManager {
         if accessUnit.isLengthPrefixed {
             guard let frameRange = HevcCanonicalAccessUnit.frameRange(
                 in: data,
-                nalRanges: frameRanges),
+                nalRanges: frameRanges, codec: activeCodec),
                   let storage = RetainedDataBlockStorage(
                     lifetime: lifetime,
                     offset: data.distance(
@@ -986,6 +1000,9 @@ public final class DecoderManager {
     }
 
     private func replaceH264DecompressionSession(sps: Data, pps: Data) -> Bool {
+        #if targetEnvironment(simulator)
+        if let replaceAVCFormatForTesting { return replaceAVCFormatForTesting(sps, pps) }
+        #endif
         var description: CMVideoFormatDescription?
         let formatStatus = sps.withUnsafeBytes { spsBuffer in
             pps.withUnsafeBytes { ppsBuffer -> OSStatus in
@@ -1079,7 +1096,7 @@ public final class DecoderManager {
         imageBuffer: CVPixelBuffer? = nil
     ) {
         let completion = mailbox.complete(ticket, succeeded: succeeded)
-        if succeeded, activeCodec == .h264, ticket.unit.isIDR {
+        if completion.disposition == .deliver, activeCodec == .h264, ticket.unit.isIDR {
             hasDecodedH264Idr = true
         }
         let delivered =

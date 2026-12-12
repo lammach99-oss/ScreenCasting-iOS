@@ -1206,6 +1206,7 @@ struct SessionConnectionPresentation {
     @MainActor private struct RemoteActionsSection: View {
         let owner: SessionPanelOverlay
         var body: some View {
+            RemoteVideoPicker(network: owner.networkManager)
             RemoteClipboardSection(manager: owner.networkManager, pasteboard: owner.networkManager.remoteClipboardPasteboard)
             if let status = owner.networkManager.remoteAudioStatus {
                 Toggle("Play PC audio on iPad", isOn: Binding(

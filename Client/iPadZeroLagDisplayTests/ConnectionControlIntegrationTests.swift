@@ -46,7 +46,9 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         func delete(fingerprint: String) -> Bool { values.removeValue(forKey: fingerprint); return true }
     }
 
-    @MainActor private func targetConnection(_ network: NetworkManager, _ writes: Writes) async -> UInt64 {
+    @MainActor private func beginRemoteAuthentication(_ network: NetworkManager, _ writes: Writes,
+        target: Bool, endpoint: NWEndpoint = .service(name: UUID().uuidString,
+            type: RemoteSessionPolicy.remoteServiceType, domain: "", interface: nil)) async -> UInt64 {
         let credentials = TargetBacking()
         let credential = ConnectionControlProtocolTests.usbCredential
         XCTAssertTrue(TrustedHostCredentialStore(backing: credentials).save(credential))
@@ -54,18 +56,110 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
         network.beginTransferWriterForTesting()
         network.configureAuthenticationForTesting(confirmed: true, fingerprint: credential.fingerprint,
-            endpoint: .service(name: UUID().uuidString, type: RemoteSessionPolicy.remoteServiceType,
-                               domain: "", interface: nil), credentials: credentials, pins: TargetBacking(), target: true)
+            endpoint: endpoint, credentials: credentials, pins: TargetBacking(), target: target)
         await drain(network)
-        XCTAssertEqual(writes.snapshot.map { $0[5] }, [WireMessageType.targetHello.rawValue])
+        let hello: WireMessageType = target ? .targetHello : .clientHello
+        XCTAssertEqual(writes.snapshot.map { $0[5] }, [hello.rawValue])
         return owner.generation
+    }
+
+    private func saveRemoteEndpoint(_ defaults: UserDefaults) throws -> NWEndpoint {
+        let port = try XCTUnwrap(NWEndpoint.Port(rawValue: NetworkManager.remoteControlPort))
+        let endpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: port)
+        WifiReconnectTargetStore.save(try XCTUnwrap(WifiReconnectTargetPolicy.target(from: endpoint)), defaults: defaults)
+        return endpoint
+    }
+
+    @MainActor private func resumeManager(_ defaults: UserDefaults, route: @escaping (NWEndpoint) -> Void) -> NetworkManager {
+        RecentWifiResumeStore.mark(defaults: defaults)
+        let network = NetworkManager(userDefaults: defaults, capabilities: .init(family: .pad))
+        network.installTrustedHostStoresForTesting(credentials: TargetBacking(), pins: TargetBacking())
+        network.reconnectRouteForTesting = { endpoint, _ in route(endpoint) }
+        return network
+    }
+
+    @MainActor func testClassicRemoteDropReconnectsWithPickerEnabled() async throws {
+        XCTAssertTrue(NetworkManager.targetPickerEnabled)
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let endpoint = try saveRemoteEndpoint(defaults)
+        var routes: [NWEndpoint] = []
+        let network = resumeManager(defaults) { routes.append($0) }
+        defer { network.stopForTesting() }
+        _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.reportRouteStreamLossForTesting()
+        await drain(network)
+        XCTAssertEqual(routes, [endpoint])
+    }
+
+    @MainActor func testTargetAttemptElsewherePreservesSavedClassicResume() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let saved = try saveRemoteEndpoint(defaults)
+        let port = try XCTUnwrap(NWEndpoint.Port(rawValue: NetworkManager.remoteControlPort))
+        let other = NWEndpoint.hostPort(host: RemoteHostAddress.networkHost(UUID().uuidString), port: port)
+        let picker = NetworkManager(userDefaults: defaults, capabilities: .init(family: .pad))
+        _ = await beginRemoteAuthentication(picker, Writes(), target: true, endpoint: other)
+        picker.reportRouteStreamLossForTesting()
+        await drain(picker)
+        picker.stopForTesting()
+
+        var routes: [NWEndpoint] = []
+        let classic = resumeManager(defaults) { routes.append($0) }
+        defer { classic.stopForTesting() }
+        classic.applicationDidBecomeActive()
+        await drain(classic)
+        XCTAssertEqual(routes, [saved])
+    }
+
+    @MainActor func testTargetDropBlocksAutomaticClassicUntilClassicAuthentication() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let endpoint = try saveRemoteEndpoint(defaults)
+        var routes: [NWEndpoint] = []
+        let network = resumeManager(defaults) { routes.append($0) }
+        let writes = Writes()
+        _ = await beginRemoteAuthentication(network, writes, target: true, endpoint: endpoint)
+        network.reportRouteStreamLossForTesting()
+        await drain(network)
+        XCTAssertNil(network.targetSession)
+        XCTAssertTrue(routes.isEmpty)
+        XCTAssertFalse(writes.snapshot.contains { $0[5] == WireMessageType.clientHello.rawValue })
+        network.stopForTesting()
+
+        // Even a stale relaunch intent cannot turn a target attempt into a classic dial.
+        let relaunched = resumeManager(defaults) { routes.append($0) }
+        relaunched.applicationDidBecomeActive()
+        await drain(relaunched)
+        XCTAssertEqual(relaunched.reconnectAttemptForTesting, 1)
+        XCTAssertTrue(routes.isEmpty)
+        relaunched.reconnectLastPC()
+        await drain(relaunched)
+        XCTAssertEqual(routes, [endpoint])
+        _ = await beginRemoteAuthentication(relaunched, Writes(), target: false, endpoint: endpoint)
+        relaunched.receiveIdentityWireForTesting(type: .trustedDeviceChallenge,
+            payload: ConnectionControlProtocolTests.usbChallenge)
+        await drain(relaunched)
+        relaunched.receiveIdentityWireForTesting(type: .authResult, payload: Data([1]))
+        relaunched.receiveIdentityWireForTesting(type: .trustedAuthResult, payload: Data([1]))
+        await drain(relaunched)
+        relaunched.stopForTesting()
+
+        let classic = resumeManager(defaults) { routes.append($0) }
+        defer { classic.stopForTesting() }
+        classic.applicationDidBecomeActive()
+        await drain(classic)
+        XCTAssertEqual(routes, [endpoint, endpoint])
     }
 
     @MainActor func testTargetHelloNeverFallsBackOnSilencePairingOrDenial() async {
         for failure in 0...2 {
             let network = NetworkManager(), writes = Writes()
             defer { network.stopForTesting() }
-            let generation = await targetConnection(network, writes)
+            let generation = await beginRemoteAuthentication(network, writes, target: true)
             switch failure {
             case 0: network.expireTargetForTesting(generation)
             case 1: network.receiveIdentityWireForTesting(type: .pairingRequired, payload: Data([0]))
@@ -96,9 +190,9 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         }
     }
 
-    @MainActor private func openTargetChooser(_ network: NetworkManager, _ writes: Writes) async throws -> UInt64 {
+    @MainActor private func openTargetChooser(_ network: NetworkManager, _ writes: Writes, allowExtend: Bool = false) async throws -> UInt64 {
         typealias T = RemoteTargetProtocol
-        let generation = await targetConnection(network, writes)
+        let generation = await beginRemoteAuthentication(network, writes, target: true)
         network.receiveIdentityWireForTesting(type: .trustedDeviceChallenge,
             payload: ConnectionControlProtocolTests.usbChallenge)
         await drain(network)
@@ -108,18 +202,80 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         let ping = try XCTUnwrap(writes.snapshot.first { $0[5] == WireMessageType.ping.rawValue })
         network.receiveIdentityWireForTesting(type: .pong, payload: Data(ping.dropFirst(16)), flags: 0x4000)
         await drain(network)
+        let request = try XCTUnwrap(writes.snapshot.first { $0[5] == WireMessageType.remoteFeaturesRequest.rawValue })
+        XCTAssertEqual(RemoteFeaturesMessage.decode(Data(request.dropFirst(16)))?.features, 0x01800003)
         network.receiveIdentityWireForTesting(type: .remoteFeaturesResult,
-            payload: RemoteFeaturesMessage(features: 0x1800013).encode())
+            payload: RemoteFeaturesMessage(features: allowExtend ? 0x01800003 : 0x800003).encode())
         let nonce = Data(repeating: 4, count: 16)
         let mode = T.Mode(width: 1000, height: 500, refreshMilliHz: 60000, quarterTurns: 0)
         func host(_ packet: T.Packet) throws {
             network.receiveTargetWireForTesting(type: packet.type, payload: try XCTUnwrap(T.encode(packet)),
                                                 generation: generation)
         }
-        try host(.offer(session: nonce, revision: 3, ttlMs: 30000, physical: .denied, extend: .available,
-                        rows: [.init(target: 9, kind: .extend, accessMask: 3, ordinal: 1, modes: [mode])]))
+        try host(.offer(session: nonce, revision: 3, ttlMs: 30000,
+                        physical: allowExtend ? .denied : .available, extend: allowExtend ? .available : .unsupported,
+                        rows: [.init(target: 9, kind: allowExtend ? .extend : .existing,
+                                     accessMask: 3, ordinal: 1, modes: [mode])]))
         await drain(network)
         return generation
+    }
+
+    @MainActor func testExtendChooserSendsOnlyExplicitControlStart() async throws {
+        typealias T = RemoteTargetProtocol
+        let network = NetworkManager(), writes = Writes()
+        defer { network.stopForTesting() }
+        _ = try await openTargetChooser(network, writes, allowExtend: true)
+        let session = try XCTUnwrap(network.targetSession)
+        let mode = try XCTUnwrap(session.rows.first?.modes.first)
+        XCTAssertEqual(session.extended, .available)
+        XCTAssertEqual(network.remoteInputFeatures, 3)
+        XCTAssertFalse(writes.snapshot.contains { $0[5] == WireMessageType.targetStart.rawValue })
+        network.startTarget(session, target: 9, mode: mode, access: .control)
+        await drain(network)
+        let starts = writes.snapshot.filter { $0[5] == WireMessageType.targetStart.rawValue }
+        XCTAssertEqual(starts.count, 1)
+        let frame = try XCTUnwrap(starts.first)
+        let packet = try XCTUnwrap(T.decode(.targetStart, Data(frame.dropFirst(16)), fromClient: true))
+        guard case let .start(_, _, revision, target, kind, access, selected) = packet else { return XCTFail() }
+        XCTAssertEqual(revision, 3)
+        XCTAssertEqual(target, 9)
+        XCTAssertEqual(kind, .extend)
+        XCTAssertEqual(access, .control)
+        XCTAssertEqual(selected, mode)
+    }
+
+    @MainActor func testPhysicalPickerRejectsUnnegotiatedExtend() async throws {
+        typealias T = RemoteTargetProtocol
+        XCTAssertTrue(NetworkManager.targetPickerEnabled)
+        let network = NetworkManager(), writes = Writes()
+        defer { network.stopForTesting() }
+        let generation = try await openTargetChooser(network, writes)
+        let session = try XCTUnwrap(network.targetSession)
+        XCTAssertEqual(session.rows.map(\.kind), [.existing])
+        XCTAssertEqual(session.extended, .unsupported)
+        XCTAssertEqual(network.remoteInputFeatures, 3)
+        XCTAssertEqual(network.cursorOwnershipState, .hostActive)
+        XCTAssertFalse(network.remoteInputReady)
+        let mode = try XCTUnwrap(session.rows.first?.modes.first)
+        let nonce = Data(repeating: 4, count: 16)
+        let row = T.Row(target: 10, kind: .extend, accessMask: 3, ordinal: 1, modes: [mode])
+        // The wire codec rejects inconsistent statuses. Exercise the model boundary directly too.
+        for status in [T.Status.denied, .unsupported] {
+            var candidate = session
+            let invalid = T.Packet.offer(session: nonce, revision: 4, ttlMs: 10000,
+                physical: .available, extend: status, rows: session.rows + [row])
+            XCTAssertFalse(candidate.receive(invalid, features: T.targetIntentV1 | 3, now: 1))
+            XCTAssertEqual(candidate.revision, session.revision)
+            XCTAssertNil(candidate.start(target: row.target, mode: mode, access: .control, now: 1))
+        }
+        let offer = T.Packet.offer(session: nonce, revision: 4, ttlMs: 10000,
+            physical: .denied, extend: .available, rows: [row])
+        network.receiveTargetWireForTesting(type: .targetOffer, payload: try XCTUnwrap(T.encode(offer)),
+                                            generation: generation)
+        await drain(network)
+        XCTAssertNil(network.targetSession)
+        XCTAssertFalse(writes.snapshot.contains { $0[5] == WireMessageType.targetStart.rawValue ||
+                                                 $0[5] == WireMessageType.clientHello.rawValue })
     }
 
     @MainActor func testTargetOfferRefreshPublishesInventoryAndFencesOldSelection() async throws {
@@ -140,7 +296,7 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         XCTAssertLessThan(current.deadline, old.deadline)
         XCTAssertEqual(current.rows.map(\.target), [10])
         XCTAssertEqual(current.physical, .available)
-        XCTAssertEqual(current.extended, .denied)
+        XCTAssertEqual(current.extended, .unsupported)
         network.startTarget(old, target: 9, mode: mode, access: .control)
         await drain(network)
         XCTAssertFalse(writes.snapshot.contains { $0[5] == WireMessageType.targetStart.rawValue })
@@ -209,7 +365,7 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         }
     }
 
-    @MainActor private func activeTarget(_ network: NetworkManager, _ writes: Writes) async throws -> UInt64 {
+    @MainActor private func activeTarget(_ network: NetworkManager, _ writes: Writes, contextFirst: Bool = false) async throws -> UInt64 {
         let generation = try await presentingTarget(network, writes)
         var decoded: UInt64?
         network.captureTargetDecodeForTesting = { _, _, decoder in decoded = decoder }
@@ -230,14 +386,19 @@ final class ConnectionControlIntegrationTests: XCTestCase {
             await drain(network)
             XCTAssertEqual(receipts(), route == generation ? 1 : 0)
         }
-        try sendTargetState(.active, to: network, generation: generation)
-        await drain(network)
-        XCTAssertFalse(network.remoteInputReady)
         let context = RemoteInputContextCommand(state: 1, desktop: 1, token: 7, desktopEpoch: 2,
-                                                left: 0, top: 0, width: 1000, height: 500)
-        network.receiveIdentityWireForTesting(type: .remoteInputContext, payload: try XCTUnwrap(context.encode()))
-        await drain(network)
+                                                left: -1000, top: 0, width: 1000, height: 500)
+        for sendContext in [contextFirst, !contextFirst] {
+            XCTAssertFalse(network.remoteInputReady)
+            if sendContext {
+                network.receiveIdentityWireForTesting(type: .remoteInputContext, payload: try XCTUnwrap(context.encode()))
+            } else {
+                try sendTargetState(.active, to: network, generation: generation)
+            }
+            await drain(network)
+        }
         XCTAssertTrue(network.remoteInputReady)
+        XCTAssertEqual(network.cursorOwnershipState, .hostActive)
         return generation
     }
 
@@ -302,7 +463,7 @@ final class ConnectionControlIntegrationTests: XCTestCase {
     @MainActor func testTargetScriptRequiresReceiptAndRetiresOnBackground() async throws {
         let network = NetworkManager(), writes = Writes()
         defer { network.stopForTesting() }
-        _ = try await activeTarget(network, writes)
+        _ = try await activeTarget(network, writes, contextFirst: true)
         network.applicationDidEnterBackground()
         await drain(network)
         XCTAssertNil(network.targetSession)

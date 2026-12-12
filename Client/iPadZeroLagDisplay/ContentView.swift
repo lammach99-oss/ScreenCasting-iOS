@@ -1800,6 +1800,10 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                     .frame(minHeight: 44)
                 } else if !owner.isConnectBusy { owner.reconnectButton }
                 if !owner.isConnectBusy {
+                    if owner.dashboardTab == .remoteControl, let target = WifiReconnectTargetStore.load() {
+                        SavedRemoteVideoPicker(network: owner.networkManager, target: target)
+                            .id(target)
+                    }
                     let reconnect = owner.reconnectDisplay
                     if owner.stacksRowsVertically {
                         VStack(alignment: .leading, spacing: 8) {

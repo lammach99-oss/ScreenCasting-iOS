@@ -21,6 +21,15 @@ final class RemoteFeatureCodecTests: XCTestCase {
         }
     }
 
+    func testPhysicalTargetSessionRequestsOnlyIntentAndInput() throws {
+        var features = RemoteFeatureNegotiation.physicalTargetSession()
+        XCTAssertTrue(features.begin(now: 0))
+        let request = try XCTUnwrap(features.pong(flags: 0x4000, now: 1))
+        XCTAssertEqual(RemoteFeaturesMessage.decode(request)?.features, RemoteTargetProtocol.targetIntentV1 | 3)
+        XCTAssertFalse(features.result(flags: 0, payload: RemoteFeaturesMessage(
+            features: RemoteTargetSession.requestedFeatures).encode()))
+    }
+
     func testStagedMaskRequiresIntentAndRelativeZoomWithoutSideChannels() throws {
         XCTAssertFalse(RemoteTargetProtocol.validFeatures(0x00800010))
         for result: UInt64 in [0x17, 0x1000002, 0x800010, 0x800006, 0x800002, 0x1800013] {
@@ -865,4 +874,93 @@ final class RemoteFeatureCodecTests: XCTestCase {
             incomingCount: 1, incomingBytes: 1, availableCapacity: nil))
     }
     #endif
+}
+
+extension RemoteFeatureCodecTests {
+    func testClassicAVCPinScopedToPairedHostAndDecoderProbe() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let a = Data(repeating: 1, count: 16), b = Data(repeating: 2, count: 16)
+        func preference(_ id: Data) -> RemoteVideoPreference {
+            ClientStreamSettingsStore.remoteVideo(hostID: id, defaults: defaults)
+        }
+        XCTAssertEqual(preference(a), .automatic)
+        ClientStreamSettingsStore.saveRemoteVideo(.compatibility, hostID: a, defaults: defaults)
+        XCTAssertTrue(preference(a).offersAVC { true })
+        XCTAssertFalse(preference(a).offersAVC { false })
+        XCTAssertFalse(preference(b).offersAVC { XCTFail("Auto probed AVC"); return true })
+        ClientStreamSettingsStore.saveRemoteVideo(.automatic, hostID: a, defaults: defaults)
+        XCTAssertFalse(preference(a).offersAVC { true })
+    }
+
+    func testClassicAVCOldHostEarlyVideoAndLateResultStayHEVC() throws {
+        for path in ["old", "early", "late", "selected"] {
+            var features = RemoteFeatureNegotiation.trackpadSession()
+            XCTAssertTrue(features.begin(now: 0, offerAVC: true))
+            let bytes = try XCTUnwrap(features.pong(flags: 0x4000, now: 1, requestRemoteFiles: true))
+            XCTAssertEqual(RemoteFeaturesMessage.decode(bytes)?.features, 0x04000113)
+            if path == "early" { features.lockLegacyVideo() }
+            let result = RemoteFeaturesMessage(features: path == "old" ? 3 : 0x04000003)
+            XCTAssertTrue(features.result(flags: 0, payload: result.encode(), now: path == "late" ? 6 : 2))
+            XCTAssertEqual(features.selectedAVC, path == "selected")
+            XCTAssertFalse(features.blocksLegacyMedia && path != "selected")
+        }
+        var staged = RemoteFeatureNegotiation.targetSession()
+        XCTAssertTrue(staged.begin(now: 0, offerAVC: true))
+        let bytes = try XCTUnwrap(staged.pong(flags: 0x4000, now: 1))
+        XCTAssertEqual(try XCTUnwrap(RemoteFeaturesMessage.decode(bytes)).features & 0x04000000, 0)
+    }
+
+    func testClassicAVCInputRequiresCurrentPresentationAndNewContextRestart() throws {
+        var f = RemoteFeatureNegotiation.trackpadSession()
+        XCTAssertTrue(f.begin(now: 0, offerAVC: true))
+        _ = f.pong(flags: 0x4000, now: 0)
+        XCTAssertTrue(f.result(flags: 0, payload: RemoteFeaturesMessage(features: 0x04000003).encode(), now: 1))
+        let context = RemoteInputContextCommand(state: 1, desktop: 1, token: 7, desktopEpoch: 1,
+                                                left: 0, top: 0, width: 320, height: 192)
+        let bytes = try XCTUnwrap(context.encode())
+        XCTAssertTrue(f.receiveContext(flags: 0, payload: bytes))
+        f.keyframeArrived()
+        f.noteAVCSubmission(sequence: 3, decoder: 4, restart: true)
+        XCTAssertFalse(f.maySend(feature: 2, token: 7))
+        XCTAssertFalse(f.presentAVC(sequence: 3, decoder: 2))
+        XCTAssertFalse(f.presentAVC(sequence: 2, decoder: 4))
+        XCTAssertFalse(f.presentAVC(sequence: 4, decoder: 4))
+        XCTAssertTrue(f.presentAVC(sequence: 3, decoder: 4))
+        XCTAssertTrue(f.maySend(feature: 2, token: 7))
+        f.parkAVC()
+        XCTAssertFalse(f.presentAVC(sequence: 3, decoder: 4))
+        XCTAssertFalse(f.inputReady)
+        f.noteAVCSubmission(sequence: 8, decoder: 5, restart: true)
+        XCTAssertTrue(f.receiveContext(flags: 0, payload: bytes))
+        XCTAssertFalse(f.presentAVC(sequence: 8, decoder: 5))
+        XCTAssertFalse(f.inputReady)
+    }
+}
+
+extension RemoteFeatureCodecTests {
+    func testRemoteAVCParserRequiresSelectedSessionAndExactServerHeaders() {
+        let cases: [(UInt8, Int, UInt8, Bool, Bool)] = [
+            (135,24,0,true,false), (137,24,0,true,false), (136,73,0,false,false),
+            (138,24,0,false,false), (136,73,0,true,true), (138,24,0,true,true),
+            (136,57,0,true,false), (136,32825,0,true,false), (138,25,0,true,false),
+            (136,73,1,true,false), (138,24,1,true,false)
+        ]
+        for (type, count, flags, selected, allowed) in cases {
+            var frame = ConnectionControlProtocol.frame(type: type, payload: Data(count: count), sequence: 1)
+            frame[6] = flags
+            let parser = WireStreamParser(generation: 1, allowsRemoteAVC: { selected })
+            var events = 0
+            parser.consume(frame, generation: 1) { event in
+                events += 1
+                switch event {
+                case .message: XCTAssertTrue(allowed)
+                case .failure(.invalidHeader): XCTAssertFalse(allowed)
+                default: XCTFail("Unexpected parser event")
+                }
+            }
+            XCTAssertEqual(events, 1)
+        }
+    }
 }

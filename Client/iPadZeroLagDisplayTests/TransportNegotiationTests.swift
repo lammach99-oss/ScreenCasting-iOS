@@ -64,6 +64,204 @@ final class PairingReconnectRegressionTests: XCTestCase {
         }
     }
 
+    private var videoEndpoint: NWEndpoint {
+        .hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: NetworkManager.remoteControlPort)!)
+    }
+
+    private func videoFixture() throws -> (Fixture, () -> Void) {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let fixture = Fixture(defaults: defaults)
+        let cleanup = {
+            fixture.network.stopForTesting()
+            defaults.removePersistentDomain(forName: suite)
+        }
+        fixture.network.controlSendForAudioTesting = { _, done in done(nil) }
+        fixture.network.dialForTesting = { _, _ in }
+        return (fixture, cleanup)
+    }
+
+    @MainActor func testSavedVideoChangesOnlyPairedPCAndForgetClearsPin() async throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network, endpoint = videoEndpoint
+        let pc = fixture.pair(endpoint, identity: 1)
+        let other = fixture.pair(service("B"), identity: 2)
+        ClientStreamSettingsStore.saveRemoteVideo(.compatibility, hostID: other.hostID, defaults: fixture.defaults)
+        func check(_ expected: RemoteVideoPreference?, setting: RemoteVideoPreference? = nil) async {
+            let read = expectation(description: "Saved video mode")
+            network.savedRemoteVideo(for: endpoint, setting: setting) { actual in
+                XCTAssertEqual(actual, expected)
+                read.fulfill()
+            }
+            await fulfillment(of: [read], timeout: 2)
+        }
+        await check(.compatibility, setting: .compatibility)
+        await check(.compatibility)
+        await check(.automatic, setting: .automatic)
+        XCTAssertEqual(ClientStreamSettingsStore.remoteVideo(hostID: other.hostID, defaults: fixture.defaults), .compatibility)
+        XCTAssertEqual(network.connectionState, .idle)
+        await check(.compatibility, setting: .compatibility)
+        network.forgetTrustedHost(endpoint: endpoint)
+        await check(nil, setting: .compatibility)
+        XCTAssertEqual(ClientStreamSettingsStore.remoteVideo(hostID: pc.hostID, defaults: fixture.defaults), .automatic)
+    }
+
+    func testLiveRemoteVideoRedialsTrustedPCBothWays() throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network, endpoint = videoEndpoint
+        let pc = fixture.pair(endpoint, identity: 1)
+        ClientStreamSettingsStore.saveRemoteVideo(.compatibility, hostID: pc.hostID, defaults: fixture.defaults)
+        for mode in [RemoteVideoPreference.automatic, .compatibility] {
+            _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+            network.beginTransferWriterForTesting()
+            let startsOnAVC = mode == .automatic
+            network.beginRemoteMonitorForTesting(acceptedFeatures: startsOnAVC ? 0x04000003 : 3, offerAVC: startsOnAVC)
+            network.setPairedHostForTesting(endpoint: endpoint, credential: pc)
+            let dial = expectation(description: "Redial with saved identity")
+            network.dialForTesting = { target, pin in
+                XCTAssertEqual(target, endpoint)
+                XCTAssertEqual(pin, pc.fingerprint)
+                dial.fulfill()
+            }
+            network.setRemoteVideoPreference(mode)
+            wait(for: [dial], timeout: 2)
+            XCTAssertEqual(ClientStreamSettingsStore.remoteVideo(hostID: pc.hostID, defaults: fixture.defaults), mode)
+        }
+    }
+
+    func testRemoteVideoProbeOnlyForCompatibilityAndNewPairingClearsPins() throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network, endpoint = videoEndpoint
+        let pc = fixture.pair(endpoint, identity: 1)
+        let replacement = Data(repeating: 2, count: 16)
+        var probes = 0
+        network.remoteAVCProbeForTesting = { probes += 1; return true }
+        for mode in [RemoteVideoPreference.automatic, .compatibility] {
+            ClientStreamSettingsStore.saveRemoteVideo(mode, hostID: pc.hostID, defaults: fixture.defaults)
+            _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+            network.beginTransferWriterForTesting()
+            network.configureAuthenticationForTesting(confirmed: true, fingerprint: pc.fingerprint,
+                endpoint: endpoint, credentials: fixture.credentials, pins: fixture.pins)
+            XCTAssertEqual(probes, mode == .automatic ? 0 : 1)
+        }
+        ClientStreamSettingsStore.saveRemoteVideo(.compatibility, hostID: replacement, defaults: fixture.defaults)
+        network.receiveIdentityWireForTesting(type: .pairingRequired, payload: Data([0]))
+        network.sendAuthPIN("1234")
+        network.networkQueueForTesting.sync {}
+        network.receiveIdentityWireForTesting(type: .authResult, payload: Data([1]),
+            flags: WireProtocol.realtimeNegotiationSupportedFlag)
+        network.receiveIdentityWireForTesting(type: .pairingSuccess,
+            payload: replacement + pc.deviceID + Data(repeating: 3, count: 48))
+        XCTAssertEqual(TrustedHostCredentialStore(backing: fixture.credentials).load(fingerprint: pc.fingerprint)?.hostID, replacement)
+        for id in [pc.hostID, replacement] {
+            XCTAssertEqual(ClientStreamSettingsStore.remoteVideo(hostID: id, defaults: fixture.defaults), .automatic)
+        }
+    }
+
+    @discardableResult
+    private func startVideo(_ network: NetworkManager, accepted: UInt64 = 0x04000003, offer: Bool = true)
+        -> (connection: NWConnection, generation: UInt64) {
+        network.connect(to: videoEndpoint)
+        let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: accepted, offerAVC: offer)
+        return owner
+    }
+
+    @MainActor func testRemoteVideoFailureStopsRetriesAndOffersAutomaticRecovery() async throws {
+        for reason: UInt8 in [1, 2, 3] {
+            let (fixture, cleanup) = try videoFixture()
+            defer { cleanup() }
+            let network = fixture.network
+            try fixture.saveTarget(videoEndpoint)
+            let pc = fixture.pair(videoEndpoint, identity: 1)
+            ClientStreamSettingsStore.saveRemoteVideo(.compatibility, hostID: pc.hostID, defaults: fixture.defaults)
+            startVideo(network)
+            network.setPairedHostForTesting(endpoint: videoEndpoint, credential: pc)
+            let failure = Data([1,0,24,0,2,2,reason,0,9]) + Data(count: 15)
+            network.receiveIdentityWireForTesting(type: .videoFailureV1, payload: failure)
+            await drainMainQueue()
+            XCTAssertEqual(network.connectionState, .disconnected(reason:
+                "H.264 video unavailable on this PC. Choose Automatic video and reconnect."))
+            XCTAssertEqual(network.reconnectAttemptForTesting, 0)
+            let saved = expectation(description: "Switch back after failure")
+            network.savedRemoteVideo(for: videoEndpoint, setting: .automatic) { mode in
+                XCTAssertEqual(mode, .automatic)
+                saved.fulfill()
+            }
+            await fulfillment(of: [saved], timeout: 2)
+            XCTAssertEqual(ClientStreamSettingsStore.remoteVideo(hostID: pc.hostID, defaults: fixture.defaults), .automatic)
+        }
+    }
+
+    func testRemoteAVCSourceOrDesktopChangeSchedulesReconnect() throws {
+        for desktop: UInt8 in [1, 2] {
+            let (fixture, cleanup) = try videoFixture()
+            defer { cleanup() }
+            let network = fixture.network
+            try fixture.saveTarget(videoEndpoint)
+            let retry = expectation(description: "Reconnect to saved Remote endpoint")
+            let endpoint = videoEndpoint
+            network.reconnectRouteForTesting = { target, _ in
+                XCTAssertEqual(target, endpoint)
+                retry.fulfill()
+            }
+            startVideo(network)
+            network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: 1,
+                desktopEpoch: 1, left: 0, top: 0, width: 320, height: 192), keyframe: false)
+            XCTAssertEqual(network.reconnectAttemptForTesting, 0)
+            network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: desktop, token: 2,
+                desktopEpoch: 1, left: desktop == 1 ? 1 : 0, top: 0, width: 320, height: 192), keyframe: false)
+            XCTAssertFalse(network.remoteInputReadyForTesting)
+            wait(for: [retry], timeout: 2)
+            XCTAssertEqual(network.reconnectAttemptForTesting, 1)
+        }
+    }
+
+    func testOldRemoteHostRestoresSettingsAndAdaptiveProbeAfterDecliningAVC() throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network
+        let settings = expectation(description: "HEVC settings")
+        let probe = expectation(description: "Adaptive video probe")
+        network.controlSendForAudioTesting = { bytes, done in
+            if bytes[5] == WireMessageType.settingsGet.rawValue { settings.fulfill() }
+            if bytes[5] == WireMessageType.ping.rawValue,
+               bytes.loadLittleEndian(UInt16.self, at: 6) == AdaptiveMediaProtocol.probeFlag { probe.fulfill() }
+            XCTAssertNotEqual(bytes[5], WireMessageType.videoPreferencesV1.rawValue)
+            done(nil)
+        }
+        startVideo(network, accepted: 3)
+        wait(for: [settings, probe], timeout: 2)
+    }
+
+    @MainActor func testRemoteAVCProtocolErrorsAndAutomaticLegacyConfigKeepStreamErrors() async throws {
+        let cases: [(Bool, WireMessageType?, String)] = [
+            (true, nil, "Invalid wire-protocol header."),
+            (true, .audio, "Unexpected media or settings during video playback."),
+            (true, .video, "Unexpected video unit."),
+            (true, .videoConfiguration, "Unexpected legacy video configuration."),
+            (false, .videoConfiguration, "Malformed or stale video configuration.")
+        ]
+        for (offer, type, reason) in cases {
+            let (fixture, cleanup) = try videoFixture()
+            defer { cleanup() }
+            let network = fixture.network
+            let owner = startVideo(network, accepted: offer ? 0x04000003 : 3, offer: offer)
+            if let type {
+                network.receiveIdentityWireForTesting(type: type, payload: Data())
+            } else {
+                network.receiveRemoteQualityFrameForTesting(Data(count: WireProtocol.headerSize),
+                    generation: owner.generation, connection: owner.connection)
+            }
+            await drainMainQueue()
+            XCTAssertEqual(network.connectionState, .disconnected(reason: reason))
+        }
+    }
+
     @MainActor func testForgetWaitsForTheAuthenticatedHostResult() async throws {
         for accepted in [true, false] {
             let suite = UUID().uuidString

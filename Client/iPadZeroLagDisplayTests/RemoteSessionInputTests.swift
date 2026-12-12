@@ -19,6 +19,17 @@ final class RemoteSessionInputTests: XCTestCase {
                rows: [.init(target: 9, kind: .extend, accessMask: 3, ordinal: 1, modes: [mode])])
     }
 
+    func testExtendRequiresNegotiationAndExplicitMode() throws {
+        var session = RemoteTargetSession(generation: 1)
+        XCTAssertEqual(RemoteTargetSession.requestedFeatures, 0x01800003)
+        XCTAssertFalse(session.receive(offer(), features: Target.targetIntentV1 | 3, now: 1))
+        XCTAssertTrue(session.receive(offer(), features: RemoteTargetSession.requestedFeatures, now: 1))
+        XCTAssertNil(session.access)
+        XCTAssertNil(session.start(target: 9, mode: .zero, access: .control, now: 1.1))
+        let packet = try XCTUnwrap(session.start(target: 9, mode: mode, access: .control, now: 1.2))
+        guard case .start(_, _, _, 9, .extend, .control, _) = packet else { return XCTFail() }
+    }
+
     private func presenting(_ access: Target.Access = .control) throws -> RemoteTargetSession {
         var session = RemoteTargetSession(generation: 11)
         XCTAssertTrue(session.receive(offer(), features: 0x1800013, now: 1))

@@ -79,6 +79,7 @@ enum WireMessageType: UInt8 {
     case remoteUdpLane = 126
     case targetHello = 129, targetOffer = 130, targetStart = 131
     case targetState = 132, targetCancel = 133, targetPresented = 134
+    case videoPreferencesV1 = 135, videoConfigV2 = 136, videoConfigAckV2 = 137, videoFailureV1 = 138
 }
 
 /// Toolbar actions the remote host runs on the PC. Payload: [version 1, command, flags(bit0 confirm)].
