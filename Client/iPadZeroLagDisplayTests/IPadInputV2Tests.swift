@@ -954,12 +954,27 @@ extension IPadInputEngineTests {
         var out: [IPadInputEvent] = []; e.emit = { out.append($0) }
         e.tapKey(0xe3); XCTAssertEqual(out,[.key(0x100,0),.key(0x100,1)])
     }
+    func testRelativeNudgesContinuePastSyntheticEdge() {
+        let session = IPadInputSession(clock: { 0 }, automaticallyTicks: false)
+        var events: [IPadInputEvent] = []
+        session.configure(identity: "relative", point: true, type: false, direct: false,
+                          zoom: false, reason: nil) { events.append($0) }
+        for _ in 0..<24 {
+            events.removeAll()
+            session.moveAccessibleTarget(.right, coarse: true)
+            XCTAssertEqual(events, [.pointer(1, 0, 60, 0)])
+        }
+        session.releaseAll()
+    }
+
     func testSerializationRejectsAbsoluteAndDirectButAllowsReleasesWhenBlocked() throws {
         let absolute = try XCTUnwrap(IPadPointerV2Command(kind: 0, button: 0, a: 10, b: 20).encode())
         let relative = try XCTUnwrap(IPadPointerV2Command(kind: 1, button: 0, a: 10, b: 20).encode())
         let up = try XCTUnwrap(IPadPointerV2Command(kind: 2, button: 1, a: 1, b: 0, transaction: 1).encode())
         XCTAssertFalse(IPadTrackpadPolicy.permitsMirror(.pencil, payload: Data(count: 8)))
         XCTAssertFalse(IPadTrackpadPolicy.permitsMirror(.directTouch, payload: Data()))
+        let pointer = PointerInputCommand(action: .leftDown, x: 3, y: 4).encode()
+        XCTAssertTrue(IPadTrackpadPolicy.permitsMirror(.pointer, payload: pointer))
         XCTAssertFalse(IPadTrackpadPolicy.permitsMirror(.pointer, payload: Data()))
         XCTAssertFalse(IPadTrackpadPolicy.permitsMirror(.iPadPointerV2, payload: absolute))
         XCTAssertTrue(IPadTrackpadPolicy.permitsMirror(.iPadPointerV2, payload: relative))

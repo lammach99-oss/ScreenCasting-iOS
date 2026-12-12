@@ -1,6 +1,7 @@
 import SwiftUI
 import Combine
 import MetalKit
+import CoreVideo
 import UIKit
 import GameController
 
@@ -1261,6 +1262,23 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
             networkManager?.recordDiagnosticLine(line)
         }
         renderer.beginSession(generation: networkManager.decoder.currentSessionGeneration)
+        if let route = networkManager.targetSession?.generation, focus == nil {
+            renderer.onRemoteTargetPresented = { [weak networkManager, weak metalView, weak renderer] sequence, decoder, size in
+                DispatchQueue.main.async {
+                    guard let networkManager, networkManager.targetSession?.generation == route,
+                          networkManager.targetSession?.status == .presenting,
+                          let metalView, metalView.window != nil, !metalView.bounds.isEmpty,
+                          UIApplication.shared.applicationState == .active,
+                          renderer?.isPresentationSurfaceActive == true else { return }
+                    var ancestor: UIView? = metalView
+                    while let view = ancestor {
+                        guard !view.isHidden, view.alpha > 0 else { return }
+                        ancestor = view.superview
+                    }
+                    networkManager.recordTargetPresentation(route: route, sequence: sequence, decoder: decoder, size: size)
+                }
+            }
+        }
         renderer.onFramePresented = { [weak networkManager] sequence, generation, size in
             guard lifetime?.isLive != false else { return }
             networkManager?.recordCapturePresentation(sequence: sequence, generation: generation, sourceSize: size, focus: focus)
@@ -1338,11 +1356,19 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
         networkManager.decoder.installAdaptiveMediaRenderer(isActive: { [weak renderer] in renderer?.isPresentationSurfaceActive == true }) { [weak renderer] geometry in
             guard let renderer else { return false }; renderer.setAdaptiveMediaGeometry(geometry); return true
         }
-        networkManager.decoder.onFrameDecoded = { [weak renderer] pixelBuffer, sequence, generation in
-            renderer?.updateFrame(
-                pixelBuffer,
-                sequence: sequence,
-                generation: generation)
+        if let route = networkManager.targetSession?.generation {
+            networkManager.decoder.onFrameDecoded = { [weak networkManager, weak renderer] buffer, sequence, generation in
+                let size = CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
+                networkManager?.deliverTargetFrame(route: route, sequence: sequence, decoder: generation, size: size) {
+                    [weak renderer] in
+                    guard let renderer, renderer.isPresentationSurfaceActive else { return }
+                    renderer.updateFrame(buffer, sequence: sequence, generation: generation)
+                }
+            }
+        } else {
+            networkManager.decoder.onFrameDecoded = { [weak renderer] pixelBuffer, sequence, generation in
+                renderer?.updateFrame(pixelBuffer, sequence: sequence, generation: generation)
+            }
         }
     }
 

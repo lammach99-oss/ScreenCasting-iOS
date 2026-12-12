@@ -658,10 +658,14 @@ public class Renderer: NSObject, MTKViewDelegate {
         lock.unlock()
     }
 
-    private func notifyPresentation(_ identity: RenderFrameIdentity, frame: CVPixelBuffer, size: CGSize, repeated: Bool) {
+    private func notifyPresentation(_ identity: RenderFrameIdentity, frame: CVPixelBuffer, size: CGSize,
+                                    repeated: Bool, displayedSize: CGSize? = nil) {
         lock.lock()
         let current = freshness.isCurrent(identity)
         var first: ((UInt64) -> Void)?
+        let target = current && presentationSurfaceActive && !repeated && displayedSize != nil
+            ? onRemoteTargetPresented : nil
+        if target != nil { onRemoteTargetPresented = nil }
         if current, focusLive, !repeated,
            focusedSequence.map({ RenderFreshnessTracker.isNewer(identity.sequence, than: $0) }) ?? true {
             focusedSequence = identity.sequence
@@ -673,6 +677,7 @@ public class Renderer: NSObject, MTKViewDelegate {
         lock.unlock()
         guard current else { return }
         if !repeated {
+            if let displayedSize { target?(identity.sequence, identity.generation, displayedSize) }
             onFramePresented?(identity.sequence, identity.generation, size)
             first?(identity.generation)
         }
@@ -691,6 +696,8 @@ public class Renderer: NSObject, MTKViewDelegate {
         return UIImage(cgImage: image).pngData()
     }
     var onFramePresented: ((UInt32, UInt64, CGSize) -> Void)?
+    // Only a device drawable with positive presentation time can complete a target handshake.
+    var onRemoteTargetPresented: ((UInt32, UInt64, CGSize) -> Void)?
     var remotePresentationDeadline: ((UInt32, UInt64, TimeInterval) -> TimeInterval)?
     public var onFrameRendered: ((UInt32, UInt64) -> Void)?
     public var onDrawableCommitted: ((UInt32, UInt64) -> Void)?
@@ -1182,7 +1189,8 @@ public class Renderer: NSObject, MTKViewDelegate {
         // telemetry. A dropped drawable reports zero presentedTime.
         drawable.addPresentedHandler { [weak self] (presented: MTLDrawable) in
             guard let self, CapturePresentationPolicy.confirmed(time: presented.presentedTime) else { return }
-            self.notifyPresentation(identity, frame: pixelBuffer, size: sourceFrameSize, repeated: drawKind == .gameRepeated)
+            self.notifyPresentation(identity, frame: pixelBuffer, size: sourceFrameSize,
+                                    repeated: drawKind == .gameRepeated, displayedSize: decodedFrameSize)
         }
         #endif
 

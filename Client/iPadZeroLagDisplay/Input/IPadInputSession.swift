@@ -132,7 +132,7 @@ struct PhonePointerBatch {
                 if let move = self.phoneMoves.take() { self.sink?(move) }
             }
         }
-        RunLoop.main.add(timer, forMode: .common)
+        RunLoop.main.add(timer,forMode: .common)
         tickTimer = timer
     }
 
@@ -198,17 +198,18 @@ struct PhonePointerBatch {
     func moveAccessibleTarget(_ direction: IPadNudgeDirection, coarse: Bool) {
         guard canPoint else { return }; clearTextHistory?()
         let step: CGFloat = coarse ? 0.05 : 0.005
-        let previous = accessibleTarget
+        let stepDelta: CGPoint
         switch direction {
-        case .up: accessibleTarget.y -= step
-        case .down: accessibleTarget.y += step
-        case .left: accessibleTarget.x -= step
-        case .right: accessibleTarget.x += step
+        case .up: stepDelta = CGPoint(x: 0, y: -step)
+        case .down: stepDelta = CGPoint(x: 0, y: step)
+        case .left: stepDelta = CGPoint(x: -step, y: 0)
+        case .right: stepDelta = CGPoint(x: step, y: 0)
         }
-        accessibleTarget.x = min(1, max(0, accessibleTarget.x)); accessibleTarget.y = min(1, max(0, accessibleTarget.y))
+        // Only the legacy click location is absolute. The remote cursor may start anywhere.
+        accessibleTarget = CGPoint(x: min(1, max(0, accessibleTarget.x + stepDelta.x)),
+                                   y: min(1, max(0, accessibleTarget.y + stepDelta.y)))
         let size = sourceSize ?? CGSize(width: 1200, height: 800)
-        let delta = CGPoint(x: (accessibleTarget.x - previous.x) * size.width,
-                            y: (accessibleTarget.y - previous.y) * size.height)
+        let delta = CGPoint(x: stepDelta.x * size.width, y: stepDelta.y * size.height)
         engine.withoutCommandRestoration { engine.nudge(delta) }
     }
     func showSoftwareKeyboard() { guard canType else { return }; requestSoftwareKeyboard?() }

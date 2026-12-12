@@ -552,6 +552,8 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
     @State private var presentationGeometry: PresentationSurfaceGeometry?
     @State private var lastGeometrySnapshotLine = ""
     @State private var isSettingsPresented = false
+    @State private var targetRoute: RemoteIntent?
+    @State private var choosingRemoteFlow = false
     @State private var isTransferPresented = false
     @State private var isSessionPanelOpen = false
     @State private var sessionPillHeight: CGFloat = 44
@@ -576,6 +578,8 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
 
     public var body: some View {
         SessionLayers(owner: self)
+        .allowsHitTesting(networkManager.targetSession?.active ?? true)
+        .accessibilityHidden(networkManager.targetSession.map { !$0.active } ?? false)
         .environmentObject(inputSession)
         .ignoresSafeArea()
         .statusBarHidden(true)
@@ -585,6 +589,24 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
         }
         .modifier(SessionLifecycle(owner: self))
         .modifier(idleOverlay)
+        .overlay {
+            if let session = networkManager.targetSession, !session.active {
+                TargetChooser(session: session, network: networkManager)
+            }
+        }
+        .confirmationDialog("Remote connection", isPresented: $choosingRemoteFlow, titleVisibility: .visible) {
+            Button("Check available screens") { networkManager.chooseRemoteTarget(targetRoute) }
+            Button("Classic existing screen") {
+                if let targetRoute { networkManager.connect(remote: targetRoute) }
+                else { networkManager.reconnectLastPC() }
+            }
+        }
+        .alert("Remote display", isPresented: Binding(
+            get: { networkManager.targetNotice != nil },
+            set: { if !$0 { networkManager.targetNotice = nil } }
+        )) {
+            Button("OK") { networkManager.targetNotice = nil }
+        } message: { Text(networkManager.targetNotice ?? "") }
         .overlay {
             CastingDisplayFailureOverlay(networkManager: networkManager)
         }
@@ -673,6 +695,93 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
         }
     }
 
+    @MainActor private struct TargetChooser: View {
+        typealias T = RemoteTargetProtocol
+        let session: RemoteTargetSession
+        let network: NetworkManager
+
+        var body: some View {
+            ZStack {
+                if session.showsPicture {
+                    Color.clear.contentShape(Rectangle()).onTapGesture {}
+                } else {
+                    Color.inkCanvas.ignoresSafeArea()
+                }
+                if session.status == .available && session.access == nil {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 20) {
+                            Text("Choose a display").font(.title).bold()
+                            section(.existing, title: "Control existing screen", status: session.physical)
+                            section(.extend, title: "Extend and control", status: session.extended)
+                            cancel
+                        }
+                        .frame(maxWidth: 540, alignment: .leading)
+                        .padding(32)
+                    }
+                } else {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            ProgressView()
+                            Text(progress)
+                            if !session.stopping { cancel }
+                        }
+                        .padding()
+                        .background(Color.inkSurface, in: RoundedRectangle(cornerRadius: 16))
+                        .padding(.bottom, 32)
+                    }
+                }
+            }
+            .foregroundStyle(Color.inkText)
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+        }
+
+        var progress: String {
+            if session.stopping { return "Stopping display" }
+            if session.showsPicture || session.status == .bound { return "Waiting for picture" }
+            return session.access == nil ? "Checking access" : "Preparing display"
+        }
+
+        var cancel: some View {
+            Button("Cancel") { network.cancelTarget(session.generation) }
+        }
+
+        func section(_ kind: T.Kind, title: String, status: T.Status) -> some View {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(title).font(.headline)
+                if status != .available { Text(status.guidance).font(.callout) }
+                ForEach(session.rows.filter { $0.kind == kind }, id: \.target) { row in
+                    ForEach(row.modes, id: \.self) { mode in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(label(row, mode)).font(.body.monospacedDigit())
+                            if row.accessMask & 2 != 0 && session.controlAvailable {
+                                choice("Control", row, mode, .control).buttonStyle(.borderedProminent)
+                            } else {
+                                Text("Enable input for this device on the PC to control it.").font(.footnote)
+                            }
+                            if row.accessMask & 1 != 0 { choice("View only", row, mode, .view) }
+                        }
+                        .padding()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.inkSurface, in: RoundedRectangle(cornerRadius: 16))
+                    }
+                }
+            }
+        }
+
+        func label(_ row: T.Row, _ mode: T.Mode) -> String {
+            let name = row.kind == .existing ? "Screen" : "Extended display"
+            let hz = String(format: "%g", Double(mode.refreshMilliHz) / 1000)
+            return "\(name) \(row.ordinal) \u{00B7} \(mode.width) \u{00D7} \(mode.height) \u{00B7} \(hz) Hz \u{00B7} \(Int(mode.quarterTurns) * 90)\u{00B0}"
+        }
+
+        func choice(_ title: String, _ row: T.Row, _ mode: T.Mode, _ access: T.Access) -> some View {
+            Button(title) { network.startTarget(session, target: row.target, mode: mode, access: access) }
+                .accessibilityLabel("\(title), \(label(row, mode))")
+        }
+    }
+
     @MainActor private struct SessionLayers: View {
         let owner: SessionScreen
         var body: some View {
@@ -716,6 +825,21 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
     private var dashboardTab: DashboardTab { DashboardTab(remoteControl: remoteControlMode) }
     private var manualHostPort: UInt16 { dashboardTab.port }
 
+    private func dialRemote(_ intent: RemoteIntent?) {
+        guard NetworkManager.targetPickerEnabled, focus == nil else {
+            if let intent { networkManager.connect(remote: intent) }
+            else { networkManager.reconnectLastPC() }
+            return
+        }
+        targetRoute = intent
+        choosingRemoteFlow = true
+    }
+
+    private func reconnectPC() {
+        if dashboardTab == .remoteControl { dialRemote(nil) }
+        else { networkManager.reconnectLastPC() }
+    }
+
     private func updateDisplayOrientation(for size: CGSize) {
         rootSurfaceSize = size
         guard let orientation = DisplayOrientationResolver.resolve(
@@ -728,8 +852,9 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
 
     @ViewBuilder
     private var backgroundLayer: some View {
-        if showsSelectedSurface || networkManager.retainedSwitchRoute != nil {
+        if showsSelectedSurface || networkManager.targetSession != nil || networkManager.retainedSwitchRoute != nil {
             connectedVideoSurface
+                .id(networkManager.targetSession?.generation)
                 .allowsHitTesting(networkManager.retainedSwitchRoute == nil)
                 .overlay {
                     SecureDesktopCover(covered: networkManager.remoteSecureDesktopCovered)
@@ -756,8 +881,13 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
         return focus.model.surfaceOwner == scene && focus.outputLease?.ordinal == focus.model.selected
     }
 
+    private var targetInputAllowed: Bool {
+        networkManager.targetSession == nil ||
+            (networkManager.targetSession?.active == true && networkManager.remoteInputReady)
+    }
+
     private var remoteInputConfiguration: RemoteSessionInputConfiguration {
-        let inputActive = pairInputAllowed && scenePhase == .active && !isSheetPresented && !showGestureGuide
+        let inputActive = targetInputAllowed && pairInputAllowed && scenePhase == .active && !isSheetPresented && !showGestureGuide
         return RemoteSessionInputConfiguration(remote: networkManager.isRemoteControlSession,
             connected: streamManager.isConnected,
             active: inputActive && !isSessionPanelOpen && networkManager.trackpadBlockReason == nil,
@@ -780,7 +910,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
 
     /// The gesture card greets the first session in which its gestures actually work, once.
     private func offerGestureGuideIfNew() {
-        guard streamManager.isConnected, !gestureGuideSeen, !showGestureGuide,
+        guard networkManager.targetSession == nil, streamManager.isConnected, !gestureGuideSeen, !showGestureGuide,
               !isSheetPresented, touchReachesPC else { return }
         showGestureGuide = true
     }
@@ -1011,7 +1141,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
             usbChosen = false
             enteredPIN = ""
             lastHostLabel = targetHost
-            networkManager.reconnectLastPC()
+            reconnectPC()
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: "arrow.clockwise").font(.title3).accessibilityHidden(true)
@@ -1298,7 +1428,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                     owner.lastHostLabel = entry.host
                     owner.lastWifiHostLabel = entry.host
                     owner.recentRemoteHosts = RecentRemoteHostStore.record(host: entry.host, remoteControl: entry.remoteControl)
-                    if entry.remoteControl { owner.networkManager.connect(remote: .recent(entry)) }
+                    if entry.remoteControl { owner.dialRemote(.recent(entry)) }
                     else { owner.networkManager.connect(to: entry.host, port: entry.port) }
                 } label: {
                     recentConnectLabel(entry, connected: live, display: display, modeText: modeText)
@@ -1495,8 +1625,8 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                 ConnectedPresentationSurface(
                     networkManager: owner.networkManager,
                     gameModeEnabled: owner.gameModeEnabled,
-                    remoteKeyboardActive: owner.streamManager.isConnected && owner.pairInputAllowed && owner.scenePhase == .active && !owner.isSheetPresented && !owner.showGestureGuide && !owner.isSessionPanelOpen,
-                    sessionInputActive: owner.streamManager.isConnected && owner.pairInputAllowed && owner.scenePhase == .active && !owner.isSheetPresented && !owner.showGestureGuide,
+                    remoteKeyboardActive: owner.targetInputAllowed && owner.streamManager.isConnected && owner.pairInputAllowed && owner.scenePhase == .active && !owner.isSheetPresented && !owner.showGestureGuide && !owner.isSessionPanelOpen,
+                    sessionInputActive: owner.targetInputAllowed && owner.streamManager.isConnected && owner.pairInputAllowed && owner.scenePhase == .active && !owner.isSheetPresented && !owner.showGestureGuide,
                     onKeyboardInput: { command in
                         if let focus = owner.focus {
                             guard focus.model.surfaceOwner == owner.scene, let ticket else { return }
@@ -1773,7 +1903,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                         case .connect, .retry:
                             owner.usbChosen = false
                             owner.enteredPIN = ""
-                            owner.networkManager.reconnectLastPC()
+                            owner.reconnectPC()
                         case .restartUSB:
                             owner.startUSB()
                         case .cancel, .stop:
@@ -1908,7 +2038,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                 }
             } else {
                 Text("Could not search for PCs on this Wi-Fi.")
-                Button("Retry") { owner.setWifiBrowsing(true) }.buttonStyle(.bordered)
+                Button("Retry") { owner.dashboardTab.retryDiscovery(owner.discoveryManager) }.buttonStyle(.bordered)
             }
         }
     }
@@ -1933,7 +2063,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                             owner.enteredPIN = ""
                             owner.lastHostLabel = row.displayName
                             owner.hostIP = ""
-                            owner.networkManager.connect(remote: row.intent)
+                            owner.dialRemote(row.intent)
                         } label: {
                             Label(row.displayName, systemImage: "desktopcomputer")
                                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
@@ -2027,7 +2157,7 @@ private struct DashboardRenameAccessibilityAction: ViewModifier {
                             owner.lastWifiHostLabel = host
                             owner.recentRemoteHosts = RecentRemoteHostStore.record(host: host, remoteControl: owner.remoteControlMode)
                             if owner.dashboardTab == .remoteControl {
-                                owner.networkManager.connect(remote: .manual(.init(host: host, port: owner.manualHostPort)))
+                                owner.dialRemote(.manual(.init(host: host, port: owner.manualHostPort)))
                             } else {
                                 owner.networkManager.connect(to: host, port: owner.manualHostPort)
                             }

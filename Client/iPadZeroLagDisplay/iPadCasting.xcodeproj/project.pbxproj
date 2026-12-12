@@ -52,6 +52,7 @@
 		C81500000000000000000001 /* CaptureTargetProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = C81400000000000000000001 /* CaptureTargetProtocol.swift */; };
 		C81500000000000000000002 /* CaptureTargetState.swift in Sources */ = {isa = PBXBuildFile; fileRef = C81400000000000000000002 /* CaptureTargetState.swift */; };
 		C71500000000000000000001 /* RemoteMonitorProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = C71400000000000000000001 /* RemoteMonitorProtocol.swift */; };
+		D99500000000000000000001 /* RemoteTargetProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = D99400000000000000000001 /* RemoteTargetProtocol.swift */; };
 		F1F500000000000000000006 /* RemoteMouseControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F400000000000000000006 /* RemoteMouseControls.swift */; };
 		F1F500000000000000000005 /* RemoteMouseInput.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F400000000000000000005 /* RemoteMouseInput.swift */; };
 		F1F500000000000000000004 /* RemoteMouseMode.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F400000000000000000004 /* RemoteMouseMode.swift */; };
@@ -134,6 +135,7 @@
 		C81500000000000000000004 /* CaptureTargetStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C81400000000000000000004 /* CaptureTargetStateTests.swift */; };
 		C81500000000000000000005 /* CaptureTargetIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C81400000000000000000005 /* CaptureTargetIntegrationTests.swift */; };
 		C71500000000000000000003 /* RemoteMonitorProtocolTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C71400000000000000000003 /* RemoteMonitorProtocolTests.swift */; };
+		D99500000000000000000003 /* RemoteTargetProtocolTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D99400000000000000000003 /* RemoteTargetProtocolTests.swift */; };
 		F1F50000000000000000000A /* RemoteSessionInputTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F40000000000000000000A /* RemoteSessionInputTests.swift */; };
 		F1F500000000000000000009 /* RemoteMouseInputTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F400000000000000000009 /* RemoteMouseInputTests.swift */; };
 		F1F500000000000000000008 /* RemoteKeyboardStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1F400000000000000000008 /* RemoteKeyboardStateTests.swift */; };
@@ -228,6 +230,7 @@
 		C81400000000000000000001 /* CaptureTargetProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteControl/CaptureTargetProtocol.swift; sourceTree = "<group>"; };
 		C81400000000000000000002 /* CaptureTargetState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteControl/CaptureTargetState.swift; sourceTree = "<group>"; };
 		C71400000000000000000001 /* RemoteMonitorProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteControl/RemoteMonitorProtocol.swift; sourceTree = "<group>"; };
+		D99400000000000000000001 /* RemoteTargetProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteControl/RemoteTargetProtocol.swift; sourceTree = "<group>"; };
 		F1F400000000000000000006 /* RemoteMouseControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteControl/RemoteMouseControls.swift; sourceTree = "<group>"; };
 		F1F400000000000000000005 /* RemoteMouseInput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteControl/RemoteMouseInput.swift; sourceTree = "<group>"; };
 		F1F400000000000000000004 /* RemoteMouseMode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteControl/RemoteMouseMode.swift; sourceTree = "<group>"; };
@@ -311,6 +314,7 @@
 		C81400000000000000000004 /* CaptureTargetStateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureTargetStateTests.swift; sourceTree = "<group>"; };
 		C81400000000000000000005 /* CaptureTargetIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureTargetIntegrationTests.swift; sourceTree = "<group>"; };
 		C71400000000000000000003 /* RemoteMonitorProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteMonitorProtocolTests.swift; sourceTree = "<group>"; };
+		D99400000000000000000003 /* RemoteTargetProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteTargetProtocolTests.swift; sourceTree = "<group>"; };
 		F1F40000000000000000000A /* RemoteSessionInputTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSessionInputTests.swift; sourceTree = "<group>"; };
 		F1F400000000000000000009 /* RemoteMouseInputTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteMouseInputTests.swift; sourceTree = "<group>"; };
 		F1F400000000000000000008 /* RemoteKeyboardStateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteKeyboardStateTests.swift; sourceTree = "<group>"; };
@@ -429,6 +433,7 @@
 				C81400000000000000000001 /* CaptureTargetProtocol.swift */,
 				C81400000000000000000002 /* CaptureTargetState.swift */,
 				C71400000000000000000001 /* RemoteMonitorProtocol.swift */,
+				D99400000000000000000001 /* RemoteTargetProtocol.swift */,
 				F1F400000000000000000006 /* RemoteMouseControls.swift */,
 				F1F400000000000000000005 /* RemoteMouseInput.swift */,
 				F1F400000000000000000004 /* RemoteMouseMode.swift */,
@@ -522,6 +527,7 @@
 				C81400000000000000000004 /* CaptureTargetStateTests.swift */,
 				C81400000000000000000005 /* CaptureTargetIntegrationTests.swift */,
 				C71400000000000000000003 /* RemoteMonitorProtocolTests.swift */,
+				D99400000000000000000003 /* RemoteTargetProtocolTests.swift */,
 				F1F40000000000000000000A /* RemoteSessionInputTests.swift */,
 				F1F400000000000000000009 /* RemoteMouseInputTests.swift */,
 				F1F400000000000000000008 /* RemoteKeyboardStateTests.swift */,
@@ -709,6 +715,7 @@
 				C81500000000000000000001 /* CaptureTargetProtocol.swift in Sources */,
 				C81500000000000000000002 /* CaptureTargetState.swift in Sources */,
 				C71500000000000000000001 /* RemoteMonitorProtocol.swift in Sources */,
+				D99500000000000000000001 /* RemoteTargetProtocol.swift in Sources */,
 				F1F500000000000000000006 /* RemoteMouseControls.swift in Sources */,
 				F1F500000000000000000005 /* RemoteMouseInput.swift in Sources */,
 				F1F500000000000000000004 /* RemoteMouseMode.swift in Sources */,
@@ -789,6 +796,7 @@
 				C81500000000000000000004 /* CaptureTargetStateTests.swift in Sources */,
 				C81500000000000000000005 /* CaptureTargetIntegrationTests.swift in Sources */,
 				C71500000000000000000003 /* RemoteMonitorProtocolTests.swift in Sources */,
+				D99500000000000000000003 /* RemoteTargetProtocolTests.swift in Sources */,
 				F1F50000000000000000000A /* RemoteSessionInputTests.swift in Sources */,
 				F1F500000000000000000009 /* RemoteMouseInputTests.swift in Sources */,
 				F1F500000000000000000008 /* RemoteKeyboardStateTests.swift in Sources */,

@@ -5,6 +5,36 @@ import XCTest
 @testable import iPadCasting
 
 final class RemoteFeatureCodecTests: XCTestCase {
+    func testTargetIDRRequiresAllParameterSetsBeforePictureInBothFramings() {
+        for prefixed in [true, false] {
+            func picture(_ types: [UInt8]) -> Bool {
+                var bytes = Data()
+                for kind in types {
+                    bytes.append(contentsOf: [0, 0, 0, prefixed ? 3 : 1, kind << 1, 1, 1])
+                }
+                return RemoteFeatureNegotiation.isTargetIDR(bytes, isIDR: true, lengthPrefixed: prefixed)
+            }
+            XCTAssertTrue(picture([32, 33, 34, 19]))
+            XCTAssertTrue(picture([32, 33, 34, 20]))
+            XCTAssertFalse(picture([32, 33, 19, 34]))
+            XCTAssertFalse(picture([32, 33, 34, 1]))
+        }
+    }
+
+    func testStagedMaskRequiresIntentAndRelativeZoomWithoutSideChannels() throws {
+        XCTAssertFalse(RemoteTargetProtocol.validFeatures(0x00800010))
+        for result: UInt64 in [0x17, 0x1000002, 0x800010, 0x800006, 0x800002, 0x1800013] {
+            var f = RemoteFeatureNegotiation.targetSession()
+            XCTAssertTrue(f.begin(now: 0))
+            let request = try XCTUnwrap(f.pong(flags: 0x4000, now: 1, requestRemoteFiles: true,
+                requestSecureDesktop: true, requestRemoteAudio: true, requestWake: true,
+                requestClipboard: true, requestRealtimeVideo: true))
+            XCTAssertEqual(RemoteFeaturesMessage.decode(request)?.features, 0x1800013)
+            XCTAssertEqual(f.result(flags: 0, payload: RemoteFeaturesMessage(features: result).encode()),
+                           result == 0x800002 || result == 0x1800013)
+        }
+    }
+
     func testPhoneFeatureRequestKeepsClipboardAndMonitor() throws {
         for family in [ClientDeviceCapabilities.Family.phone, .pad] {
             let capabilities = ClientDeviceCapabilities(family: family)

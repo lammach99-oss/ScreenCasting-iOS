@@ -396,6 +396,7 @@ struct SessionConnectionPresentation {
     }
 
     private func pillLabel(_ s: SessionPanelSnapshot) -> String {
+        if networkManager.targetSession != nil { return targetControlStatus }
         if isOpen { return s.title }
         return s.reconnecting ? s.reconnectingText
             : "\(s.title)\(s.transport.map { ", \($0)" } ?? "")\(". " + controlText(s.control))"
@@ -745,6 +746,20 @@ struct SessionConnectionPresentation {
         let owner: SessionPanelOverlay
         var body: some View {
             VStack(alignment: .leading, spacing: 20) {
+                if owner.networkManager.targetSession != nil {
+                    Text(owner.targetControlStatus)
+                    if owner.networkManager.remoteInputReady { owner.touchSection }
+                } else {
+                    ClassicSections(owner: owner)
+                }
+            }
+        }
+    }
+
+    @MainActor private struct ClassicSections: View {
+        let owner: SessionPanelOverlay
+        var body: some View {
+            Group {
                 if let notice = owner.networkManager.clipboardMissedCopyNotice {
                     Text(notice)
                         .font(.footnote)
@@ -1267,7 +1282,7 @@ struct SessionConnectionPresentation {
                         }
                     }
                 } label: {
-                    Text(armed ? "Disconnect now" : "Disconnect")
+                    Text(armed ? "Disconnect now" : (owner.networkManager.targetSession == nil ? "Disconnect" : "Stop display"))
                         .font(.subheadline.weight(.semibold))
                         .fixedSize(horizontal: false, vertical: true)
                         .foregroundStyle(Color(ink: armed ? SessionInk.onDanger : SessionInk.danger))
@@ -1342,6 +1357,13 @@ struct SessionConnectionPresentation {
         }
     }
 
+    private var targetControlStatus: String {
+        guard let session = networkManager.targetSession else { return self.session.title }
+        if session.stopping { return "Stopping display" }
+        if session.access == .view || session.inputRevoked { return "View only" }
+        return session.active && networkManager.remoteInputReady ? "Control ready" : "Waiting for control"
+    }
+
     @MainActor private struct PillTitle: View {
         let owner: SessionPanelOverlay
         var body: some View {
@@ -1350,7 +1372,7 @@ struct SessionConnectionPresentation {
                     Image(systemName: owner.icon(owner.session.icon)).accessibilityHidden(true)
                         .foregroundStyle(Color(ink: SessionInk.accent))
                 }
-                Text(owner.session.title).fontWeight(.semibold).fixedSize(horizontal: false, vertical: true)
+                Text(owner.targetControlStatus).fontWeight(.semibold).fixedSize(horizontal: false, vertical: true)
                 Image(systemName: "chevron.down").font(.caption.weight(.bold)).accessibilityHidden(true)
                     .rotationEffect(.degrees(owner.isOpen ? 180 : 0))
                     .foregroundStyle(Color(ink: SessionInk.secondary))

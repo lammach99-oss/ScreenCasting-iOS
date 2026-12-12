@@ -6,6 +6,312 @@ import Darwin
 @testable import iPadCasting
 
 final class ConnectionControlIntegrationTests: XCTestCase {
+    #if targetEnvironment(simulator)
+    @MainActor func testRemoteRetryReplacesWaitingBrowser() async throws {
+        let browser = PhoneBrowser()
+        var starts = 0
+        let discovery = DiscoveryManager(capabilities: .init(family: .pad), browserForType: { _ in
+            starts += 1
+            return browser
+        })
+        defer { discovery.stopBrowsing() }
+        discovery.startBrowsing(for: .remoteControl)
+        browser.changeState?(.waiting(.dns(-65568)))
+        let deadline = Date().addingTimeInterval(2)
+        while discovery.status != .failed && Date() < deadline { try await Task.sleep(nanoseconds: 1_000_000) }
+        XCTAssertEqual(discovery.status, .failed)
+        DashboardTab.remoteControl.retryDiscovery(discovery)
+        XCTAssertEqual(starts, 2)
+    }
+
+    @MainActor func testPadPointerWritesOnlyOnCast() async {
+        for remote in [false, true] {
+            let network = NetworkManager(capabilities: .init(family: .pad))
+            defer { network.stopForTesting() }
+            let writes = Writes()
+            network.controlSendForAudioTesting = { data, done in writes.append(data); done(nil) }
+            _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: remote)
+            network.beginTransferWriterForTesting()
+            network.sendPointerInput(.init(action: .leftDown, x: 3, y: 4))
+            await drain(network)
+            let sent = writes.snapshot.contains { $0[5] == WireMessageType.pointerInput.rawValue }
+            XCTAssertEqual(sent, !remote)
+        }
+    }
+
+    private final class TargetBacking: TrustedHostCredentialBacking {
+        var values: [String: Data] = [:]
+        func load(fingerprint: String) -> Data? { values[fingerprint] }
+        func save(_ data: Data, fingerprint: String) -> Bool { values[fingerprint] = data; return true }
+        func delete(fingerprint: String) -> Bool { values.removeValue(forKey: fingerprint); return true }
+    }
+
+    @MainActor private func targetConnection(_ network: NetworkManager, _ writes: Writes) async -> UInt64 {
+        let credentials = TargetBacking()
+        let credential = ConnectionControlProtocolTests.usbCredential
+        XCTAssertTrue(TrustedHostCredentialStore(backing: credentials).save(credential))
+        network.controlSendForAudioTesting = { data, done in writes.append(data); done(nil) }
+        let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginTransferWriterForTesting()
+        network.configureAuthenticationForTesting(confirmed: true, fingerprint: credential.fingerprint,
+            endpoint: .service(name: UUID().uuidString, type: RemoteSessionPolicy.remoteServiceType,
+                               domain: "", interface: nil), credentials: credentials, pins: TargetBacking(), target: true)
+        await drain(network)
+        XCTAssertEqual(writes.snapshot.map { $0[5] }, [WireMessageType.targetHello.rawValue])
+        return owner.generation
+    }
+
+    @MainActor func testTargetHelloNeverFallsBackOnSilencePairingOrDenial() async {
+        for failure in 0...2 {
+            let network = NetworkManager(), writes = Writes()
+            defer { network.stopForTesting() }
+            let generation = await targetConnection(network, writes)
+            switch failure {
+            case 0: network.expireTargetForTesting(generation)
+            case 1: network.receiveIdentityWireForTesting(type: .pairingRequired, payload: Data([0]))
+            default:
+                network.receiveIdentityWireForTesting(type: .trustedDeviceChallenge,
+                    payload: ConnectionControlProtocolTests.usbChallenge)
+                await drain(network)
+                network.receiveIdentityWireForTesting(type: .authResult, payload: Data([0]))
+            }
+            await drain(network)
+            XCTAssertNil(network.targetSession)
+            XCTAssertNotEqual(network.connectionState, .awaitingPIN)
+            XCTAssertFalse(writes.snapshot.contains { $0[5] == WireMessageType.clientHello.rawValue })
+        }
+    }
+
+    @MainActor func testUnnegotiatedOfferClosesCastAndClassicDispatch() async throws {
+        let offer = try XCTUnwrap(RemoteTargetProtocol.encode(.offer(session: Data(repeating: 1, count: 16),
+            revision: 1, ttlMs: 1000, physical: .denied, extend: .denied, rows: [])))
+        for remote in [false, true] {
+            let network = NetworkManager()
+            defer { network.stopForTesting() }
+            let previous = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: remote)
+            network.receiveIdentityWireForTesting(type: .targetOffer, payload: offer)
+            await drain(network)
+            XCTAssertNotEqual(network.remoteKeyboardGeneration, previous.generation)
+            XCTAssertNil(network.targetSession)
+        }
+    }
+
+    @MainActor private func openTargetChooser(_ network: NetworkManager, _ writes: Writes) async throws -> UInt64 {
+        typealias T = RemoteTargetProtocol
+        let generation = await targetConnection(network, writes)
+        network.receiveIdentityWireForTesting(type: .trustedDeviceChallenge,
+            payload: ConnectionControlProtocolTests.usbChallenge)
+        await drain(network)
+        network.receiveIdentityWireForTesting(type: .authResult, payload: Data([1]))
+        network.receiveIdentityWireForTesting(type: .trustedAuthResult, payload: Data([1]))
+        await drain(network)
+        let ping = try XCTUnwrap(writes.snapshot.first { $0[5] == WireMessageType.ping.rawValue })
+        network.receiveIdentityWireForTesting(type: .pong, payload: Data(ping.dropFirst(16)), flags: 0x4000)
+        await drain(network)
+        network.receiveIdentityWireForTesting(type: .remoteFeaturesResult,
+            payload: RemoteFeaturesMessage(features: 0x1800013).encode())
+        let nonce = Data(repeating: 4, count: 16)
+        let mode = T.Mode(width: 1000, height: 500, refreshMilliHz: 60000, quarterTurns: 0)
+        func host(_ packet: T.Packet) throws {
+            network.receiveTargetWireForTesting(type: packet.type, payload: try XCTUnwrap(T.encode(packet)),
+                                                generation: generation)
+        }
+        try host(.offer(session: nonce, revision: 3, ttlMs: 30000, physical: .denied, extend: .available,
+                        rows: [.init(target: 9, kind: .extend, accessMask: 3, ordinal: 1, modes: [mode])]))
+        await drain(network)
+        return generation
+    }
+
+    @MainActor func testTargetOfferRefreshPublishesInventoryAndFencesOldSelection() async throws {
+        typealias T = RemoteTargetProtocol
+        let network = NetworkManager(), writes = Writes()
+        defer { network.stopForTesting() }
+        let generation = try await openTargetChooser(network, writes)
+        let old = try XCTUnwrap(network.targetSession)
+        let mode = try XCTUnwrap(old.rows.first?.modes.first)
+        let refresh = T.Packet.offer(session: Data(repeating: 4, count: 16), revision: 4, ttlMs: 10000,
+            physical: .available, extend: .denied,
+            rows: [.init(target: 10, kind: .existing, accessMask: 1, ordinal: 1, modes: [mode])])
+        network.receiveTargetWireForTesting(type: .targetOffer, payload: try XCTUnwrap(T.encode(refresh)),
+                                            generation: generation)
+        await drain(network)
+        let current = try XCTUnwrap(network.targetSession)
+        XCTAssertEqual(current.revision, 4)
+        XCTAssertLessThan(current.deadline, old.deadline)
+        XCTAssertEqual(current.rows.map(\.target), [10])
+        XCTAssertEqual(current.physical, .available)
+        XCTAssertEqual(current.extended, .denied)
+        network.startTarget(old, target: 9, mode: mode, access: .control)
+        await drain(network)
+        XCTAssertFalse(writes.snapshot.contains { $0[5] == WireMessageType.targetStart.rawValue })
+        network.startTarget(current, target: 10, mode: mode, access: .view)
+        await drain(network)
+        XCTAssertEqual(network.targetSession?.access, .view)
+        XCTAssertEqual(writes.snapshot.filter { $0[5] == WireMessageType.targetStart.rawValue }.count, 1)
+    }
+
+    @MainActor private func sendTargetState(_ status: RemoteTargetProtocol.Status, to network: NetworkManager,
+                                            generation: UInt64) throws {
+        typealias T = RemoteTargetProtocol
+        let nonce = Data(repeating: 4, count: 16)
+        let mode = T.Mode(width: 1000, height: 500, refreshMilliHz: 60000, quarterTurns: 0)
+        let picture = status == .presenting || status == .active
+        let bound = picture || status == .bound
+        let packet = T.Packet.state(session: nonce, status: status, request: 1, revision: 3, target: 9,
+                epoch: bound ? 2 : 0, mode: bound ? mode : .zero, encodedWidth: picture ? 800 : 0,
+                encodedHeight: picture ? 400 : 0, firstSequence: 0)
+        network.receiveTargetWireForTesting(type: .targetState, payload: try XCTUnwrap(T.encode(packet)),
+                                            generation: generation)
+    }
+
+    @MainActor private func presentingTarget(_ network: NetworkManager, _ writes: Writes) async throws -> UInt64 {
+        let generation = try await openTargetChooser(network, writes)
+        let selection = try XCTUnwrap(network.targetSession)
+        let mode = try XCTUnwrap(selection.rows.first?.modes.first)
+        network.startTarget(selection, target: 9, mode: mode, access: .control)
+        await drain(network)
+        XCTAssertEqual(writes.snapshot.filter { $0[5] == WireMessageType.targetStart.rawValue }.count, 1)
+        try sendTargetState(.preparing, to: network, generation: generation)
+        try sendTargetState(.bound, to: network, generation: generation)
+        try sendTargetState(.presenting, to: network, generation: generation)
+        await drain(network)
+        XCTAssertEqual(network.targetSession?.awaitingIDR, true)
+        return generation
+    }
+
+    @MainActor func testTargetKeepaliveAndHostLockBeforeFirstPicture() async throws {
+        let network = NetworkManager(), writes = Writes()
+        defer { network.stopForTesting() }
+        let generation = try await presentingTarget(network, writes)
+        let payload = Data(repeating: 3, count: 16)
+        let before = writes.snapshot.count
+        network.receiveIdentityWireForTesting(type: .ping, payload: payload)
+        network.receiveIdentityWireForTesting(type: .pong, payload: payload)
+        await drain(network)
+        XCTAssertEqual(network.targetSession?.awaitingIDR, true)
+        XCTAssertTrue(writes.snapshot.dropFirst(before).contains { $0[5] == WireMessageType.pong.rawValue })
+        try sendTargetState(.locked, to: network, generation: generation)
+        await drain(network)
+        XCTAssertNil(network.targetSession)
+        XCTAssertEqual(network.targetNotice, RemoteTargetProtocol.Status.locked.guidance)
+        XCTAssertFalse(network.remoteInputReady)
+    }
+
+    @MainActor func testTargetRejectsContextAndOfferBeforeFirstPicture() async throws {
+        for type in [WireMessageType.remoteInputContext, .targetOffer] {
+            let network = NetworkManager(), writes = Writes()
+            defer { network.stopForTesting() }
+            _ = try await presentingTarget(network, writes)
+            network.receiveIdentityWireForTesting(type: type, payload: Data())
+            await drain(network)
+            XCTAssertNil(network.targetSession)
+            XCTAssertEqual(network.targetNotice, "Missing first picture.")
+        }
+    }
+
+    @MainActor private func activeTarget(_ network: NetworkManager, _ writes: Writes) async throws -> UInt64 {
+        let generation = try await presentingTarget(network, writes)
+        var decoded: UInt64?
+        network.captureTargetDecodeForTesting = { _, _, decoder in decoded = decoder }
+        var idr = Data()
+        for kind: UInt8 in [32, 33, 34, 19] { idr.append(contentsOf: [0, 0, 0, 3, kind << 1, 1, 1]) }
+        network.receiveIdentityWireForTesting(type: .video, payload: idr,
+            flags: WireProtocol.videoFlagIDR | WireProtocol.videoFlagLengthPrefixed)
+        await drain(network)
+        let decoder = try XCTUnwrap(decoded)
+        func receipts() -> Int { writes.snapshot.filter { $0[5] == WireMessageType.targetPresented.rawValue }.count }
+        network.recordRenderCompletion(sequence: 0, generation: decoder)
+        await drain(network)
+        XCTAssertEqual(receipts(), 0)
+        XCTAssertFalse(network.remoteInputReady)
+        for route in [generation &- 1, generation, generation] {
+            network.recordTargetPresentation(route: route, sequence: 0, decoder: decoder,
+                                             size: CGSize(width: 800, height: 400))
+            await drain(network)
+            XCTAssertEqual(receipts(), route == generation ? 1 : 0)
+        }
+        try sendTargetState(.active, to: network, generation: generation)
+        await drain(network)
+        XCTAssertFalse(network.remoteInputReady)
+        let context = RemoteInputContextCommand(state: 1, desktop: 1, token: 7, desktopEpoch: 2,
+                                                left: 0, top: 0, width: 1000, height: 500)
+        network.receiveIdentityWireForTesting(type: .remoteInputContext, payload: try XCTUnwrap(context.encode()))
+        await drain(network)
+        XCTAssertTrue(network.remoteInputReady)
+        return generation
+    }
+
+    @MainActor func testTargetSheetResetResumesWithFreshContextAndHostRevokeStaysViewOnly() async throws {
+        let network = NetworkManager(), writes = Writes()
+        defer { network.stopForTesting() }
+        let generation = try await activeTarget(network, writes)
+        let input = RemoteSessionInputState()
+        input.bind(network)
+        func configure(sheetOpen: Bool) {
+            input.configure(.init(remote: true, connected: true, active: !sheetOpen, generation: generation,
+                features: network.remoteInputFeatures, context: network.remoteInputContext, ready: network.remoteInputReady,
+                revision: network.remoteInputRevision, monitorSelectionWhilePaused: false))
+        }
+        configure(sheetOpen: false)
+        XCTAssertTrue(input.pointerEnabled)
+        configure(sheetOpen: true)
+        await drain(network)
+        XCTAssertEqual(writes.snapshot.filter { $0[5] == WireMessageType.remoteInputReset.rawValue }.count, 1)
+        XCTAssertEqual(network.targetSession?.inputRevoked, false)
+        XCTAssertFalse(network.remoteInputReady)
+        configure(sheetOpen: false)
+        XCTAssertFalse(input.pointerEnabled)
+        let fresh = RemoteInputContextCommand(state: 1, desktop: 1, token: 8, desktopEpoch: 2,
+                                              left: 0, top: 0, width: 1000, height: 500)
+        network.receiveIdentityWireForTesting(type: .remoteInputContext, payload: try XCTUnwrap(fresh.encode()))
+        await drain(network)
+        configure(sheetOpen: false)
+        XCTAssertTrue(input.pointerEnabled)
+        XCTAssertEqual(writes.snapshot.filter { $0[5] == WireMessageType.targetPresented.rawValue }.count, 1)
+        let revoke = RemoteInputContextCommand(state: 0, desktop: 1, token: 0, desktopEpoch: 2,
+                                               left: 0, top: 0, width: 0, height: 0)
+        network.receiveIdentityWireForTesting(type: .remoteInputContext, payload: try XCTUnwrap(revoke.encode()))
+        await drain(network)
+        configure(sheetOpen: false)
+        XCTAssertEqual(network.targetSession?.inputRevoked, true)
+        XCTAssertEqual(network.targetSession?.active, true)
+        XCTAssertFalse(input.pointerEnabled)
+    }
+
+    @MainActor func testTargetResetRejectsOldTokenAndHonorsRevokeWhilePaused() async throws {
+        for revoked in [false, true] {
+            let network = NetworkManager(), writes = Writes()
+            defer { network.stopForTesting() }
+            let generation = try await activeTarget(network, writes)
+            network.sendRemoteInputReset(.init(reason: 0, token: 7), expectedGeneration: generation)
+            await drain(network)
+            let response = RemoteInputContextCommand(state: revoked ? 0 : 1, desktop: 1, token: revoked ? 0 : 7,
+                desktopEpoch: 2, left: 0, top: 0, width: revoked ? 0 : 1000, height: revoked ? 0 : 500)
+            network.receiveIdentityWireForTesting(type: .remoteInputContext, payload: try XCTUnwrap(response.encode()))
+            await drain(network)
+            XCTAssertFalse(network.remoteInputReady)
+            if revoked {
+                XCTAssertEqual(network.targetSession?.inputRevoked, true)
+                XCTAssertEqual(network.targetSession?.active, true)
+            } else {
+                XCTAssertNil(network.targetSession)
+            }
+        }
+    }
+
+    @MainActor func testTargetScriptRequiresReceiptAndRetiresOnBackground() async throws {
+        let network = NetworkManager(), writes = Writes()
+        defer { network.stopForTesting() }
+        _ = try await activeTarget(network, writes)
+        network.applicationDidEnterBackground()
+        await drain(network)
+        XCTAssertNil(network.targetSession)
+        XCTAssertFalse(network.remoteInputReady)
+        XCTAssertEqual(writes.snapshot.filter { $0[5] == WireMessageType.targetPresented.rawValue }.count, 1)
+        XCTAssertFalse(writes.snapshot.contains { $0[5] == WireMessageType.clientHello.rawValue })
+    }
+    #endif
+
     private final class Writes {
         private let lock = NSLock()
         private var storage: [Data] = []

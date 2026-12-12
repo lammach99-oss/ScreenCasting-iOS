@@ -135,6 +135,23 @@ struct RemoteFeatureNegotiation {
         Self(requestedFeatures: trackpadFeatures | remoteVideoStandby)
     }
 
+    static func isTargetIDR(_ bytes: Data, isIDR: Bool, lengthPrefixed: Bool) -> Bool {
+        guard isIDR else { return false }
+        let ranges: [Range<Data.Index>]
+        if lengthPrefixed {
+            guard let parsed = LengthPrefixedNALScanner.ranges(in: bytes) else { return false }
+            ranges = parsed
+        } else {
+            ranges = AnnexBNALScanner.ranges(in: bytes)
+        }
+        return RemoteStandbyClient.containsParameterSetIDR(bytes, ranges: ranges)
+    }
+
+    static func targetSession() -> Self {
+        Self(requestedFeatures: RemoteTargetProtocol.targetIntentV1 | RemoteTargetProtocol.remoteExtendV1 | 0x13)
+    }
+    private var staged: Bool { requestedFeatures & RemoteTargetProtocol.targetIntentV1 != 0 }
+
     // Keep explicit masks available to the compatibility codec.
     init(requestedFeatures: UInt64 = 3) {
         let deferred = RemoteClipboardProtocol.features | Self.realtimeFeatures
@@ -195,6 +212,10 @@ struct RemoteFeatureNegotiation {
                        requestRealtimeVideo: Bool = false) -> Data? {
         guard phase == .pong else { return nil }
         guard now < deadline, flags & Self.supportedFlag != 0 else { phase = .legacy; return nil }
+        if staged {
+            phase = .result
+            return RemoteFeaturesMessage(features: requestedFeatures).encode()
+        }
         if requestRemoteFiles, requestedFeatures & 3 == 3 { requestedFeatures |= Self.remoteFileFeature }
         if requestSecureDesktop { requestedFeatures |= Self.remoteSecureDesktopFeature | Self.remoteSasAvailabilityFeature }
         if requestRemoteAudio { requestedFeatures |= Self.remoteAudioFeature }
@@ -208,7 +229,8 @@ struct RemoteFeatureNegotiation {
     mutating func result(flags: UInt16, payload: Data) -> Bool {
         guard phase == .result else { return false }; phase = .legacy
         guard flags == 0, let message = RemoteFeaturesMessage.decode(payload),
-              message.features & ~Self.knownFeatures == 0, message.features & ~requestedFeatures == 0,
+              staged ? RemoteTargetProtocol.validFeatures(message.features) : message.features & ~Self.knownFeatures == 0,
+              message.features & ~requestedFeatures == 0,
               message.features & Self.realtimeTimedVideo == 0 || message.features & Self.realtimeVideo != 0,
               message.features & Self.remoteSasAvailabilityFeature == 0 || message.features & Self.remoteSecureDesktopFeature != 0,
               message.features & (4 | Self.remoteFileFeature) == 0 || message.features & 3 == 3 else { return false }
@@ -226,7 +248,11 @@ struct RemoteFeatureNegotiation {
         return true
     }
     mutating func invalidateInput() { revision &+= 1; context = nil; freshKeyframe = false }
-    mutating func keyframeArrived() { if context?.state == 1 { freshKeyframe = true } }
+    mutating func keyframeArrived() { if !staged && context?.state == 1 { freshKeyframe = true } }
+    mutating func acknowledgePresentation(_ session: RemoteTargetSession) {
+        guard staged, session.active, let context, session.accepts(context) else { return }
+        freshKeyframe = true
+    }
     var inputReady: Bool { context?.state == 1 && freshKeyframe }
     func maySend(feature: UInt64, token: UInt64) -> Bool {
         accepted & feature == feature && context?.state == 1 && context?.token == token && token != 0 && freshKeyframe
@@ -301,6 +327,10 @@ struct RemoteStandbyClient {
 
     static func isResumePicture(_ bytes: Data, isIDR: Bool, lengthPrefixed: Bool) -> Bool {
         guard isIDR, lengthPrefixed, let ranges = LengthPrefixedNALScanner.ranges(in: bytes) else { return false }
+        return containsParameterSetIDR(bytes, ranges: ranges)
+    }
+
+    static func containsParameterSetIDR(_ bytes: Data, ranges: [Range<Data.Index>]) -> Bool {
         var sets = Set<UInt8>()
         var foundIDR = false
         for range in ranges {

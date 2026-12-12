@@ -2,6 +2,140 @@ import XCTest
 @testable import iPadCasting
 
 final class RemoteSessionInputTests: XCTestCase {
+    private typealias Target = RemoteTargetProtocol
+    private let nonce = Data(repeating: 7, count: 16)
+    private let mode = Target.Mode(width: 1000, height: 500, refreshMilliHz: 60000, quarterTurns: 0)
+
+    private func state(_ status: Target.Status) -> Target.Packet {
+        let picture = status == .presenting || status == .active
+        let bound = picture || status == .bound
+        return .state(session: nonce, status: status, request: 1, revision: 3, target: 9,
+                      epoch: bound ? 2 : 0, mode: bound ? mode : .zero,
+                      encodedWidth: picture ? 800 : 0, encodedHeight: picture ? 400 : 0, firstSequence: 0)
+    }
+
+    private func offer() -> Target.Packet {
+        .offer(session: nonce, revision: 3, ttlMs: 1000, physical: .denied, extend: .available,
+               rows: [.init(target: 9, kind: .extend, accessMask: 3, ordinal: 1, modes: [mode])])
+    }
+
+    private func presenting(_ access: Target.Access = .control) throws -> RemoteTargetSession {
+        var session = RemoteTargetSession(generation: 11)
+        XCTAssertTrue(session.receive(offer(), features: 0x1800013, now: 1))
+        _ = try XCTUnwrap(session.start(target: 9, mode: mode, access: access, now: 1.1))
+        for status: Target.Status in [.preparing, .bound, .presenting] {
+            XCTAssertTrue(session.receive(state(status), features: 0x1800013, now: 3))
+        }
+        return session
+    }
+
+    private struct FakePresenter {
+        var route: UInt64 = 11
+        var decoder: UInt64 = 12
+        var size = CGSize(width: 800, height: 400)
+        var visible = true
+        func display(_ session: inout RemoteTargetSession) -> Target.Packet? {
+            session.present(route: route, decoder: decoder, sequence: 0, size: size, visible: visible)
+        }
+    }
+
+    func testTargetReceiptRequiresVisibleExactPresentationAndFreshContext() throws {
+        var session = try presenting()
+        let display = FakePresenter()
+        XCTAssertNil(display.display(&session))
+        XCTAssertFalse(session.admitPicture(sequence: 1, decoder: 12, parameterSetIDR: true))
+        XCTAssertFalse(session.admitPicture(sequence: 0, decoder: 12, parameterSetIDR: false))
+        XCTAssertTrue(session.admitPicture(sequence: 0, decoder: 12, parameterSetIDR: true))
+        XCTAssertFalse(session.presented)
+        XCTAssertNil(FakePresenter(route: 10).display(&session))
+        XCTAssertNil(FakePresenter(decoder: 13).display(&session))
+        XCTAssertNil(FakePresenter(size: .init(width: 800, height: 402)).display(&session))
+        XCTAssertNil(FakePresenter(visible: false).display(&session))
+        XCTAssertFalse(session.accepts(context()))
+        let receipt = try XCTUnwrap(display.display(&session))
+        XCTAssertEqual(Target.encode(receipt), Target.encode(.presented(session: nonce, request: 1,
+            target: 9, epoch: 2, firstSequence: 0, encodedWidth: 800, encodedHeight: 400)))
+        XCTAssertNil(display.display(&session))
+        XCTAssertTrue(session.receive(state(.active), features: 0x1800013, now: 4))
+        var f = RemoteFeatureNegotiation.targetSession()
+        XCTAssertTrue(f.begin(now: 0))
+        _ = f.pong(flags: 0x4000, now: 1)
+        XCTAssertTrue(f.result(flags: 0, payload: RemoteFeaturesMessage(features: 0x1800013).encode()))
+        XCTAssertTrue(f.receiveContext(flags: 0, payload: try XCTUnwrap(context().encode())))
+        f.keyframeArrived()
+        XCTAssertFalse(f.inputReady)
+        f.acknowledgePresentation(session)
+        XCTAssertTrue(f.maySend(feature: 2, token: 7))
+        f.invalidateInput()
+        f.keyframeArrived()
+        XCTAssertFalse(f.inputReady)
+    }
+
+    func testTargetOfferRefreshRequiresSameNonceNewRevisionAndOpenChooser() {
+        var session = RemoteTargetSession(generation: 11)
+        let features: UInt64 = 0x1800013
+        XCTAssertTrue(session.receive(offer(), features: features, now: 1))
+        func refresh(_ id: Data, _ revision: UInt64) -> Target.Packet {
+            .offer(session: id, revision: revision, ttlMs: 5000, physical: .denied, extend: .denied, rows: [])
+        }
+        for invalid in [refresh(nonce, 2), refresh(nonce, 3), refresh(Data(repeating: 8, count: 16), 4)] {
+            XCTAssertFalse(session.receive(invalid, features: features, now: 1.25))
+            XCTAssertEqual(session.revision, 3)
+            XCTAssertEqual(session.deadline, 2)
+        }
+        XCTAssertNotNil(session.start(target: 9, mode: mode, access: .control, now: 1.5))
+        XCTAssertFalse(session.receive(refresh(nonce, 4), features: features, now: 1.6))
+        XCTAssertNotNil(session.cancel())
+        XCTAssertFalse(session.receive(refresh(nonce, 4), features: features, now: 1.7))
+    }
+
+    func testTargetRejectsUnnegotiatedExpiredOrWrongModeAndReplayedCancel() throws {
+        var session = RemoteTargetSession(generation: 11)
+        XCTAssertFalse(session.receive(offer(), features: 0x800003, now: 0))
+        XCTAssertTrue(session.receive(offer(), features: 0x1800013, now: 1))
+        XCTAssertNil(session.start(target: 9, mode: .zero, access: .control, now: 1.5))
+        XCTAssertNil(session.start(target: 9, mode: mode, access: .control, now: 2))
+        session = try presenting()
+        XCTAssertFalse(session.receive(state(.active), features: 0x1800013, now: 4))
+        XCTAssertNotNil(session.cancel())
+        XCTAssertNil(session.cancel())
+        XCTAssertFalse(session.admitPicture(sequence: 0, decoder: 12, parameterSetIDR: true))
+        XCTAssertNil(FakePresenter().display(&session))
+    }
+
+    func testPhysicalSelectionIsExplicitAndCannotUpgradeViewOrReplaceMode() throws {
+        var session = RemoteTargetSession(generation: 11)
+        let packet = Target.Packet.offer(session: nonce, revision: 3, ttlMs: 30000,
+            physical: .available, extend: .unsupported,
+            rows: [.init(target: 9, kind: .existing, accessMask: 1, ordinal: 1, modes: [mode])])
+        XCTAssertTrue(session.receive(packet, features: 0x800002, now: 0))
+        XCTAssertNil(session.access)
+        XCTAssertNil(session.start(target: 9, mode: mode, access: .control, now: 1))
+        let start = try XCTUnwrap(session.start(target: 9, mode: mode, access: .view, now: 1))
+        XCTAssertEqual(Target.encode(start), Target.encode(.start(session: nonce, request: 1, revision: 3,
+            target: 9, kind: .existing, access: .view, mode: mode)))
+        XCTAssertTrue(session.receive(state(.preparing), features: 0x800002, now: 2))
+        let rotated = Target.Mode(width: 500, height: 1000, refreshMilliHz: 60000, quarterTurns: 1)
+        XCTAssertFalse(session.receive(.state(session: nonce, status: .bound, request: 1, revision: 3, target: 9,
+            epoch: 2, mode: rotated, encodedWidth: 0, encodedHeight: 0, firstSequence: 0),
+            features: 0x800002, now: 3))
+        XCTAssertTrue(session.receive(state(.denied), features: 0x800002, now: 3))
+        XCTAssertFalse(session.showsPicture)
+        XCTAssertNil(session.start(target: 9, mode: mode, access: .view, now: 4))
+    }
+
+    func testTargetViewOnlyNeverAcceptsControlAndRejectsWrongEpoch() throws {
+        for access: Target.Access in [.view, .control] {
+            var session = try presenting(access)
+            XCTAssertTrue(session.admitPicture(sequence: 0, decoder: 12, parameterSetIDR: true))
+            XCTAssertNotNil(FakePresenter().display(&session))
+            XCTAssertTrue(session.receive(state(.active), features: 0x1800013, now: 4))
+            XCTAssertEqual(session.accepts(context()), access == .control)
+            XCTAssertFalse(session.accepts(.init(state: 1, desktop: 1, token: 7, desktopEpoch: 3,
+                                                left: 0, top: 0, width: 1000, height: 500)))
+        }
+    }
+
     private func context(_ token: UInt64 = 7) -> RemoteInputContextCommand {
         RemoteInputContextCommand(state: 1, desktop: 1, token: token, desktopEpoch: 2,
             left: 0, top: 0, width: 1000, height: 500)

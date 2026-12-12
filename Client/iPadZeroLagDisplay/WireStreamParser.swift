@@ -103,6 +103,7 @@ final class WireStreamParser {
     private let allowsSasAvailability: () -> Bool
     private let allowsRemoteAudio: () -> Bool
     private let allowsRemoteClipboard: () -> Bool
+    private let allowsRemoteTargets: () -> Bool
     private var state: State = .header
     private var headerBytes = Data(count: WireProtocol.headerSize)
     private var headerOffset = 0
@@ -115,6 +116,7 @@ final class WireStreamParser {
          allowsSecureDesktop: @escaping () -> Bool = { false },
          allowsSasAvailability: @escaping () -> Bool = { false },
          allowsRemoteAudio: @escaping () -> Bool = { false },
+         allowsRemoteTargets: @escaping () -> Bool = { false },
          allowsRemoteClipboard: @escaping () -> Bool = { false }) {
         self.generation = generation
         self.allowsRemoteFiles = allowsRemoteFiles
@@ -122,6 +124,7 @@ final class WireStreamParser {
         self.allowsSasAvailability = allowsSasAvailability
         self.allowsRemoteAudio = allowsRemoteAudio
         self.allowsRemoteClipboard = allowsRemoteClipboard
+        self.allowsRemoteTargets = allowsRemoteTargets
     }
 
     var allocatedPayloadBytes: Int { payload.count }
@@ -211,6 +214,15 @@ final class WireStreamParser {
                         payload.append(Data(count: header.payloadLength - payloadOffset))
                         state = .payload(header)
                     } else if payloadOffset == header.payloadLength {
+                        if header.type == .targetOffer || header.type == .targetState {
+                            guard allowsRemoteTargets(),
+                                  RemoteTargetProtocol.decode(header.type, payload, fromClient: false) != nil else {
+                                state = .failed
+                                payload = Data()
+                                onEvent(.failure(.invalidHeader))
+                                return source.count
+                            }
+                        }
                         let completedPayload = payload
                         let firstByteAt = messageFirstByteAt
                         resetForNextHeader()
@@ -274,6 +286,16 @@ final class WireStreamParser {
             return
         }
 
+        if (129...134).contains(type.rawValue) {
+            guard allowsRemoteTargets(), flags == 0,
+                  (type == .targetOffer && (36...6692).contains(payloadLength) && payloadLength % 4 == 0) ||
+                  (type == .targetState && payloadLength == 72) else {
+                state = .failed
+                payload = Data()
+                onEvent(.failure(.invalidHeader))
+                return
+            }
+        }
         let header = WireHeader(
             type: type,
             flags: flags,
@@ -497,11 +519,13 @@ final class WireParserQueueDomain {
          allowsSecureDesktop: @escaping () -> Bool = { false },
          allowsSasAvailability: @escaping () -> Bool = { false },
          allowsRemoteAudio: @escaping () -> Bool = { false },
+         allowsRemoteTargets: @escaping () -> Bool = { false },
          allowsRemoteClipboard: @escaping () -> Bool = { false }) {
         self.queue = queue
         parser = WireStreamParser(generation: generation, allowsRemoteFiles: allowsRemoteFiles,
                                   allowsSecureDesktop: allowsSecureDesktop, allowsSasAvailability: allowsSasAvailability,
-                                  allowsRemoteAudio: allowsRemoteAudio, allowsRemoteClipboard: allowsRemoteClipboard)
+                                  allowsRemoteAudio: allowsRemoteAudio, allowsRemoteTargets: allowsRemoteTargets,
+                                  allowsRemoteClipboard: allowsRemoteClipboard)
     }
 
     var suggestedReceiveLength: Int {

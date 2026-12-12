@@ -1,8 +1,159 @@
 import Foundation
 import Network
 
+/// One selection per pinned TLS connection. Inventory may refresh until selection.
+struct RemoteTargetSession {
+    typealias T = RemoteTargetProtocol
+    let generation: UInt64
+    private(set) var status: T.Status?
+    private(set) var revision: UInt64 = 0
+    private(set) var rows: [T.Row] = []
+    private(set) var physical: T.Status = .unsupported
+    private(set) var extended: T.Status = .unsupported
+    private(set) var deadline: TimeInterval = 0
+    private(set) var controlAvailable = false
+    private(set) var access: T.Access?
+    private(set) var presented = false
+    private(set) var stopping = false
+    private(set) var inputRevoked = false
+    private var nonce = Data()
+    private var target: UInt64 = 0
+    private var mode = T.Mode.zero
+    private var epoch: UInt64 = 0
+    private var sequence: UInt32 = 0
+    private var width: UInt16 = 0
+    private var height: UInt16 = 0
+    private var decoder: UInt64?
+    private var lastState: Data?
+    private let request: UInt64 = 1
+
+    init(generation: UInt64) { self.generation = generation }
+
+    var awaitingIDR: Bool { status == .presenting && decoder == nil && !stopping }
+    var showsPicture: Bool { !stopping && (status == .presenting || status == .active) }
+    var active: Bool { status == .active && !stopping }
+
+    func matchesPicture(decoder: UInt64, sequence: UInt32, size: CGSize) -> Bool {
+        showsPicture && self.decoder == decoder && (active || sequence == self.sequence) &&
+            size.width == CGFloat(width) && size.height == CGFloat(height)
+    }
+
+    mutating func receive(_ packet: T.Packet, features: UInt64, now: TimeInterval) -> Bool {
+        guard T.validFeatures(features) else { return false }
+        switch packet {
+        case let .offer(session, revision, ttl, physical, extended, rows):
+            guard !stopping, access == nil,
+                  status == nil || (status == .available && session == nonce && revision > self.revision),
+                  features & T.remoteExtendV1 != 0 || extended != .available else { return false }
+            nonce = session
+            self.revision = revision
+            deadline = now + Double(ttl) / 1000
+            self.rows = rows
+            self.physical = physical
+            self.extended = features & T.remoteExtendV1 == 0 ? .unsupported : extended
+            controlAvailable = features & 2 != 0
+            status = .available
+        case let .state(session, next, request, revision, target, epoch, mode, width, height, sequence):
+            guard access != nil, session == nonce, request == self.request, revision == self.revision,
+                  target == self.target, let encoded = T.encode(packet) else { return false }
+            if encoded == lastState { return true }
+            switch next {
+            case .available: return false
+            case .preparing:
+                guard status == .available, !stopping else { return false }
+            case .bound:
+                guard status == .preparing, mode == self.mode, !stopping else { return false }
+                self.epoch = epoch
+            case .presenting:
+                guard status == .bound, mode == self.mode, epoch == self.epoch, !stopping else { return false }
+                self.width = width
+                self.height = height
+                self.sequence = sequence
+            case .active:
+                guard status == .presenting, presented, !stopping, mode == self.mode, epoch == self.epoch,
+                      width == self.width, height == self.height, sequence == self.sequence else { return false }
+            default:
+                stopping = true
+                presented = false
+            }
+            lastState = encoded
+            status = next
+        default: return false
+        }
+        return true
+    }
+
+    mutating func start(target: UInt64, mode: T.Mode, access: T.Access, now: TimeInterval) -> T.Packet? {
+        guard status == .available, self.access == nil, now < deadline, !stopping,
+              let row = rows.first(where: { $0.target == target }), row.modes.contains(mode),
+              row.accessMask & access.rawValue != 0, access == .view || controlAvailable else { return nil }
+        self.target = target
+        self.mode = mode
+        self.access = access
+        rows.removeAll()
+        return .start(session: nonce, request: request, revision: revision, target: target,
+                      kind: row.kind, access: access, mode: mode)
+    }
+
+    mutating func admitPicture(sequence: UInt32, decoder: UInt64, parameterSetIDR: Bool) -> Bool {
+        guard !stopping else { return false }
+        if active { return self.decoder == decoder }
+        guard awaitingIDR, sequence == self.sequence, parameterSetIDR else { return false }
+        self.decoder = decoder
+        return true
+    }
+
+    mutating func present(route: UInt64, decoder: UInt64, sequence: UInt32, size: CGSize, visible: Bool) -> T.Packet? {
+        guard visible, status == .presenting, !presented, generation == route,
+              matchesPicture(decoder: decoder, sequence: sequence, size: size) else { return nil }
+        presented = true
+        return .presented(session: nonce, request: request, target: target, epoch: epoch,
+                          firstSequence: sequence, encodedWidth: width, encodedHeight: height)
+    }
+
+    func accepts(_ context: RemoteInputContextCommand) -> Bool {
+        presented && !stopping && !inputRevoked && access == .control && context.state == 1 &&
+            context.desktop == 1 && context.token != 0 && context.desktopEpoch == epoch &&
+            context.width == UInt32(mode.width) && context.height == UInt32(mode.height)
+    }
+
+    mutating func revokeInput() { inputRevoked = true }
+
+    mutating func cancel() -> T.Packet? {
+        guard access != nil, !stopping else { return nil }
+        stopping = true
+        presented = false
+        return .cancel(session: nonce, request: request)
+    }
+}
+
+extension RemoteTargetProtocol.Status {
+    var guidance: String {
+        switch self {
+        case .busy: return "Another session is using the display. Wait for it to end."
+        case .denied: return "Ask the PC owner to allow this display for the paired device."
+        case .stale: return "The screen list changed. Connect again to refresh it."
+        case .setupRequired: return "Finish display setup on the PC."
+        case .locked: return "Unlock the PC locally before connecting."
+        case .noTarget: return "No approved screens are available."
+        case .unsupportedMode: return "Choose another supported size or orientation."
+        case .agentUnavailable: return "Sign in locally and check Remote on the PC."
+        case .noticeUnavailable: return "Restore the session notice on the PC."
+        case .cleanupPending: return "Cleanup is pending. Wait for the PC to confirm release before retrying."
+        case .timedOut: return "The request expired. Wait for cleanup before reconnecting."
+        case .unsupported: return "This option is unavailable on this PC."
+        case .failed: return "Display startup failed. Check setup on the PC."
+        default: return "Target selection unavailable."
+        }
+    }
+}
+
 enum DashboardTab {
     case secondDisplay, remoteControl
+
+    @MainActor func retryDiscovery(_ discovery: DiscoveryManager) {
+        discovery.startBrowsing(for: self)
+    }
 
     init(remoteControl: Bool) {
         self = remoteControl ? .remoteControl : .secondDisplay
