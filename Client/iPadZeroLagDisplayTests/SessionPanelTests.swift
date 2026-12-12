@@ -908,8 +908,11 @@ final class SessionPanelTests: XCTestCase {
         let panel = try String(contentsOf: root.appendingPathComponent("iPadZeroLagDisplay/SessionPanelOverlay.swift"), encoding: .utf8)
         XCTAssertEqual(panel.components(separatedBy: ".accessibilityIdentifier(\"session.switch-screen\")").count - 1, 1)
         XCTAssertFalse(panel.contains("tileView("))
-        let sections = try XCTUnwrap(panel.components(separatedBy: "struct PanelSections: View").last?
+        let shell = try XCTUnwrap(panel.components(separatedBy: "struct PanelSections: View").last?
             .components(separatedBy: "struct PanelHeader: View").first)
+        // A Remote target session shows only its status and, once input is ready, the touch controls.
+        XCTAssertTrue(shell.contains("if owner.networkManager.remoteInputReady { owner.touchSection }"))
+        let sections = try XCTUnwrap(shell.components(separatedBy: "struct ClassicSections").last)
         var previous = sections.startIndex
         for name in ["owner.screens", "connectionPicker", "tools", "touchSection", "remoteActions"] {
             let range = try XCTUnwrap(sections.range(of: name))
