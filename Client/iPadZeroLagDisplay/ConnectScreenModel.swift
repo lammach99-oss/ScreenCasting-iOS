@@ -323,7 +323,7 @@ struct PhoneConnectScreenModel {
                 seen: false,
                 isSaved: true,
                 isResume: false,
-                pin: pin(host)
+                pin: host == normalizedResume ? indexedPin : pin(host)
             ))
         }
         if hasReconnectTarget && !resumeConflict {
@@ -361,7 +361,7 @@ struct PhoneConnectScreenModel {
                     seen: true,
                     isSaved: false,
                     isResume: false,
-                    pin: pin(host)
+                    pin: host == normalizedResume ? indexedPin : pin(host)
                 ))
             }
         }
@@ -369,7 +369,9 @@ struct PhoneConnectScreenModel {
         var groupOrder: [IdentityKey] = []
         var grouped: [IdentityKey: [Candidate]] = [:]
         for candidate in candidates {
-            let key: IdentityKey = candidate.pin.flatMap { $0.isEmpty ? nil : IdentityKey.pin($0) }
+            // Group same-address history and discovery without treating the record as an index pin.
+            let groupPin = candidate.host == normalizedResume && !resumeConflict ? resumePin : candidate.pin
+            let key: IdentityKey = groupPin.flatMap { $0.isEmpty ? nil : IdentityKey.pin($0) }
                 ?? .host(candidate.host)
             if grouped[key] == nil { groupOrder.append(key) }
             grouped[key, default: []].append(candidate)
@@ -402,9 +404,12 @@ struct PhoneConnectScreenModel {
                 guard cardPin != nil || group.contains(where: \.isSaved) else { return nil }
                 if resumeConflict, hosts.contains(normalizedResume ?? "") { return nil }
                 if let saved, indexedPin == cardPin { return DashboardForget(peer: saved, saved: saved) }
-                guard let host = hosts.first(where: { pin($0) == cardPin }),
-                      let endpoint = DashboardPeer.endpoint(host, port: NetworkManager.remoteControlPort) else { return nil }
-                return DashboardForget(peer: .init(endpoint: endpoint, pin: cardPin), saved: saved)
+                if let host = hosts.first(where: { pin($0) == cardPin }),
+                   let endpoint = DashboardPeer.endpoint(host, port: NetworkManager.remoteControlPort) {
+                    return DashboardForget(peer: .init(endpoint: endpoint, pin: cardPin), saved: saved)
+                }
+                if let saved, indexedPin == nil { return DashboardForget.recordOnly(saved) }
+                return nil
             }()
             return PhonePCCard(
                 host: primary.host,
@@ -1129,9 +1134,24 @@ struct DashboardForget {
     var saved: DashboardPeer?
     var alternate: NWEndpoint?
 
+    static func recordOnly(_ saved: DashboardPeer) -> DashboardForget {
+        DashboardForget(peer: .init(endpoint: saved.endpoint, pin: nil), saved: saved)
+    }
+
+    static func phoneSettings(peer: DashboardPeer, saved: DashboardPeer?) -> DashboardForget? {
+        guard let saved, saved.endpoint == peer.endpoint else { return DashboardForget(peer: peer) }
+        if peer.pin == nil { return recordOnly(saved) }
+        guard saved.pin == peer.pin else { return nil }
+        return DashboardForget(peer: peer, saved: saved)
+    }
+
     func matches(saved current: DashboardPeer?, pin: (NWEndpoint) -> String?) -> Bool {
         guard pin(peer.endpoint) == peer.pin else { return false }
         if let saved {
+            // A recorded fingerprint alone can authorize clearing only this unchanged saved route.
+            if peer.pin == nil, saved.pin != nil {
+                return saved == current && saved.endpoint == peer.endpoint && alternate == nil
+            }
             guard saved == current, saved.pin == peer.pin || (saved.pin == nil && alternate == saved.endpoint)
             else { return false }
             if let indexed = pin(saved.endpoint), indexed != saved.pin { return false }
@@ -1165,8 +1185,9 @@ struct DashboardCleanup {
         }
     }
 
-    func apply(defaults: UserDefaults) {
-        if let pin { PhonePCNameStore(defaults: defaults).forget(pin: pin) }
+    @discardableResult func apply(defaults: UserDefaults) -> Bool {
+        let custom = PhonePCNameStore(defaults: defaults)
+        if let pin { custom.forget(pin: pin) }
         for entry in entries {
             RecentRemoteHostStore.remove(host: entry.host, remoteControl: entry.remoteControl, defaults: defaults)
         }
@@ -1175,6 +1196,10 @@ struct DashboardCleanup {
             for host in hosts { names.removeValue(forKey: host) }
             defaults.set(names, forKey: key)
         }
+        if let pin, custom.name(pin: pin) != nil { return false }
+        let remaining = Set(RecentRemoteHostStore.load(defaults: defaults).map(\.id))
+        let advertised = defaults.dictionary(forKey: key) ?? [:]
+        return entries.allSatisfy { !remaining.contains($0.id) } && hosts.allSatisfy { advertised[$0] == nil }
     }
 }
 

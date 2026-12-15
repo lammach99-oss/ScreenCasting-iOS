@@ -610,6 +610,73 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         XCTAssertEqual(card.forgetRequest?.peer.endpoint, live)
     }
 
+    @MainActor func testUnindexedPhoneResumeDialsRecordedPinAndForgetsOnlySnapshot() async throws {
+        for withHistory in [false, true] {
+            let suite = UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let phone = NetworkManager(userDefaults: defaults, capabilities: .init(family: .phone))
+            defer { phone.stopForTesting() }
+            let credentials = TargetBacking()
+            let pins = TargetBacking()
+            phone.installTrustedHostStoresForTesting(credentials: credentials, pins: pins)
+            let seed = ConnectionControlProtocolTests.usbCredential
+            let credential = TrustedHostCredential(fingerprint: String(repeating: "A", count: 64),
+                hostID: seed.hostID, deviceID: seed.deviceID, secret: seed.secret, sessionID: seed.sessionID)
+            let store = TrustedHostCredentialStore(backing: credentials)
+            XCTAssertTrue(store.save(credential))
+            let host = UUID().uuidString.lowercased()
+            let endpoint = try XCTUnwrap(DashboardPeer.endpoint(host, port: 27020))
+            let key = "ScreenCasting.phone.remoteResume.v1"
+            let record = ["host": host, "fingerprint": credential.fingerprint]
+            defaults.set(record, forKey: key)
+            if withHistory {
+                RecentRemoteHostStore.record(host: host, remoteControl: true, defaults: defaults)
+            }
+            let model = try XCTUnwrap(PhoneConnectScreenModel(capabilities: phone.capabilities,
+                history: RecentRemoteHostStore.load(defaults: defaults)))
+            let row = DiscoveryManager.RemoteRow(displayName: host, target: .init(host: host, port: 27020))
+            func cards(_ rows: [DiscoveryManager.RemoteRow]) -> [PhonePCCard] {
+                model.tabCards(for: .lan, discovered: rows, names: [:], resumeHost: host,
+                    resumeFingerprint: phone.dashboardSavedPeer?.pin, hasReconnectTarget: true)
+            }
+            XCTAssertEqual(cards([]).count, 1)
+            XCTAssertTrue(try XCTUnwrap(cards([]).first).canForget)
+            let live = cards([row])
+            XCTAssertEqual(live.count, 1)
+            let card = try XCTUnwrap(live.first)
+            XCTAssertTrue(card.isLastUsed)
+            XCTAssertEqual(card.savedPeer, phone.dashboardSavedPeer)
+            XCTAssertTrue(card.canForget)
+            XCTAssertNil(card.forgetRequest?.peer.pin)
+            let peer = DashboardPeer(endpoint: endpoint, pin: nil)
+            let settings = try XCTUnwrap(DashboardForget.phoneSettings(peer: peer, saved: phone.dashboardSavedPeer))
+            XCTAssertTrue(settings.matches(saved: phone.dashboardSavedPeer, pin: { _ in nil }))
+            XCTAssertFalse(settings.matches(saved: nil, pin: { _ in nil }))
+            XCTAssertFalse(settings.matches(saved: phone.dashboardSavedPeer, pin: { _ in credential.fingerprint }))
+            defaults.set(["host": host, "fingerprint": UUID().uuidString], forKey: key)
+            card.forget(using: phone)
+            await drain(phone)
+            XCTAssertTrue(phone.hasReconnectTarget)
+            XCTAssertNil(phone.trustedHostForgetOutcome)
+            defaults.set(record, forKey: key)
+            let dial = PhoneDial(phone)
+            card.dial()?.dispatch(using: phone)
+            await drain(phone)
+            XCTAssertEqual(dial.attempts, [endpoint])
+            XCTAssertEqual(dial.expectedPins, [credential.fingerprint])
+
+            XCTAssertFalse(try dial.verify(String(repeating: "B", count: 64), on: phone))
+            phone.stopForTesting()
+            card.forget(using: phone)
+            await drain(phone)
+            XCTAssertEqual(phone.trustedHostForgetOutcome, .savedTargetRemoved)
+            XCTAssertFalse(phone.hasReconnectTarget)
+            XCTAssertTrue(RecentRemoteHostStore.load(defaults: defaults).isEmpty)
+            XCTAssertNotNil(store.load(fingerprint: credential.fingerprint))
+        }
+    }
+
     @MainActor func testPhoneResumeRotatesSavedThenDistinctPinnedAliasesAfterTimeout() async throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

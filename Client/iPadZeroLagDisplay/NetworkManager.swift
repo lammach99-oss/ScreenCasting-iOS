@@ -4125,6 +4125,33 @@ public class NetworkManager: ObservableObject {
         }
     }
 
+    // Keep the original confirmation map readable across upgrades. Save its inventory first.
+    private func pendingCleanupTargets(for fingerprint: String, saved: DashboardPeer?) throws -> [WifiReconnectTarget] {
+        let key = Self.trustedHostCleanupKey + "." + fingerprint
+        if trustedHostCleanup[fingerprint] != nil, let data = streamSettingsDefaults.data(forKey: key) {
+            return try JSONDecoder().decode([WifiReconnectTarget].self, from: data)
+        }
+        var targets = try trustedHostFingerprintStore.cleanupTargets(for: fingerprint)
+        // Older endpoint records lack a target. Recover only aliases whose stored owner matches.
+        for entry in RecentRemoteHostStore.load(defaults: streamSettingsDefaults) {
+            let target = WifiReconnectTarget.hostPort(host: entry.host, port: entry.port)
+            guard !targets.contains(target), let endpoint = target.endpoint,
+                  try trustedHostFingerprintStore.cleanupOwner(endpoint: endpoint) == fingerprint else { continue }
+            targets.append(target)
+        }
+        if let saved, let target = WifiReconnectTargetPolicy.target(from: saved.endpoint), !targets.contains(target) {
+            targets.append(target)
+        }
+        streamSettingsDefaults.set(try JSONEncoder().encode(targets), forKey: key)
+        return targets
+    }
+
+    private func finishTrustedHostCleanup(_ fingerprint: String) {
+        trustedHostCleanup.removeValue(forKey: fingerprint)
+        saveTrustedHostCleanup()
+        streamSettingsDefaults.removeObject(forKey: Self.trustedHostCleanupKey + "." + fingerprint)
+    }
+
     private func saveTrustedHostCleanup() {
         streamSettingsDefaults.set(trustedHostCleanup, forKey: Self.trustedHostCleanupKey)
     }
@@ -4180,15 +4207,36 @@ public class NetworkManager: ObservableObject {
         let ownsSavedTarget = confirmedSaved != nil || reconnectTargetBelongsTo(endpoint: endpoint, fingerprint: fingerprint)
         let wasPending = trustedHostCleanup[fingerprint] != nil
         let pcConfirmed = confirmed || trustedHostCleanup[fingerprint] == true
+        let cleanup: DashboardCleanup
+        do {
+            let targets = try pendingCleanupTargets(for: fingerprint, saved: confirmedSaved)
+            // Read both ports before deletion. A read failure cannot be treated as an unowned alias.
+            var owners: [NWEndpoint: String] = [:]
+            for host in Set(targets.compactMap(\.host)) {
+                for port in [UInt16(27015), Self.remoteControlPort] {
+                    guard let endpoint = DashboardPeer.endpoint(host, port: port) else { continue }
+                    owners[endpoint] = try trustedHostFingerprintStore.cleanupOwner(endpoint: endpoint)
+                }
+            }
+            let aliases = targets.compactMap(\.endpoint).filter { endpoint in
+                guard let owner = owners[endpoint] else { return true }
+                return owner == fingerprint
+            }
+            cleanup = DashboardCleanup(pin: fingerprint, endpoints: aliases, defaults: streamSettingsDefaults,
+                                       lookup: { owners[$0] })
+        } catch {
+            trustedHostCleanup[fingerprint] = pcConfirmed
+            saveTrustedHostCleanup()
+            if closeSession && ownsSession { closeForgottenSession() }
+            publishTrustedHostForgetOutcome(.cleanupIncomplete(pcConfirmed: pcConfirmed))
+            return
+        }
         // Record which pairing to block and retry before invalidating its lookup keys.
         trustedHostCleanup[fingerprint] = pcConfirmed
         saveTrustedHostCleanup()
         if let credential = trustedCredentialStore.load(fingerprint: fingerprint) {
             ClientStreamSettingsStore.saveRemoteVideo(nil, hostID: credential.hostID, defaults: streamSettingsDefaults)
         }
-        let aliases = trustedHostFingerprintStore.targets(for: fingerprint).compactMap(\.endpoint)
-        let cleanup = DashboardCleanup(pin: fingerprint, endpoints: aliases, defaults: streamSettingsDefaults,
-                                       lookup: trustedHostFingerprintStore.load(endpoint:))
         let credentialRemoved = trustedCredentialStore.delete(fingerprint: fingerprint)
         var outcome: TrustedHostForgetOutcome
         if credentialRemoved {
@@ -4201,10 +4249,9 @@ public class NetworkManager: ObservableObject {
             }
             if trustedCredential?.fingerprint == fingerprint { trustedCredential = nil }
             if connectionSelectedCredential?.fingerprint == fingerprint { connectionSelectedCredential = nil }
-            if trustedHostFingerprintStore.delete(fingerprint: fingerprint) {
-                cleanup.apply(defaults: streamSettingsDefaults)
-                trustedHostCleanup.removeValue(forKey: fingerprint)
-                saveTrustedHostCleanup()
+            if trustedHostFingerprintStore.delete(fingerprint: fingerprint),
+               cleanup.apply(defaults: streamSettingsDefaults) {
+                finishTrustedHostCleanup(fingerprint)
                 outcome = pcConfirmed ? .both : .localOnly
                 if let remainingConfirmation = trustedHostCleanup.values.first {
                     outcome = .cleanupIncomplete(pcConfirmed: remainingConfirmation)
@@ -4215,20 +4262,21 @@ public class NetworkManager: ObservableObject {
         } else if wasPending {
             outcome = .cleanupIncomplete(pcConfirmed: pcConfirmed)
         } else {
-            trustedHostCleanup.removeValue(forKey: fingerprint)
-            saveTrustedHostCleanup()
+            finishTrustedHostCleanup(fingerprint)
             outcome = .localFailed(pcConfirmed: pcConfirmed)
         }
-        if closeSession && ownsSession {
-            if activeTransportKind == .usb, let connection {
-                teardownUsbSession(connection: connection, generation: connectionGeneration, reason: "pairing_removed")
-            } else {
-                journal(.disconnect("pairing_removed"))
-                teardownCurrentSession()
-                setState(.idle)
-            }
-        }
+        if closeSession && ownsSession { closeForgottenSession() }
         publishTrustedHostForgetOutcome(outcome)
+    }
+
+    private func closeForgottenSession() {
+        if activeTransportKind == .usb, let connection {
+            teardownUsbSession(connection: connection, generation: connectionGeneration, reason: "pairing_removed")
+        } else {
+            journal(.disconnect("pairing_removed"))
+            teardownCurrentSession()
+            setState(.idle)
+        }
     }
 
     private func finishPendingTrustedHostForget(generation: UInt64, confirmed: Bool, closeSession: Bool = true) {

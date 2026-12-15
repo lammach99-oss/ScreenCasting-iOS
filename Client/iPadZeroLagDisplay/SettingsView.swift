@@ -57,7 +57,13 @@ import SwiftUI
 
     private func refreshSavedPCs() {
         guard phone else { return }
-        phoneHistory = RecentRemoteHostStore.load().filter(\.remoteControl)
+        var history = RecentRemoteHostStore.load().filter(\.remoteControl)
+        if let saved = networkManager.dashboardSavedPeer,
+           let host = WifiReconnectTargetPolicy.target(from: saved.endpoint)?.host,
+           !history.contains(where: { $0.host == host }) {
+            history.insert(.init(host: host, remoteControl: true, lastUsed: .distantPast), at: 0)
+        }
+        phoneHistory = history
         phoneCustomNames = PhonePCNameStore().all
     }
     @State private var showDeleteLogsConfirmation = false
@@ -135,10 +141,9 @@ import SwiftUI
                         let defaultTitle = PhonePCCard.name(host: host.host, advertised: PhonePCPreferences.names[host.host])
                         let title = PhonePCNameStore.title(defaultTitle: defaultTitle, pin: pin, names: phoneCustomNames)
                         DisclosureGroup {
-                            if let endpoint = DashboardPeer.endpoint(host.host, port: host.port) {
-                                let peer = DashboardPeer(endpoint: endpoint, pin: pin)
-                                let saved = networkManager.dashboardSavedPeer
-                                let request = DashboardForget(peer: peer, saved: saved?.endpoint == endpoint ? saved : nil)
+                            if let endpoint = DashboardPeer.endpoint(host.host, port: host.port),
+                               let request = DashboardForget.phoneSettings(
+                                   peer: .init(endpoint: endpoint, pin: pin), saved: networkManager.dashboardSavedPeer) {
                                 Button("Forget saved PC", role: .destructive) {
                                     guard canChooseHost else { return }
                                     phoneForgetTarget = request

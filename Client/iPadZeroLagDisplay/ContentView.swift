@@ -2063,7 +2063,7 @@ struct DashboardPCDisplay: Equatable {
         case .lan:
             return "Enter the PC's IP address or local name on this network."
         case .remote:
-            return "Turn on your VPN on this iPad and the PC, then enter the PC's name or address."
+            return "Use the PC's VPN address or full VPN DNS name. Short names use LAN."
         }
     }
 
@@ -2086,20 +2086,7 @@ struct DashboardPCDisplay: Equatable {
                         }
                     }
                 }
-                Section {
-                    Button {
-                        if let parsed { onSubmit(parsed.host) }
-                    } label: {
-                        Text(mode.primaryActionTitle)
-                            .fontWeight(.semibold)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(parsed == nil)
-                    .accessibilityLabel("\(mode.primaryActionTitle) to this PC")
-                }
-                .listRowBackground(Color.clear)
-                .listRowInsets(EdgeInsets())
+                AddPCAction(parsed: parsed, origin: route, title: mode.primaryActionTitle, submit: onSubmit)
             }
             .navigationTitle("Add PC")
             .navigationBarTitleDisplayMode(.inline)
@@ -2344,8 +2331,12 @@ struct SecureDesktopCover: View {
         ) { card in
             Button("Forget", role: .destructive) { forget(card) }
             Button("Cancel", role: .cancel) {}
-        } message: { _ in
-            Text("This PC's saved trust is removed. You will need to pair again to connect.")
+        } message: { card in
+            if card.forgetRequest?.peer.pin == nil {
+                Text("Remove the saved address from this device? Pairing credentials will be kept.")
+            } else {
+                Text("This PC's saved trust is removed. You will need to pair again to connect.")
+            }
         }
         .sheet(isPresented: $addingPC, onDismiss: handleAddPCDismiss) {
             PhoneAddPC(address: manualDraft, origin: selectedTab.route ?? .lan) { intent in pendingManual = intent; addingPC = false }
@@ -3087,16 +3078,36 @@ struct PhonePCRenameAlert: ViewModifier {
     }
 }
 
-private struct PhoneConnectButton: View {
-    let name: String
-    let connect: () -> Void
+private struct AddPCAction: View {
+    let parsed: RemoteHostAddress?
+    let origin: PhonePCRoute
+    let title: String
+    let submit: (String) -> Void
+    @State private var pendingHost: String?
 
     var body: some View {
-        Button(action: connect) {
-            Text("Connect").fontWeight(.semibold).frame(maxWidth: .infinity, minHeight: 44)
+        if let parsed {
+            LabeledContent("Destination tab", value: PhonePCRoute.classify(host: parsed.host).title)
+        }
+        Button {
+            guard let parsed else { return }
+            if PhonePCRoute.classify(host: parsed.host).requiresConfirmation(from: origin) {
+                pendingHost = parsed.host
+            } else {
+                submit(parsed.host)
+            }
+        } label: {
+            Text(title).fontWeight(.semibold).frame(maxWidth: .infinity, minHeight: 44)
         }
         .buttonStyle(.borderedProminent)
-        .accessibilityLabel("Connect to \(name)")
+        .disabled(parsed == nil)
+        .accessibilityLabel("\(title) to this PC")
+        .confirmationDialog("Connect using LAN?", isPresented: Binding(
+            get: { pendingHost != nil }, set: { if !$0 { pendingHost = nil } }),
+            titleVisibility: .visible, presenting: pendingHost) { host in
+            Button("Switch to LAN and connect") { submit(host) }
+            Button("Cancel", role: .cancel) {}
+        }
     }
 }
 
@@ -3106,7 +3117,6 @@ private struct PhoneAddPC: View {
     let connect: (RemoteIntent) -> Void
 
     let origin: PhonePCRoute
-    @State private var confirmLAN = false
 
     init(address: String, origin: PhonePCRoute, connect: @escaping (RemoteIntent) -> Void) {
         self.origin = origin
@@ -3128,23 +3138,8 @@ private struct PhoneAddPC: View {
                     }
                     if !address.isEmpty && parsed == nil { Text("Enter a valid IP address or DNS name.") }
                 }
-                if let parsed {
-                    LabeledContent("Destination tab", value: PhonePCRoute.classify(host: parsed.host).title)
-                }
-                PhoneConnectButton(name: "this PC") {
-                    guard let parsed else { return }
-                    if PhonePCRoute.classify(host: parsed.host).requiresConfirmation(from: origin) {
-                        confirmLAN = true
-                    } else {
-                        connect(.manual(.init(host: parsed.host, port: NetworkManager.remoteControlPort)))
-                    }
-                }
-                .disabled(parsed == nil)
-                .confirmationDialog("Connect using LAN?", isPresented: $confirmLAN, titleVisibility: .visible) {
-                    Button("Switch to LAN and connect") {
-                        if let parsed { connect(.manual(.init(host: parsed.host, port: NetworkManager.remoteControlPort))) }
-                    }
-                    Button("Cancel", role: .cancel) {}
+                AddPCAction(parsed: parsed, origin: origin, title: "Connect") { host in
+                    connect(.manual(.init(host: host, port: NetworkManager.remoteControlPort)))
                 }
             }
             .navigationTitle("Add PC").navigationBarTitleDisplayMode(.inline)
