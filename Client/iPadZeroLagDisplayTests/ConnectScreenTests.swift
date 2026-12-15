@@ -891,3 +891,329 @@ final class PhoneConnectTabsTests: XCTestCase {
         }
     }
 }
+
+final class PadConnectDashboardTests: XCTestCase {
+    private var suite = ""
+    private var defaults: UserDefaults!
+
+    override func setUp() {
+        super.setUp()
+        suite = "PadConnectDashboardTests.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suite)
+    }
+
+    override func tearDown() {
+        defaults.removePersistentDomain(forName: suite)
+        defaults = nil
+        super.tearDown()
+    }
+
+    private func syntheticVPNHost(_ lastOctet: Int) -> String {
+        [100, 64, 0, lastOctet].map(String.init).joined(separator: ".")
+    }
+
+    private func syntheticLANHost(_ lastOctet: Int) -> String {
+        [192, 168, 1, lastOctet].map(String.init).joined(separator: ".")
+    }
+
+    func testPadRouteSplitAndRoutePreferencePersistence() throws {
+        let lanHost = syntheticLANHost(15)
+        let vpnHost = syntheticVPNHost(15)
+        let history = [
+            RecentRemoteHost(host: lanHost, remoteControl: false, lastUsed: Date()),
+            RecentRemoteHost(host: vpnHost, remoteControl: false, lastUsed: Date()),
+            RecentRemoteHost(host: lanHost, remoteControl: true, lastUsed: Date()),
+            RecentRemoteHost(host: vpnHost, remoteControl: true, lastUsed: Date()),
+        ]
+
+        let castingModel = PadConnectScreenModel(mode: .secondDisplay, history: history)
+        let castingLAN = castingModel.tabCards(for: .lan)
+        let castingRemote = castingModel.tabCards(for: .remote)
+        XCTAssertEqual(castingLAN.map(\.host), [lanHost])
+        XCTAssertEqual(castingRemote.map(\.host), [vpnHost])
+        XCTAssertEqual(castingLAN.map(\.route), [.lan])
+        XCTAssertEqual(castingRemote.map(\.route), [.remote])
+
+        let remoteModel = PadConnectScreenModel(mode: .remoteControl, history: history)
+        let remoteLAN = remoteModel.tabCards(for: .lan)
+        let remoteVPN = remoteModel.tabCards(for: .remote)
+        XCTAssertEqual(remoteLAN.map(\.host), [lanHost])
+        XCTAssertEqual(remoteVPN.map(\.host), [vpnHost])
+
+        // Presence tracking collects unique hosts for both casting (27015) and remote (27020).
+        let extraVPN = syntheticVPNHost(44)
+        let castingTracked = castingModel.trackedPresenceAddresses(
+            pairedVPNHosts: [vpnHost, extraVPN],
+            savedReconnectTarget: .hostPort(host: lanHost, port: 27015),
+            hasReconnectTarget: true
+        )
+        XCTAssertEqual(Set(castingTracked.map(\.host)), Set([lanHost, vpnHost, extraVPN]))
+        XCTAssertEqual(castingTracked.count, 3)
+
+        let remoteTracked = remoteModel.trackedPresenceAddresses(
+            pairedVPNHosts: [vpnHost, extraVPN],
+            savedReconnectTarget: .hostPort(host: vpnHost, port: 27020),
+            hasReconnectTarget: true
+        )
+        XCTAssertEqual(Set(remoteTracked.map(\.host)), Set([lanHost, vpnHost, extraVPN]))
+        XCTAssertEqual(remoteTracked.count, 3)
+
+        // Initial route & persisted selection round-trip.
+        XCTAssertEqual(PadDashboardPreferences.initialRoute(savedRawValue: nil, lastConnectedHost: nil), .lan)
+        XCTAssertEqual(PadDashboardPreferences.initialRoute(savedRawValue: nil, lastConnectedHost: lanHost), .lan)
+        XCTAssertEqual(PadDashboardPreferences.initialRoute(savedRawValue: nil, lastConnectedHost: vpnHost), .remote)
+        XCTAssertEqual(PadDashboardPreferences.initialRoute(savedRawValue: "remote", lastConnectedHost: lanHost), .remote)
+        XCTAssertEqual(PadDashboardPreferences.initialRoute(savedRawValue: "lan", lastConnectedHost: vpnHost), .lan)
+        XCTAssertEqual(PadDashboardPreferences.initialRoute(savedRawValue: "invalid", lastConnectedHost: vpnHost), .remote)
+
+        XCTAssertNil(PadDashboardPreferences.savedRouteRawValue(defaults: defaults))
+        PadDashboardPreferences.saveRoute(.remote, defaults: defaults)
+        XCTAssertEqual(PadDashboardPreferences.savedRouteRawValue(defaults: defaults), PhonePCRoute.remote.rawValue)
+    }
+
+    func testPadSecondDisplayDeduplicatesAcrossRecentDiscoveredVPNAndReconnect() throws {
+        let lanIP = syntheticLANHost(21)
+        let vpnPrimary = syntheticVPNHost(21)
+        let vpnSecondary = syntheticVPNHost(22)
+        let pinStudio = "AA:11"
+
+        let studioService = WifiReconnectTarget.service(
+            name: "Studio-PC",
+            type: "_screencasting._tcp",
+            domain: "local."
+        )
+        let studioEndpoint = try XCTUnwrap(studioService.endpoint)
+        let guestEndpointA = try XCTUnwrap(
+            WifiReconnectTarget.service(name: "Guest-A", type: "_screencasting._tcp", domain: "local.").endpoint
+        )
+        let guestEndpointB = try XCTUnwrap(
+            WifiReconnectTarget.service(name: "Guest-B", type: "_screencasting._tcp", domain: "local.").endpoint
+        )
+
+        let discovered = [
+            DiscoveredHost(id: "svc-studio", name: "Studio-PC", endpoint: studioEndpoint),
+            DiscoveredHost(id: "svc-guest-a", name: "Guest-A", endpoint: guestEndpointA),
+            DiscoveredHost(id: "svc-guest-b", name: "Guest-B", endpoint: guestEndpointB),
+        ]
+        let history = [
+            RecentRemoteHost(host: lanIP, remoteControl: false, lastUsed: Date()),
+            RecentRemoteHost(host: vpnPrimary, remoteControl: false, lastUsed: Date()),
+            RecentRemoteHost(host: vpnSecondary, remoteControl: true, lastUsed: Date()),
+        ]
+        let hostPins: [String: String] = [
+            lanIP: pinStudio,
+            vpnPrimary: pinStudio,
+            vpnSecondary: pinStudio,
+        ]
+        let customNames: [String: String] = [pinStudio: "Studio PC"]
+        let model = PadConnectScreenModel(mode: .secondDisplay, history: history)
+
+        // LAN route: Bonjour host + saved service reconnect + recent LAN IP share one pin -> 1 card.
+        let lanCards = model.tabCards(
+            for: .lan,
+            discoveredCasting: discovered,
+            pairedVPNHosts: [vpnPrimary, vpnSecondary],
+            customNames: customNames,
+            pinForHost: { hostPins[$0] },
+            pinForEndpoint: { $0 == studioEndpoint ? pinStudio : nil },
+            savedReconnectTarget: studioService,
+            hasReconnectTarget: true
+        )
+        XCTAssertEqual(lanCards.count, 3)
+        let studioLAN = try XCTUnwrap(lanCards.first)
+        XCTAssertEqual(studioLAN.title, "Studio PC")
+        XCTAssertEqual(studioLAN.defaultTitle, "Studio-PC")
+        XCTAssertEqual(studioLAN.host, lanIP)
+        XCTAssertTrue(studioLAN.seen)
+        XCTAssertTrue(studioLAN.isLastUsed)
+        XCTAssertTrue(studioLAN.isSaved)
+        XCTAssertEqual(studioLAN.subtitle, .lastUsed)
+        XCTAssertEqual(studioLAN.discoveredCastingHost?.endpoint, studioEndpoint)
+        XCTAssertEqual(studioLAN.mode, .secondDisplay)
+        XCTAssertEqual(studioLAN.primaryActionTitle, "Cast")
+
+        // Unpaired Bonjour guests stay distinct with unique IDs.
+        XCTAssertEqual(Set(lanCards.map(\.id)).count, 3)
+
+        // Remote route: recent casting + recent remote + paired VPN sharing one pin -> 1 card.
+        let remoteCards = model.tabCards(
+            for: .remote,
+            discoveredCasting: discovered,
+            pairedVPNHosts: [vpnPrimary, vpnSecondary],
+            customNames: customNames,
+            pinForHost: { hostPins[$0] },
+            pinForEndpoint: { $0 == studioEndpoint ? pinStudio : nil },
+            savedReconnectTarget: studioService,
+            hasReconnectTarget: true
+        )
+        XCTAssertEqual(remoteCards.count, 1)
+        let studioRemote = try XCTUnwrap(remoteCards.first)
+        XCTAssertEqual(studioRemote.title, "Studio PC")
+        XCTAssertEqual(studioRemote.host, vpnPrimary)
+        XCTAssertEqual(Set(studioRemote.mergedHosts), Set([vpnPrimary, vpnSecondary]))
+        XCTAssertEqual(studioRemote.route, .remote)
+        XCTAssertFalse(studioRemote.isLastUsed)
+        XCTAssertEqual(studioRemote.subtitle, .saved)
+        XCTAssertEqual(studioRemote.primaryActionTitle, "Cast")
+
+        // Unpaired Bonjour casting host matching saved service reconnect merges by service name.
+        let unpairedModel = PadConnectScreenModel(mode: .secondDisplay, history: [])
+        let unpairedLAN = unpairedModel.tabCards(
+            for: .lan,
+            discoveredCasting: [DiscoveredHost(id: "svc-studio", name: "Studio-PC", endpoint: studioEndpoint)],
+            savedReconnectTarget: studioService,
+            hasReconnectTarget: true
+        )
+        XCTAssertEqual(unpairedLAN.count, 1)
+        XCTAssertTrue(try XCTUnwrap(unpairedLAN.first).seen)
+        XCTAssertTrue(try XCTUnwrap(unpairedLAN.first).isLastUsed)
+    }
+
+    func testPadRemoteControlDeduplicatesAcrossRecentDiscoveredVPNAndReconnect() throws {
+        let lanOld = "studio-old.local"
+        let lanLive = "studio-pc.local"
+        let vpnHost = syntheticVPNHost(31)
+        let vpnAlt = syntheticVPNHost(32)
+        let pinStudio = "CC:33"
+        let pins: [String: String] = [
+            lanOld: pinStudio,
+            lanLive: pinStudio,
+            vpnHost: pinStudio,
+            vpnAlt: pinStudio,
+        ]
+        let history = [
+            RecentRemoteHost(host: lanOld, remoteControl: true, lastUsed: Date()),
+            RecentRemoteHost(host: vpnHost, remoteControl: true, lastUsed: Date()),
+        ]
+        let discovered = [
+            DiscoveryManager.RemoteRow(displayName: "Studio-PC", target: .init(host: lanLive, port: 27020)),
+        ]
+        let model = PadConnectScreenModel(mode: .remoteControl, history: history)
+        let savedVPN = WifiReconnectTarget.hostPort(host: vpnHost, port: 27020)
+
+        let lanCards = model.tabCards(
+            for: .lan,
+            discoveredRemote: discovered,
+            pairedVPNHosts: [vpnAlt],
+            customNames: [pinStudio: "Studio PC"],
+            pinForHost: { pins[$0] },
+            savedReconnectTarget: savedVPN,
+            hasReconnectTarget: true
+        )
+        XCTAssertEqual(lanCards.count, 1)
+        let lanCard = try XCTUnwrap(lanCards.first)
+        XCTAssertEqual(lanCard.host, lanLive)
+        XCTAssertEqual(lanCard.title, "Studio PC")
+        XCTAssertTrue(lanCard.seen)
+        XCTAssertTrue(lanCard.isSaved)
+        XCTAssertFalse(lanCard.isLastUsed)
+        XCTAssertEqual(Set(lanCard.mergedHosts), Set([lanLive, lanOld]))
+        XCTAssertEqual(lanCard.primaryActionTitle, "Connect")
+
+        let remoteCards = model.tabCards(
+            for: .remote,
+            discoveredRemote: discovered,
+            pairedVPNHosts: [vpnAlt],
+            customNames: [pinStudio: "Studio PC"],
+            pinForHost: { pins[$0] },
+            savedReconnectTarget: savedVPN,
+            hasReconnectTarget: true
+        )
+        XCTAssertEqual(remoteCards.count, 1)
+        let remoteCard = try XCTUnwrap(remoteCards.first)
+        XCTAssertEqual(remoteCard.host, vpnHost)
+        XCTAssertEqual(Set(remoteCard.mergedHosts), Set([vpnHost, vpnAlt]))
+        XCTAssertTrue(remoteCard.isLastUsed)
+        XCTAssertTrue(remoteCard.usesResume)
+        XCTAssertEqual(remoteCard.subtitle, .lastUsed)
+        XCTAssertEqual(remoteCard.primaryActionTitle, "Connect")
+    }
+
+    func testPadActionLabelsVoiceOverOrderingAndStatusNeverShowUnknown() throws {
+        XCTAssertEqual(DashboardTab.secondDisplay.primaryActionTitle, "Cast")
+        XCTAssertEqual(DashboardTab.remoteControl.primaryActionTitle, "Connect")
+
+        let lastOffline = syntheticVPNHost(51)
+        let onlinePC = syntheticVPNHost(52)
+        let checkingPC = syntheticVPNHost(53)
+        let offlinePC = syntheticVPNHost(54)
+
+        let history = [
+            RecentRemoteHost(host: offlinePC, remoteControl: false, lastUsed: Date()),
+            RecentRemoteHost(host: checkingPC, remoteControl: false, lastUsed: Date()),
+            RecentRemoteHost(host: onlinePC, remoteControl: false, lastUsed: Date()),
+            RecentRemoteHost(host: lastOffline, remoteControl: false, lastUsed: Date()),
+        ]
+        let states: [RemoteHostAddress: HostPresence] = [
+            try XCTUnwrap(RemoteHostAddress.parse(lastOffline)): .offline,
+            try XCTUnwrap(RemoteHostAddress.parse(onlinePC)): .online,
+            try XCTUnwrap(RemoteHostAddress.parse(checkingPC)): .checking,
+            try XCTUnwrap(RemoteHostAddress.parse(offlinePC)): .offline,
+        ]
+
+        let castingModel = PadConnectScreenModel(mode: .secondDisplay, history: history)
+        let ordered = castingModel.tabCards(
+            for: .remote,
+            names: [lastOffline: "Studio PC"],
+            savedReconnectTarget: .hostPort(host: lastOffline, port: 27015),
+            hasReconnectTarget: true,
+            presenceStates: states
+        )
+        XCTAssertEqual(ordered.map(\.host), [lastOffline, onlinePC, checkingPC, offlinePC])
+        let firstCast = try XCTUnwrap(ordered.first)
+        XCTAssertEqual(firstCast.actionAccessibilityLabel(status: .online), "Studio PC, Online, Last used, Cast")
+
+        let remoteModel = PadConnectScreenModel(
+            mode: .remoteControl,
+            history: [RecentRemoteHost(host: lastOffline, remoteControl: true, lastUsed: Date())]
+        )
+        let firstRemote = try XCTUnwrap(remoteModel.tabCards(
+            for: .remote,
+            names: [lastOffline: "Studio PC"],
+            savedReconnectTarget: .hostPort(host: lastOffline, port: 27020),
+            hasReconnectTarget: true,
+            presenceStates: states
+        ).first)
+        XCTAssertEqual(firstRemote.actionAccessibilityLabel(status: .online), "Studio PC, Online, Last used, Connect")
+
+        for presence in [PhonePresence.online, .offline, .checking, .unknown] {
+            for probing in [true, false] {
+                let badge = presence.badge(probing: probing)
+                XCTAssertNotEqual(badge.label, "Unknown")
+            }
+        }
+    }
+
+    func testPadEmptyStatesPerRouteAndDiscoveryStatus() {
+        let lanDefault = PadConnectScreenModel.emptyState(for: .lan, discoveryStatus: .browsing)
+        XCTAssertEqual(lanDefault.symbol, "wifi")
+        XCTAssertEqual(lanDefault.title, "No PCs found on this network")
+        XCTAssertEqual(lanDefault.actionTitle, "Add PC")
+        XCTAssertFalse(lanDefault.showsOpenSettings)
+        XCTAssertFalse(lanDefault.showsRetryDiscovery)
+
+        let lanDenied = PadConnectScreenModel.emptyState(for: .lan, discoveryStatus: .denied)
+        XCTAssertEqual(lanDenied.symbol, "wifi.exclamationmark")
+        XCTAssertTrue(lanDenied.message.contains("Local Network"))
+        XCTAssertTrue(lanDenied.showsOpenSettings)
+        XCTAssertFalse(lanDenied.showsRetryDiscovery)
+
+        let lanFailed = PadConnectScreenModel.emptyState(for: .lan, discoveryStatus: .failed)
+        XCTAssertEqual(lanFailed.symbol, "wifi.exclamationmark")
+        XCTAssertFalse(lanFailed.showsOpenSettings)
+        XCTAssertTrue(lanFailed.showsRetryDiscovery)
+
+        for status in [DiscoveryManager.Status.browsing, .empty, .denied, .failed] {
+            let remote = PadConnectScreenModel.emptyState(for: .remote, discoveryStatus: status)
+            XCTAssertEqual(remote.symbol, "globe")
+            XCTAssertEqual(remote.title, "No remote PCs yet")
+            XCTAssertEqual(
+                remote.message,
+                "Turn on your VPN on this iPad and the PC, then add the PC by its name or address."
+            )
+            XCTAssertEqual(remote.actionTitle, "Add PC")
+            XCTAssertFalse(remote.showsOpenSettings)
+            XCTAssertFalse(remote.showsRetryDiscovery)
+        }
+    }
+}
