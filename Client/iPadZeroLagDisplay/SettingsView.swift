@@ -21,6 +21,7 @@ import SwiftUI
 
     var pairFocus: FocusCoordinator? = nil
     var pairScene: String = ""
+    var showsDoneButton: Bool = true
     @State private var diagnosticsURL: URL?
     @State private var exportIssue: String?
 
@@ -190,11 +191,13 @@ import SwiftUI
                 }
             }
             .navigationTitle("Settings")
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarTitleDisplayMode(phone && !showsDoneButton ? .large : .inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                        .fontWeight(.semibold)
+                if showsDoneButton {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { dismiss() }
+                            .fontWeight(.semibold)
+                    }
                 }
             }
         }
@@ -228,7 +231,10 @@ import SwiftUI
             networkManager.setClientDebugLoggingEnabled(enabled)
         }
         .onAppear {
-            if phone { phoneHistory = RecentRemoteHostStore.load().filter(\.remoteControl) }
+            if phone {
+                phoneHistory = RecentRemoteHostStore.load().filter(\.remoteControl)
+                phoneCustomNames = PhonePCNameStore().all
+            }
             draftBitrate = networkManager.desiredBitrateMbps
             draftAudioEnabled = networkManager.desiredAudioEnabled
             draftAdaptiveBitrateEnabled = networkManager.desiredAdaptiveBitrateEnabled

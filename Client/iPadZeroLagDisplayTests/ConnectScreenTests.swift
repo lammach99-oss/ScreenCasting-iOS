@@ -618,3 +618,276 @@ final class PhonePCNameStoreTests: XCTestCase {
         XCTAssertFalse(legacy.canRename)
     }
 }
+
+final class PhoneConnectTabsTests: XCTestCase {
+    private var suite = ""
+    private var defaults: UserDefaults!
+
+    override func setUp() {
+        super.setUp()
+        suite = "PhoneConnectTabsTests.\(UUID().uuidString)"
+        defaults = UserDefaults(suiteName: suite)
+    }
+
+    override func tearDown() {
+        defaults.removePersistentDomain(forName: suite)
+        defaults = nil
+        super.tearDown()
+    }
+
+    private func syntheticVPNHost(_ lastOctet: Int) -> String {
+        [100, 64, 0, lastOctet].map(String.init).joined(separator: ".")
+    }
+
+    private func syntheticVPNIPv6Host(_ suffix: String) -> String {
+        ["fd7a", "115c", "a1e0", "", suffix].joined(separator: ":")
+    }
+
+    private func syntheticLANHost(_ lastOctet: Int) -> String {
+        [192, 168, 1, lastOctet].map(String.init).joined(separator: ".")
+    }
+
+    func testRouteClassificationSeparatesLANAndRemoteAddresses() {
+        let lanName = "work-pc.local"
+        let lanHost = syntheticLANHost(12)
+        let vpnHost = syntheticVPNHost(12)
+        let vpnV6Host = syntheticVPNIPv6Host("1")
+
+        XCTAssertEqual(PhonePCRoute.classify(host: lanName), .lan)
+        XCTAssertEqual(PhonePCRoute.classify(host: "desk-pc"), .lan)
+        XCTAssertEqual(PhonePCRoute.classify(host: lanHost), .lan)
+        XCTAssertEqual(PhonePCRoute.classify(host: vpnHost), .remote)
+        XCTAssertEqual(PhonePCRoute.classify(host: vpnV6Host), .remote)
+        XCTAssertEqual(PhonePCRoute.classify(host: vpnHost, discoveredOnLAN: true), .lan)
+
+        // Default tab: saved selection wins, otherwise route of last connected PC, else LAN.
+        XCTAssertEqual(PhoneConnectTab.initial(savedRawValue: nil, lastConnectedHost: nil), .lan)
+        XCTAssertEqual(PhoneConnectTab.initial(savedRawValue: nil, lastConnectedHost: lanName), .lan)
+        XCTAssertEqual(PhoneConnectTab.initial(savedRawValue: nil, lastConnectedHost: vpnHost), .remote)
+        XCTAssertEqual(PhoneConnectTab.initial(savedRawValue: "remote", lastConnectedHost: lanName), .remote)
+        XCTAssertEqual(PhoneConnectTab.initial(savedRawValue: "lan", lastConnectedHost: vpnHost), .lan)
+        XCTAssertEqual(PhoneConnectTab.initial(savedRawValue: "settings", lastConnectedHost: lanName), .settings)
+        XCTAssertEqual(PhoneConnectTab.initial(savedRawValue: "invalid", lastConnectedHost: vpnHost), .remote)
+
+        // Persisted tab round-trip in isolated defaults.
+        XCTAssertNil(PhonePCPreferences.savedTabRawValue(defaults: defaults))
+        PhonePCPreferences.saveTab(.remote, defaults: defaults)
+        XCTAssertEqual(PhonePCPreferences.savedTabRawValue(defaults: defaults), PhoneConnectTab.remote.rawValue)
+    }
+
+    func testPerTabDeduplicationAndResumeCardMerging() throws {
+        let lanOld = "work-old.local"
+        let lanLive = "work-pc.local"
+        let vpnRoute = syntheticVPNHost(20)
+        let deskOld = "desk-old.local"
+        let deskCurrent = "desk-pc.local"
+        let pinWork = "AA:11"
+        let pinDesk = "BB:22"
+        let pins: [String: String] = [
+            lanOld: pinWork,
+            lanLive: pinWork,
+            vpnRoute: pinWork,
+            deskOld: pinDesk,
+            deskCurrent: pinDesk,
+        ]
+        let customNames: [String: String] = [pinWork: "Studio PC"]
+
+        let history = [
+            RecentRemoteHost(host: lanOld, remoteControl: true, lastUsed: Date()),
+            RecentRemoteHost(host: vpnRoute, remoteControl: true, lastUsed: Date()),
+            RecentRemoteHost(host: deskOld, remoteControl: true, lastUsed: Date()),
+            RecentRemoteHost(host: deskCurrent, remoteControl: true, lastUsed: Date()),
+        ]
+        let model = try XCTUnwrap(PhoneConnectScreenModel(capabilities: .resolve(.phone), history: history))
+        let discovered = [
+            DiscoveryManager.RemoteRow(displayName: "Work-PC", target: .init(host: lanLive, port: 27020)),
+            DiscoveryManager.RemoteRow(displayName: "Guest-A", target: .init(host: "guest-a.local", port: 27020)),
+            DiscoveryManager.RemoteRow(displayName: "Guest-B", target: .init(host: "guest-b.local", port: 27020)),
+        ]
+
+        // LAN tab: Work PC dedupes lanOld + lanLive into 1 card (prefers live Bonjour),
+        // Desk PC dedupes deskOld + deskCurrent into 1 card (prefers resumeHost),
+        // and unpaired guests stay distinct.
+        let lanCards = model.tabCards(
+            for: .lan,
+            discovered: discovered,
+            names: [deskCurrent: "Desk PC"],
+            customNames: customNames,
+            pin: { pins[$0] },
+            resumeHost: deskCurrent,
+            hasReconnectTarget: true
+        )
+        XCTAssertEqual(lanCards.count, 4)
+
+        let deskCard = try XCTUnwrap(lanCards.first)
+        XCTAssertEqual(deskCard.host, deskCurrent)
+        XCTAssertEqual(deskCard.title, "Desk PC")
+        XCTAssertTrue(deskCard.isLastUsed)
+        XCTAssertTrue(deskCard.usesResume)
+        XCTAssertEqual(deskCard.subtitle, .lastUsed)
+        XCTAssertEqual(Set(deskCard.mergedHosts), Set([deskCurrent, deskOld]))
+
+        let workLanCard = try XCTUnwrap(lanCards.first(where: { $0.pin == pinWork }))
+        XCTAssertEqual(workLanCard.host, lanLive)
+        XCTAssertEqual(workLanCard.title, "Studio PC")
+        XCTAssertEqual(workLanCard.defaultTitle, "Work-PC")
+        XCTAssertTrue(workLanCard.seen)
+        XCTAssertTrue(workLanCard.isSaved)
+        XCTAssertFalse(workLanCard.usesResume)
+        XCTAssertEqual(workLanCard.subtitle, .foundOnNetwork)
+        XCTAssertEqual(Set(workLanCard.mergedHosts), Set([lanLive, lanOld]))
+
+        // Remote tab: same pinned Work PC appears once via its VPN address, never duplicated.
+        let remoteCards = model.tabCards(
+            for: .remote,
+            discovered: discovered,
+            names: [:],
+            customNames: customNames,
+            pin: { pins[$0] },
+            resumeHost: deskCurrent,
+            hasReconnectTarget: true
+        )
+        XCTAssertEqual(remoteCards.count, 1)
+        let workRemoteCard = try XCTUnwrap(remoteCards.first)
+        XCTAssertEqual(workRemoteCard.host, vpnRoute)
+        XCTAssertEqual(workRemoteCard.title, "Studio PC")
+        XCTAssertEqual(workRemoteCard.route, .remote)
+        XCTAssertFalse(workRemoteCard.isLastUsed)
+        XCTAssertEqual(workRemoteCard.subtitle, .saved)
+
+        // Resume-only PC (not in history or discovery) merges into its own route tab only.
+        let resumeOnlyModel = try XCTUnwrap(PhoneConnectScreenModel(capabilities: .resolve(.phone), history: []))
+        let resumeVPN = syntheticVPNHost(30)
+        let resumeOnlyLan = resumeOnlyModel.tabCards(
+            for: .lan, discovered: [], names: [:], resumeHost: resumeVPN, hasReconnectTarget: true
+        )
+        let resumeOnlyRemote = resumeOnlyModel.tabCards(
+            for: .remote, discovered: [], names: [resumeVPN: "Office PC"], resumeHost: resumeVPN, hasReconnectTarget: true
+        )
+        XCTAssertTrue(resumeOnlyLan.isEmpty)
+        XCTAssertEqual(resumeOnlyRemote.count, 1)
+        XCTAssertEqual(resumeOnlyRemote.first?.host, resumeVPN)
+        XCTAssertEqual(resumeOnlyRemote.first?.title, "Office PC")
+        XCTAssertEqual(resumeOnlyRemote.first?.usesResume, true)
+        XCTAssertEqual(resumeOnlyRemote.first?.isLastUsed, true)
+        XCTAssertEqual(resumeOnlyRemote.first?.subtitle, .lastUsed)
+    }
+
+    func testTabOrderingPlacesLastUsedFirstThenByPresence() throws {
+        let lastOffline = "pc-last.local"
+        let savedChecking = "pc-checking.local"
+        let savedOnline = "pc-online.local"
+        let discoveredOnline = "pc-found.local"
+        let savedOffline = "pc-offline.local"
+
+        let history = [
+            RecentRemoteHost(host: savedOffline, remoteControl: true, lastUsed: Date()),
+            RecentRemoteHost(host: savedChecking, remoteControl: true, lastUsed: Date()),
+            RecentRemoteHost(host: savedOnline, remoteControl: true, lastUsed: Date()),
+            RecentRemoteHost(host: lastOffline, remoteControl: true, lastUsed: Date()),
+        ]
+        let model = try XCTUnwrap(PhoneConnectScreenModel(capabilities: .resolve(.phone), history: history))
+        let discovered = [
+            DiscoveryManager.RemoteRow(displayName: "Found PC", target: .init(host: discoveredOnline, port: 27020)),
+        ]
+        let states: [RemoteHostAddress: HostPresence] = [
+            try XCTUnwrap(RemoteHostAddress.parse(lastOffline)): .offline,
+            try XCTUnwrap(RemoteHostAddress.parse(savedOffline)): .offline,
+            try XCTUnwrap(RemoteHostAddress.parse(savedChecking)): .checking,
+            try XCTUnwrap(RemoteHostAddress.parse(savedOnline)): .online,
+        ]
+
+        let ordered = model.tabCards(
+            for: .lan,
+            discovered: discovered,
+            names: [:],
+            resumeHost: lastOffline,
+            hasReconnectTarget: true,
+            presenceStates: states
+        )
+        // Last-used PC stays first even when offline; remaining cards sort Online -> Checking -> Offline.
+        XCTAssertEqual(ordered.map(\.host), [lastOffline, savedOnline, discoveredOnline, savedChecking, savedOffline])
+        XCTAssertEqual(ordered.map(\.subtitle), [.lastUsed, .saved, .foundOnNetwork, .saved, .saved])
+    }
+
+    func testStatusMappingNeverShowsRawUnknown() throws {
+        let allCases: [(PhonePresence, Bool, PhoneStatusBadge, String)] = [
+            (.online, true, .online, "Online"),
+            (.online, false, .online, "Online"),
+            (.offline, true, .offline, "Offline"),
+            (.offline, false, .offline, "Offline"),
+            (.checking, true, .checking, "Checking"),
+            (.checking, false, .notChecked, "Not checked"),
+            (.unknown, true, .checking, "Checking"),
+            (.unknown, false, .notChecked, "Not checked"),
+        ]
+        for (presence, probing, expectedBadge, expectedLabel) in allCases {
+            let badge = presence.badge(probing: probing)
+            XCTAssertEqual(badge, expectedBadge)
+            XCTAssertEqual(badge.label, expectedLabel)
+            XCTAssertNotEqual(badge.label, "Unknown")
+        }
+
+        // Expired checking state maps to Checking while probing, Not checked when idle.
+        XCTAssertEqual(
+            PhoneStatusBadge(.checking, checkingSeconds: PhonePresence.timeout, probing: true),
+            .checking
+        )
+        XCTAssertEqual(
+            PhoneStatusBadge(.checking, checkingSeconds: PhonePresence.timeout, probing: false),
+            .notChecked
+        )
+
+        // VoiceOver summary and Connect button label combine PC name, status, secondary badge, and Connect.
+        let model = try XCTUnwrap(PhoneConnectScreenModel(
+            capabilities: .resolve(.phone),
+            history: [RecentRemoteHost(host: "work-pc.local", remoteControl: true, lastUsed: Date())]
+        ))
+        let card = try XCTUnwrap(model.tabCards(
+            for: .lan,
+            discovered: [],
+            names: ["work-pc.local": "Work PC"],
+            resumeHost: "work-pc.local",
+            hasReconnectTarget: true
+        ).first)
+        XCTAssertEqual(card.accessibilitySummary(status: .online), "Work PC, Online, Last used")
+        XCTAssertEqual(card.connectAccessibilityLabel(status: .online), "Work PC, Online, Last used, Connect")
+    }
+
+    func testEmptyStateSelectionPerTabAndDiscoveryStatus() {
+        let lanDefault = PhoneEmptyState.resolve(route: .lan, discoveryStatus: .empty)
+        XCTAssertEqual(lanDefault.symbol, "wifi")
+        XCTAssertEqual(lanDefault.title, "No PCs found on this network")
+        XCTAssertEqual(lanDefault.actionTitle, "Add PC")
+        XCTAssertFalse(lanDefault.showsOpenSettings)
+        XCTAssertFalse(lanDefault.showsRetryDiscovery)
+
+        let lanDenied = PhoneEmptyState.resolve(route: .lan, discoveryStatus: .denied)
+        XCTAssertEqual(lanDenied.symbol, "wifi.exclamationmark")
+        XCTAssertEqual(lanDenied.title, "No PCs found on this network")
+        XCTAssertTrue(lanDenied.message.contains("Local Network"))
+        XCTAssertEqual(lanDenied.actionTitle, "Add PC")
+        XCTAssertTrue(lanDenied.showsOpenSettings)
+        XCTAssertFalse(lanDenied.showsRetryDiscovery)
+
+        let lanFailed = PhoneEmptyState.resolve(route: .lan, discoveryStatus: .failed)
+        XCTAssertEqual(lanFailed.symbol, "wifi.exclamationmark")
+        XCTAssertEqual(lanFailed.title, "No PCs found on this network")
+        XCTAssertEqual(lanFailed.actionTitle, "Add PC")
+        XCTAssertFalse(lanFailed.showsOpenSettings)
+        XCTAssertTrue(lanFailed.showsRetryDiscovery)
+
+        for status in [DiscoveryManager.Status.browsing, .empty, .denied, .failed] {
+            let remote = PhoneEmptyState.resolve(route: .remote, discoveryStatus: status)
+            XCTAssertEqual(remote.symbol, "globe")
+            XCTAssertEqual(remote.title, "No remote PCs yet")
+            XCTAssertEqual(
+                remote.message,
+                "Turn on your VPN on this iPhone and the PC, then add the PC by its name or address."
+            )
+            XCTAssertEqual(remote.actionTitle, "Add PC")
+            XCTAssertFalse(remote.showsOpenSettings)
+            XCTAssertFalse(remote.showsRetryDiscovery)
+        }
+    }
+}

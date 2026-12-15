@@ -2243,7 +2243,8 @@ struct SecureDesktopCover: View {
     @StateObject private var network: NetworkManager
     @StateObject private var discovery: DiscoveryManager
     @Environment(\.scenePhase) private var phase
-    @State private var history = RecentRemoteHostStore.load()
+    @State private var history: [RecentRemoteHost]
+    @State private var selectedTab: PhoneConnectTab
     @State private var addingPC = false
     @State private var pendingManual: RemoteIntent?
     @State private var manualDraft = ""
@@ -2254,15 +2255,24 @@ struct SecureDesktopCover: View {
     @State private var customNames = PhonePCNameStore().all
     @State private var renamePin: String?
     @State private var renameDraft = ""
+    @State private var infoCard: PhonePCCard?
+    @State private var pendingForgetCard: PhonePCCard?
     @State private var selection: RemoteIntent?
     @State private var pin = ""
-    @State private var settings = false
     @State private var confirmedActive = false
     @State private var phonePicture = false
 
     init(capabilities: ClientDeviceCapabilities) {
+        let initialHistory = RecentRemoteHostStore.load()
+        let lastHost = PhonePCPreferences.resumeHost ?? initialHistory.first(where: \.remoteControl)?.host
+        let initialTab = PhoneConnectTab.initial(
+            savedRawValue: PhonePCPreferences.savedTabRawValue(),
+            lastConnectedHost: lastHost
+        )
         _network = StateObject(wrappedValue: NetworkManager(capabilities: capabilities))
         _discovery = StateObject(wrappedValue: DiscoveryManager(capabilities: capabilities))
+        _history = State(initialValue: initialHistory)
+        _selectedTab = State(initialValue: initialTab)
     }
 
     var body: some View {
@@ -2278,18 +2288,15 @@ struct SecureDesktopCover: View {
                 Color.black.ignoresSafeArea().accessibilityLabel("Session hidden")
             }
         }
-        .sheet(isPresented: $settings, onDismiss: {
-            history = RecentRemoteHostStore.load()
-            names = PhonePCPreferences.names
-            customNames = PhonePCNameStore().all
-        }) {
-            SettingsView(networkManager: network).modifier(PhonePrivacyCover())
-        }
         .onPreferenceChange(IdlePicturePreference.self) { phonePicture = $0 }
         .modifier(IdleSessionOverlay(network: network, active: phase == .active,
-            picture: phonePicture, disconnect: { settings = false; network.stop() }))
+            picture: phonePicture, disconnect: { addingPC = false; infoCard = nil; pendingForgetCard = nil; network.stop() }))
         .onAppear { lifecycle(phase) }
         .onChange(of: phase) { _, value in lifecycle(value) }
+        .onChange(of: selectedTab) { _, tab in
+            PhonePCPreferences.saveTab(tab)
+            reloadSavedPCState()
+        }
         .onChange(of: network.connectionState) { _, state in
             if state == .streaming {
                 pin = ""
@@ -2303,12 +2310,18 @@ struct SecureDesktopCover: View {
                 discovery.stopBrowsing()
             } else if canChooseHost {
                 pin = ""
-                // A rename made from in-session Settings must show on My PCs after disconnect.
-                customNames = PhonePCNameStore().all
+                // A rename or forget made from Settings must show on LAN/Remote after disconnect.
+                reloadSavedPCState()
                 if phase == .active { discovery.startBrowsing(for: .remoteControl) }
             }
         }
         .onDisappear { discovery.stopBrowsing(); network.setRemoteClipboardSceneActive(false) }
+    }
+
+    private func reloadSavedPCState() {
+        history = RecentRemoteHostStore.load()
+        names = PhonePCPreferences.names
+        customNames = PhonePCNameStore().all
     }
 
     private func isAvailable(_ intent: RemoteIntent, model: PhoneConnectScreenModel) -> Bool {
@@ -2366,118 +2379,127 @@ struct SecureDesktopCover: View {
         network.reconnectLastPC()
     }
 
-    private var connectScreen: some View {
-        NavigationStack {
-            Form {
-                if let model = PhoneConnectScreenModel(capabilities: network.capabilities, history: history) {
-                    connectionFeedback(model)
-                    pcList(model)
-                }
-            }
-            .environment(\.defaultMinListRowHeight, 44)
-            .modifier(PresenceTracking(monitor: presence, hosts: history.compactMap(\.presenceAddress) + [resumeHost.flatMap(RemoteHostAddress.parse)].compactMap { $0 },
-                                       enabled: canChooseHost, sightings: discovery.remoteRows.compactMap { RemoteHostAddress.parse($0.target.host) }))
-            .navigationTitle("My PCs")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("Settings") { settings = true }.disabled(!canChooseHost) }
-            .modifier(PhonePCRenameAlert(pin: $renamePin, draft: $renameDraft) {
-                customNames = PhonePCNameStore().all
-            })
-            .sheet(isPresented: $addingPC, onDismiss: {
-                defer { pendingManual = nil }
-                if phase == .active, let pendingManual,
-                   let model = PhoneConnectScreenModel(capabilities: network.capabilities, history: history),
-                   let host = model.preview(pendingManual)?.destination {
-                    dial(pendingManual, name: PhonePCCard.name(host: host, advertised: names[host]), model: model)
-                }
-            }) {
-                PhoneAddPC(address: manualDraft) { intent in pendingManual = intent; addingPC = false }
-                    .modifier(PhonePrivacyCover())
-            }
-        }
-    }
-
-    @ViewBuilder private func pcList(_ model: PhoneConnectScreenModel) -> some View {
-        let rows = discovery.status == .browsing ? discovery.remoteRows : []
-        let nameStore = PhonePCNameStore()
-        let cards = model.cards(discovered: rows, names: names, customNames: customNames, pin: nameStore.pin(host:))
-        let saved = resumeHost
-        let primary = saved.flatMap { host in cards.first { $0.host == host } } ?? cards.first
-        let order = PhonePCCard.listOrder(cards, primary: primary?.id, states: presence.states)
-        let separateResume = network.hasReconnectTarget && (saved == nil || !cards.contains { $0.host == saved })
-        Group {
-            if separateResume {
-                Section {
-                    let defaultTitle = saved.map { PhonePCCard.name(host: $0, advertised: names[$0]) } ?? "Last paired PC"
-                    let pin = saved.flatMap { nameStore.pin(host: $0) }
-                    let title = PhonePCNameStore.title(defaultTitle: defaultTitle, pin: pin, names: customNames)
-                    PhonePCHeading(title: title, address: pin.flatMap { customNames[$0] } == nil && title != saved ? saved : nil,
-                                   state: saved.flatMap { RemoteHostAddress.parse($0) }.flatMap { presence.states[$0] } ?? .checking)
-                        .modifier(PhonePCRenameActions(enabled: pin != nil) { beginRename(pin: pin, title: title) })
-                    PhoneConnectButton(name: title) { resume(defaultTitle) }
-                    if let saved { DisclosureGroup("PC info") { LabeledContent("Address", value: saved) } }
-                }
-            }
-            ForEach(order.cards) { card in
-                let endpoint = RemoteHostAddress.parse(card.host)
-                let state = card.presence(in: presence.states)
-                Section {
-                    PhonePCHeading(title: card.title, address: card.customName == nil && card.title != card.host ? card.host : nil, state: state)
-                        .modifier(PhonePCRenameActions(enabled: card.canRename) { beginRename(pin: card.pin, title: card.title) })
-                    if !separateResume && card.id == order.prominentID {
-                        PhoneConnectButton(name: card.title) { connect(card, model: model) }
-                    } else {
-                        Button("Connect to \(card.title)") { connect(card, model: model) }
-                    }
-                    DisclosureGroup("PC info") {
-                        LabeledContent("Address", value: card.host)
-                    }
-                    if state == .offline, let endpoint, let wake = RemoteWakeTarget(endpoint) {
-                        RemoteWakeRow(name: card.title, address: endpoint, target: wake.info,
-                                      targetFingerprint: wake.credential.fingerprint,
-                                      candidates: model.recentHosts.compactMap(\.presenceAddress), connected: [], presence: presence)
-                    }
-                }
-            }
-            Section {
-                if cards.isEmpty && !separateResume {
-                    Text(discovery.status == .denied
-                         ? "Allow Local Network access in Settings, or add your PC by address."
-                         : "No PCs found. Open ScreenCasting on your PC, or add its network address.")
-                        .foregroundStyle(.secondary)
-                }
-                Button { manualDraft = ""; addingPC = true } label: { Label("Add PC", systemImage: "plus") }
-            }
-        }.disabled(!canChooseHost)
-    }
-
     private func connect(_ card: PhonePCCard, model: PhoneConnectScreenModel) {
         // Pass the default name: the saved address-name map must never learn the user's own name.
-        if card.host == resumeHost { resume(card.defaultTitle) }
+        if card.usesResume { resume(card.defaultTitle) }
         else { dial(card.intent, name: card.defaultTitle, model: model) }
     }
 
-    @ViewBuilder private func connectionFeedback(_ model: PhoneConnectScreenModel) -> some View {
-        if let error = network.admissionError { Text(error.phoneMessage) }
-        switch network.connectionState {
-        case .connecting:
-            Section {
-                ProgressView("Connecting to \(shownName)")
-                Button("Cancel") { network.stop() }
+    private func forget(_ card: PhonePCCard) {
+        guard canChooseHost else { return }
+        let store = PhonePCNameStore()
+        if let pin = card.pin ?? store.pin(host: card.host) {
+            store.forget(pin: pin)
+        }
+        let hosts = card.mergedHosts.isEmpty ? (card.host.isEmpty ? [] : [card.host]) : card.mergedHosts
+        if hosts.isEmpty && card.usesResume {
+            network.forgetTrustedHost()
+        } else {
+            for host in hosts {
+                network.forgetTrustedHost(host: host, port: NetworkManager.remoteControlPort)
+                history = RecentRemoteHostStore.remove(host: host, remoteControl: true)
+                names.removeValue(forKey: host)
             }
-        case .disconnected(let reason) where !reason.isEmpty && reason != "Connection cancelled.":
-            Section {
-                if reason == ConnectScreenStatus.hostEndedMessage { Text(reason) }
-                else { Text("Couldn't connect to \(shownName). Check that the PC is available and try again.") }
-                if let selection, isAvailable(selection, model: model) {
-                    Button("Retry") { dial(selection, name: displayName, model: model) }
-                } else if selection == nil && network.hasReconnectTarget {
-                    Button("Retry") { resume(displayName) }
-                } else if !destination.isEmpty {
-                    Button("Retry") { manualDraft = destination; addingPC = true }
-                }
-            }
-        default: EmptyView()
+            PhonePCPreferences.names = names
+        }
+        customNames = PhonePCNameStore().all
+    }
+
+    private func handleAddPCDismiss() {
+        defer { pendingManual = nil }
+        if phase == .active, let pendingManual,
+           let model = PhoneConnectScreenModel(capabilities: network.capabilities, history: history),
+           let host = model.preview(pendingManual)?.destination {
+            selectedTab = PhoneConnectTab(route: PhonePCRoute.classify(host: host))
+            dial(pendingManual, name: PhonePCCard.name(host: host, advertised: names[host]), model: model)
+        }
+    }
+
+    private func retryAction(for model: PhoneConnectScreenModel) -> (() -> Void)? {
+        if let selection, isAvailable(selection, model: model) {
+            return { dial(selection, name: displayName, model: model) }
+        } else if selection == nil && network.hasReconnectTarget {
+            return { resume(displayName) }
+        } else if !destination.isEmpty {
+            return { manualDraft = destination; addingPC = true }
+        }
+        return nil
+    }
+
+    private var connectScreen: some View {
+        TabView(selection: $selectedTab) {
+            tabContent(for: .lan)
+                .tabItem { Label(PhonePCRoute.lan.title, systemImage: PhonePCRoute.lan.systemImage) }
+                .tag(PhoneConnectTab.lan)
+            tabContent(for: .remote)
+                .tabItem { Label(PhonePCRoute.remote.title, systemImage: PhonePCRoute.remote.systemImage) }
+                .tag(PhoneConnectTab.remote)
+            SettingsView(networkManager: network, showsDoneButton: false)
+                .tabItem { Label("Settings", systemImage: "gearshape") }
+                .tag(PhoneConnectTab.settings)
+        }
+        .modifier(PresenceTracking(
+            monitor: presence,
+            hosts: history.compactMap(\.presenceAddress) + [resumeHost.flatMap(RemoteHostAddress.parse)].compactMap { $0 },
+            enabled: canChooseHost,
+            sightings: discovery.remoteRows.compactMap { RemoteHostAddress.parse($0.target.host) }
+        ))
+        .modifier(PhonePCRenameAlert(pin: $renamePin, draft: $renameDraft) {
+            customNames = PhonePCNameStore().all
+        })
+        .trustedHostForgetAlert(network, visible: selectedTab != .settings && !addingPC && infoCard == nil)
+        .alert(
+            pendingForgetCard.map { "Forget \($0.title)?" } ?? "",
+            isPresented: Binding(get: { pendingForgetCard != nil }, set: { if !$0 { pendingForgetCard = nil } }),
+            presenting: pendingForgetCard
+        ) { card in
+            Button("Forget", role: .destructive) { forget(card) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("This PC's saved trust is removed. You will need to pair again to connect.")
+        }
+        .sheet(isPresented: $addingPC, onDismiss: handleAddPCDismiss) {
+            PhoneAddPC(address: manualDraft) { intent in pendingManual = intent; addingPC = false }
+                .modifier(PhonePrivacyCover())
+        }
+        .sheet(item: $infoCard) { card in
+            PhonePCInfoSheet(card: card, presence: presence, canChooseHost: canChooseHost)
+                .modifier(PhonePrivacyCover())
+        }
+    }
+
+    @ViewBuilder private func tabContent(for route: PhonePCRoute) -> some View {
+        if let model = PhoneConnectScreenModel(capabilities: network.capabilities, history: history) {
+            let rows = discovery.status == .browsing ? discovery.remoteRows : []
+            let nameStore = PhonePCNameStore()
+            let cards = model.tabCards(
+                for: route,
+                discovered: rows,
+                names: names,
+                customNames: customNames,
+                pin: nameStore.pin(host:),
+                resumeHost: resumeHost,
+                hasReconnectTarget: network.hasReconnectTarget,
+                presenceStates: presence.states
+            )
+            PhonePCTabView(
+                route: route,
+                cards: cards,
+                discoveryStatus: discovery.status,
+                presence: presence,
+                network: network,
+                shownName: shownName,
+                canChooseHost: canChooseHost,
+                wakeCandidates: model.recentHosts.compactMap(\.presenceAddress),
+                onConnect: { connect($0, model: model) },
+                onRename: { beginRename(pin: $0.pin, title: $0.title) },
+                onShowInfo: { infoCard = $0 },
+                onForget: { pendingForgetCard = $0 },
+                onAddPC: { manualDraft = ""; addingPC = true },
+                onRetryDiscovery: { discovery.startBrowsing(for: .remoteControl) },
+                onRetryConnect: retryAction(for: model),
+                onCancelConnect: { network.stop() }
+            )
         }
     }
 
@@ -2505,18 +2527,633 @@ struct SecureDesktopCover: View {
         network.setRemoteClipboardSceneActive(value == .active)
         switch value {
         case .active:
+            reloadSavedPCState()
             network.applicationDidBecomeActive()
             confirmedActive = true
             if network.connectionState != .streaming { discovery.startBrowsing(for: .remoteControl) }
         case .inactive, .background:
-            settings = false
             addingPC = false
+            infoCard = nil
+            pendingForgetCard = nil
             pendingManual = nil
             discovery.stopBrowsing()
             if value == .inactive { network.applicationWillResignActive() }
             else { network.applicationDidEnterBackground() }
         @unknown default: break
         }
+    }
+}
+
+@MainActor private struct PhonePCTabView: View {
+    let route: PhonePCRoute
+    let cards: [PhonePCCard]
+    let discoveryStatus: DiscoveryManager.Status
+    @ObservedObject var presence: HostPresenceMonitor
+    @ObservedObject var network: NetworkManager
+    let shownName: String
+    let canChooseHost: Bool
+    let wakeCandidates: [RemoteHostAddress]
+    let onConnect: (PhonePCCard) -> Void
+    let onRename: (PhonePCCard) -> Void
+    let onShowInfo: (PhonePCCard) -> Void
+    let onForget: (PhonePCCard) -> Void
+    let onAddPC: () -> Void
+    let onRetryDiscovery: () -> Void
+    let onRetryConnect: (() -> Void)?
+    let onCancelConnect: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                PhoneConnectionBanner(
+                    network: network,
+                    shownName: shownName,
+                    onCancel: onCancelConnect,
+                    onRetry: onRetryConnect
+                )
+                ScrollView {
+                    VStack(spacing: 16) {
+                        if route == .lan && !cards.isEmpty && (discoveryStatus == .denied || discoveryStatus == .failed) {
+                            PhoneLANDiscoveryNotice(status: discoveryStatus, onRetry: onRetryDiscovery)
+                        }
+                        if cards.isEmpty {
+                            PhonePCEmptyStateView(
+                                emptyState: PhoneEmptyState.resolve(route: route, discoveryStatus: discoveryStatus),
+                                canChooseHost: canChooseHost,
+                                onAddPC: onAddPC,
+                                onRetryDiscovery: onRetryDiscovery
+                            )
+                        } else {
+                            VStack(spacing: 12) {
+                                ForEach(cards) { card in
+                                    PhonePCCardView(
+                                        card: card,
+                                        presence: presence,
+                                        canChooseHost: canChooseHost,
+                                        wakeCandidates: wakeCandidates,
+                                        onConnect: { onConnect(card) },
+                                        onRename: { onRename(card) },
+                                        onShowInfo: { onShowInfo(card) },
+                                        onForget: { onForget(card) }
+                                    )
+                                }
+                            }
+                            addPCButton
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+            .background(Color(uiColor: .systemGroupedBackground))
+            .navigationTitle(route.title)
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(action: onAddPC) {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel("Add PC")
+                    .disabled(!canChooseHost)
+                }
+            }
+        }
+    }
+
+    private var addPCButton: some View {
+        Button(action: onAddPC) {
+            Label("Add PC", systemImage: "plus.circle.fill")
+                .font(.body.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .padding(.vertical, 6)
+                .background(
+                    Color(uiColor: .secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                )
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(Color.accentColor)
+        .disabled(!canChooseHost)
+        .opacity(canChooseHost ? 1 : 0.45)
+        .accessibilityLabel("Add PC")
+    }
+}
+
+@MainActor private struct PhoneConnectionBanner: View {
+    @ObservedObject var network: NetworkManager
+    let shownName: String
+    let onCancel: () -> Void
+    let onRetry: (() -> Void)?
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    @ViewBuilder var body: some View {
+        VStack(spacing: 8) {
+            if let error = network.admissionError {
+                bannerRow(
+                    symbol: "exclamationmark.triangle.fill",
+                    tint: .orange,
+                    text: error.phoneMessage,
+                    busy: false,
+                    actionTitle: nil,
+                    action: nil
+                )
+            }
+            switch network.connectionState {
+            case .connecting:
+                bannerRow(
+                    symbol: nil,
+                    tint: Color.accentColor,
+                    text: "Connecting to \(shownName)…",
+                    busy: true,
+                    actionTitle: "Cancel",
+                    action: onCancel
+                )
+            case .disconnected(let reason) where !reason.isEmpty && reason != "Connection cancelled.":
+                let hostEnded = reason == ConnectScreenStatus.hostEndedMessage
+                bannerRow(
+                    symbol: hostEnded ? "info.circle.fill" : "exclamationmark.triangle.fill",
+                    tint: hostEnded ? Color.secondary : .red,
+                    text: hostEnded ? reason : "Couldn't connect to \(shownName). Check that the PC is available and try again.",
+                    busy: false,
+                    actionTitle: onRetry != nil ? "Retry" : nil,
+                    action: onRetry
+                )
+            default:
+                EmptyView()
+            }
+        }
+    }
+
+    private func bannerRow(symbol: String?, tint: Color, text: String, busy: Bool,
+                           actionTitle: String?, action: (() -> Void)?) -> some View {
+        Group {
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 10) {
+                    bannerLabel(symbol: symbol, tint: tint, text: text, busy: busy)
+                    if let actionTitle, let action {
+                        bannerActionButton(title: actionTitle, action: action)
+                    }
+                }
+            } else {
+                HStack(alignment: .center, spacing: 12) {
+                    bannerLabel(symbol: symbol, tint: tint, text: text, busy: busy)
+                    Spacer(minLength: 8)
+                    if let actionTitle, let action {
+                        bannerActionButton(title: actionTitle, action: action)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+    }
+
+    private func bannerLabel(symbol: String?, tint: Color, text: String, busy: Bool) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            if busy {
+                ProgressView()
+                    .tint(tint)
+            } else if let symbol {
+                Image(systemName: symbol)
+                    .foregroundStyle(tint)
+                    .accessibilityHidden(true)
+            }
+            Text(text)
+                .font(.subheadline)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func bannerActionButton(title: String, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .fixedSize()
+            .frame(minWidth: 44, minHeight: 44)
+    }
+}
+
+@MainActor private struct PhoneLANDiscoveryNotice: View {
+    let status: DiscoveryManager.Status
+    let onRetry: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(
+                status == .denied
+                    ? "Local Network access is off. Allow it in Settings to discover new PCs."
+                    : "Could not search this network for new PCs.",
+                systemImage: "wifi.exclamationmark"
+            )
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            if status == .denied, let url = URL(string: UIApplication.openSettingsURLString) {
+                Link("Open Settings", destination: url)
+                    .font(.footnote.weight(.semibold))
+                    .frame(minHeight: 44, alignment: .leading)
+            } else if status == .failed {
+                Button("Retry search", action: onRetry)
+                    .font(.footnote.weight(.semibold))
+                    .frame(minHeight: 44, alignment: .leading)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            Color(uiColor: .secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+    }
+}
+
+@MainActor private struct PhonePCEmptyStateView: View {
+    let emptyState: PhoneEmptyState
+    let canChooseHost: Bool
+    let onAddPC: () -> Void
+    let onRetryDiscovery: () -> Void
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Image(systemName: emptyState.symbol)
+                .font(.system(size: 38))
+                .foregroundStyle(Color.accentColor)
+                .accessibilityHidden(true)
+            VStack(spacing: 6) {
+                Text(emptyState.title)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(emptyState.message)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            VStack(spacing: 10) {
+                Button(action: onAddPC) {
+                    Label(emptyState.actionTitle, systemImage: "plus")
+                        .font(.body.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 32)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .frame(minHeight: 44)
+                .disabled(!canChooseHost)
+                if emptyState.showsOpenSettings, let url = URL(string: UIApplication.openSettingsURLString) {
+                    Link("Open Settings", destination: url)
+                        .font(.subheadline.weight(.medium))
+                        .frame(minHeight: 44)
+                }
+                if emptyState.showsRetryDiscovery {
+                    Button("Try again", action: onRetryDiscovery)
+                        .font(.subheadline.weight(.medium))
+                        .frame(minHeight: 44)
+                }
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity)
+        .background(
+            Color(uiColor: .secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+    }
+}
+
+@MainActor private struct PhonePCCardView: View {
+    let card: PhonePCCard
+    @ObservedObject var presence: HostPresenceMonitor
+    let canChooseHost: Bool
+    let wakeCandidates: [RemoteHostAddress]
+    let onConnect: () -> Void
+    let onRename: () -> Void
+    let onShowInfo: () -> Void
+    let onForget: () -> Void
+
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var checkingSeconds: TimeInterval = 0
+    @State private var wakeStatus = ""
+    @State private var wakeTask: Task<Void, Never>?
+
+    private var hostState: HostPresence { card.presence(in: presence.states) }
+
+    private var isActivelyProbing: Bool {
+        guard canChooseHost, !card.seen, let address = RemoteHostAddress.parse(card.host) else { return false }
+        return presence.states[address] != nil
+    }
+
+    private var statusBadge: PhoneStatusBadge {
+        PhoneStatusBadge(hostState, checkingSeconds: checkingSeconds, probing: isActivelyProbing)
+    }
+
+    private var wakeTarget: (address: RemoteHostAddress, target: RemoteWakeTarget)? {
+        guard hostState == .offline,
+              let address = RemoteHostAddress.parse(card.host),
+              let target = RemoteWakeTarget(address) else { return nil }
+        return (address, target)
+    }
+
+    var body: some View {
+        let wake = wakeTarget
+        VStack(alignment: .leading, spacing: 10) {
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 12) {
+                    headerInfo
+                    HStack(spacing: 8) {
+                        connectButton
+                        Spacer(minLength: 8)
+                        moreMenu(wake: wake)
+                    }
+                }
+            } else {
+                HStack(alignment: .center, spacing: 12) {
+                    headerInfo
+                    HStack(spacing: 2) {
+                        connectButton
+                        moreMenu(wake: wake)
+                    }
+                }
+            }
+            if !wakeStatus.isEmpty {
+                HStack(spacing: 6) {
+                    if wakeTask != nil { ProgressView().controlSize(.mini) }
+                    Text(wakeStatus)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            Color(uiColor: .secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+        .contextMenu { cardMenuItems(wake: wake) }
+        .task(id: hostState) {
+            checkingSeconds = 0
+            if hostState == .online { wakeTask?.cancel(); wakeTask = nil; wakeStatus = "" }
+            guard hostState == .checking else { return }
+            do { try await Task.sleep(nanoseconds: UInt64(PhonePresence.timeout * 1_000_000_000)) } catch { return }
+            checkingSeconds = PhonePresence.timeout
+        }
+        .onDisappear { wakeTask?.cancel(); wakeTask = nil; wakeStatus = "" }
+    }
+
+    private var headerInfo: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "desktopcomputer")
+                .font(.title3.weight(.medium))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 38, height: 38)
+                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(card.title)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        PhoneStatusPill(badge: statusBadge)
+                        PhoneCardSubtitleBadge(subtitle: card.subtitle)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        PhoneStatusPill(badge: statusBadge)
+                        PhoneCardSubtitleBadge(subtitle: card.subtitle)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(card.accessibilitySummary(status: statusBadge))
+        .modifier(PhoneCardAccessibilityActions(canRename: card.canRename, onRename: onRename, onShowInfo: onShowInfo))
+    }
+
+    private var connectButton: some View {
+        Button(action: onConnect) {
+            Text("Connect")
+                .font(.subheadline.weight(.semibold))
+                .padding(.horizontal, 4)
+                .frame(minHeight: 28)
+        }
+        .buttonStyle(.borderedProminent)
+        .buttonBorderShape(.capsule)
+        .controlSize(.regular)
+        .fixedSize()
+        .frame(minWidth: 44, minHeight: 44)
+        .disabled(!canChooseHost)
+        .accessibilityLabel(card.connectAccessibilityLabel(status: statusBadge))
+    }
+
+    private func moreMenu(wake: (address: RemoteHostAddress, target: RemoteWakeTarget)?) -> some View {
+        Menu {
+            cardMenuItems(wake: wake)
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.title3)
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .disabled(!canChooseHost)
+        .accessibilityLabel("More actions for \(card.title)")
+    }
+
+    @ViewBuilder private func cardMenuItems(wake: (address: RemoteHostAddress, target: RemoteWakeTarget)?) -> some View {
+        if card.canRename {
+            Button(action: onRename) {
+                Label("Rename", systemImage: "pencil")
+            }
+            .disabled(!canChooseHost)
+        }
+        Button(action: onShowInfo) {
+            Label("PC info", systemImage: "info.circle")
+        }
+        if let wake {
+            Button {
+                startWake(address: wake.address, target: wake.target)
+            } label: {
+                Label("Wake PC", systemImage: "power")
+            }
+            .disabled(!canChooseHost || wakeTask != nil)
+        }
+        if card.canForget {
+            Divider()
+            Button(role: .destructive, action: onForget) {
+                Label("Forget PC", systemImage: "trash")
+            }
+            .disabled(!canChooseHost)
+        }
+    }
+
+    private func startWake(address: RemoteHostAddress, target: RemoteWakeTarget) {
+        let relays = wakeCandidates.filter { $0 != address }.compactMap { candidate -> RemoteWakeTarget? in
+            guard presence.states[candidate] == .online else { return nil }
+            return RemoteWakeTarget(candidate)
+        }
+        guard let index = RemoteWakeInfo.relayIndex(
+            for: target.info,
+            excluding: target.credential.fingerprint,
+            candidates: relays.map { ($0.credential.fingerprint, true, $0.info) }
+        ) else {
+            wakeStatus = RemoteWakeResult.notSameLan.message(card.title)
+            return
+        }
+
+        wakeStatus = RemoteWakeResult.sent.message(card.title)
+        wakeTask = Task {
+            defer { if !Task.isCancelled { wakeTask = nil } }
+            let result = await RemoteWakeClient.request(target.info, via: relays[index])
+            guard !Task.isCancelled else { return }
+            guard result == .sent else { wakeStatus = result.message(card.title); return }
+            let deadline = ProcessInfo.processInfo.systemUptime + 60
+            while !Task.isCancelled {
+                if presence.states[address] == .online { wakeStatus = ""; return }
+                let remaining = deadline - ProcessInfo.processInfo.systemUptime
+                if remaining <= 0 {
+                    wakeStatus = "\(card.title) didn't wake up. Wi-Fi PCs usually wake only from Sleep, not from Shut down or Hibernate."
+                    return
+                }
+                presence.probeNow(address)
+                do { try await Task.sleep(nanoseconds: UInt64(min(remaining, 2) * 1_000_000_000)) } catch { return }
+            }
+        }
+    }
+}
+
+private struct PhoneCardAccessibilityActions: ViewModifier {
+    let canRename: Bool
+    let onRename: () -> Void
+    let onShowInfo: () -> Void
+
+    func body(content: Content) -> some View {
+        if canRename {
+            content
+                .accessibilityAction(named: "Rename", onRename)
+                .accessibilityAction(named: "PC info", onShowInfo)
+        } else {
+            content.accessibilityAction(named: "PC info", onShowInfo)
+        }
+    }
+}
+
+private struct PhoneStatusPill: View {
+    let badge: PhoneStatusBadge
+
+    var body: some View {
+        switch badge {
+        case .online:
+            HStack(spacing: 5) {
+                Circle().fill(Color.green).frame(width: 8, height: 8)
+                Text(badge.label).font(.caption.weight(.medium)).foregroundStyle(.primary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Color.green.opacity(0.14), in: Capsule())
+        case .offline:
+            HStack(spacing: 5) {
+                Circle().fill(Color.secondary).frame(width: 8, height: 8)
+                Text(badge.label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+        case .checking:
+            HStack(spacing: 5) {
+                ProgressView().controlSize(.mini)
+                Text(badge.label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
+        case .notChecked:
+            Text(badge.label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct PhoneCardSubtitleBadge: View {
+    let subtitle: PhonePCCardSubtitle
+
+    var body: some View {
+        switch subtitle {
+        case .lastUsed:
+            Text(subtitle.text)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.accentColor.opacity(0.12), in: Capsule())
+        case .foundOnNetwork, .saved:
+            Text(subtitle.text)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+@MainActor private struct PhonePCInfoSheet: View {
+    let card: PhonePCCard
+    @ObservedObject var presence: HostPresenceMonitor
+    let canChooseHost: Bool
+    @Environment(\.dismiss) private var dismiss
+
+    private var statusBadge: PhoneStatusBadge {
+        let state = card.presence(in: presence.states)
+        let probing = canChooseHost && !card.seen && (RemoteHostAddress.parse(card.host).map { presence.states[$0] != nil } ?? false)
+        return PhoneStatusBadge(state, checkingSeconds: 0, probing: probing)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("PC") {
+                    LabeledContent("Name", value: card.title)
+                    if card.customName != nil && card.defaultTitle != card.title {
+                        LabeledContent("Default name", value: card.defaultTitle)
+                    }
+                    LabeledContent("Status", value: statusBadge.label)
+                    LabeledContent("Route", value: card.route.displayDescription)
+                }
+                Section("Network") {
+                    if !card.host.isEmpty {
+                        LabeledContent("Address") {
+                            Text(card.host)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .multilineTextAlignment(.trailing)
+                        }
+                    } else {
+                        LabeledContent("Address", value: "Saved pairing")
+                    }
+                }
+            }
+            .navigationTitle("PC info")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
     }
 }
 
@@ -2542,26 +3179,6 @@ struct PhonePCRenameAlert: ViewModifier {
     }
 }
 
-/// Rename from the PC's heading row: long-press menu or a swipe.
-private struct PhonePCRenameActions: ViewModifier {
-    let enabled: Bool
-    let rename: () -> Void
-
-    @ViewBuilder func body(content: Content) -> some View {
-        if enabled {
-            content
-                .contextMenu { Button { rename() } label: { Label("Rename", systemImage: "pencil") } }
-                .swipeActions(edge: .trailing) {
-                    Button { rename() } label: { Label("Rename", systemImage: "pencil") }.tint(.accentColor)
-                }
-                .accessibilityAction(named: "Rename") { rename() }
-            Button(action: rename) { Label("Rename", systemImage: "pencil") }
-        } else {
-            content
-        }
-    }
-}
-
 private struct PhoneConnectButton: View {
     let name: String
     let connect: () -> Void
@@ -2572,35 +3189,6 @@ private struct PhoneConnectButton: View {
         }
         .buttonStyle(.borderedProminent)
         .accessibilityLabel("Connect to \(name)")
-    }
-}
-
-private struct PhonePCHeading: View {
-    let title: String
-    let address: String?
-    let state: HostPresence
-    @State private var checkingSeconds: TimeInterval = 0
-
-    var body: some View {
-        let status = PhonePresence(state, checkingSeconds: checkingSeconds)
-        VStack(alignment: .leading, spacing: 4) {
-            Label(title, systemImage: "desktopcomputer").font(.headline)
-            if let address { Text(address).font(.subheadline).foregroundStyle(.secondary) }
-            Label {
-                Text(status.rawValue).foregroundStyle(.secondary)
-            } icon: {
-                Circle().fill(status == .online ? Color.green : Color.secondary).frame(width: 8, height: 8)
-            }.font(.subheadline)
-                .padding(.horizontal, 8).padding(.vertical, 3)
-                .background(.quaternary, in: Capsule())
-        }
-        .accessibilityElement(children: .combine)
-        .task(id: state) {
-            checkingSeconds = 0
-            guard state == .checking else { return }
-            do { try await Task.sleep(nanoseconds: UInt64(PhonePresence.timeout * 1_000_000_000)) } catch { return }
-            checkingSeconds = PhonePresence.timeout
-        }
     }
 }
 
