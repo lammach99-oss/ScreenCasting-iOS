@@ -516,7 +516,7 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         var lines = [String]()
         phone.phoneRxDiagnosticForTesting = { lines.append($0) }
         phone.dialForTesting = { _, _ in }
-        phone.connect(remote: .manual(.init(host: "host.example", port: 27020)))
+        phone.connect(remote: .manual(.init(host: UUID().uuidString.lowercased(), port: 27020)))
         await drain(phone)
         let generation = phone.remoteKeyboardGeneration
         phone.configureTransferAuthorizationForTesting(manager: nil, authenticated: true, committed: false)
@@ -525,6 +525,58 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         phone.stopForTesting()
         phone.expirePhoneRxForTesting(generation: generation)
         XCTAssertEqual(lines, ["[REMOTE] video.rx generation=\(generation) decision=generation"])
+    }
+
+    // Hold each socket before start. Deliver cancellation only when the real deadline requests it.
+    private final class PhoneDial {
+        var attempts = [NWEndpoint]()
+        var expectedPins = [String?]()
+        var candidates = [NWEndpoint]()
+        var scheduled = [(delay: TimeInterval, item: DispatchWorkItem)]()
+        private var socket: NWConnection?
+        private var cancellations = [NWConnection]()
+
+        init(_ phone: NetworkManager) {
+            phone.phoneResumeCandidateForTesting = { self.candidates.append($0) }
+            phone.scheduleConnectionWorkForTesting = { self.scheduled.append(($0, $1)) }
+            phone.wifiSocketForTesting = (start: { connection, expectedPin in
+                self.socket = connection
+                self.expectedPins.append(expectedPin)
+                self.attempts.append(connection.endpoint)
+            }, cancel: { self.cancellations.append($0) })
+        }
+
+        func verify(_ fingerprint: String, on phone: NetworkManager) throws -> Bool {
+            let verify = try XCTUnwrap(phone.verifyWifiFingerprintForTesting)
+            var decisions = [Bool]()
+            phone.networkQueueForTesting.sync { verify(fingerprint) { decisions.append($0) } }
+            XCTAssertEqual(decisions.count, 1)
+            return try XCTUnwrap(decisions.first)
+        }
+
+        func timeoutAndRetry(_ phone: NetworkManager) throws {
+            let current = try XCTUnwrap(socket)
+            let handler = try XCTUnwrap(current.stateUpdateHandler)
+            let count = attempts.count
+            XCTAssertEqual(scheduled.count, 1)
+            let timeout = try XCTUnwrap(scheduled.first)
+            XCTAssertEqual(timeout.delay, 8)
+            scheduled.removeAll()
+            phone.networkQueueForTesting.sync { timeout.item.perform() }
+            XCTAssertEqual(cancellations.count, 1)
+            XCTAssertTrue(try XCTUnwrap(cancellations.first) === current)
+            cancellations.removeAll()
+            XCTAssertTrue(scheduled.isEmpty)
+            phone.networkQueueForTesting.sync { handler(.cancelled) }
+            XCTAssertEqual(scheduled.count, 1)
+            let retry = try XCTUnwrap(scheduled.first)
+            scheduled.removeAll()
+            phone.networkQueueForTesting.sync { retry.item.perform() }
+            XCTAssertEqual(attempts.count, count + 1)
+            phone.networkQueueForTesting.sync { handler(.cancelled) }
+            XCTAssertEqual(scheduled.count, 1)
+            XCTAssertEqual(attempts.count, count + 1)
+        }
     }
 
     @MainActor func testPhoneResumeRotatesSavedThenDistinctPinnedAliasesAfterTimeout() async throws {
@@ -549,28 +601,25 @@ final class ConnectionControlIntegrationTests: XCTestCase {
             return endpoint
         }
         // Both aliases also appear in recents. Known endpoints are newest first.
-        let second = alias("second.example", pin: fingerprint)
-        let first = alias("first.example", pin: fingerprint)
-        _ = alias("other.example", pin: String(repeating: "B", count: 64))
-        var attempts = [NWEndpoint]()
-        phone.dialForTesting = { endpoint, expected in
-            XCTAssertEqual(expected, fingerprint)
-            XCTAssertEqual(WifiHostIdentityPolicy.decide(presentedFingerprint: String(repeating: "B", count: 64),
-                                                         pinnedFingerprint: expected), .rejected)
-            attempts.append(endpoint)
-        }
+        let second = alias(UUID().uuidString.lowercased(), pin: fingerprint)
+        let first = alias(UUID().uuidString.lowercased(), pin: fingerprint)
+        _ = alias(UUID().uuidString.lowercased(), pin: String(repeating: "B", count: 64))
+        let dial = PhoneDial(phone)
         phone.reconnectLastPC()
         phone.reconnectLastPC()
         await drain(phone)
-        XCTAssertEqual(attempts, [saved])
-        let initial = phone.remoteKeyboardGeneration
-        phone.expirePhoneDialForTesting(generation: initial)
-        phone.expirePhoneDialForTesting(generation: initial)
-        XCTAssertEqual(attempts, [saved, first])
-        for _ in 0..<4 {
-            phone.expirePhoneDialForTesting(generation: phone.remoteKeyboardGeneration)
+        XCTAssertEqual(dial.attempts, [saved])
+        for index in 1...5 {
+            dial.candidates.removeAll()
+            try dial.timeoutAndRetry(phone)
+            if index == 3 {
+                // Exhausting a cycle visits both pin and recent sources before falling back.
+                XCTAssertEqual(dial.candidates, [saved, first, second])
+            }
         }
-        XCTAssertEqual(attempts, [saved, first, second, saved, first, second])
+        XCTAssertEqual(dial.attempts, [saved, first, second, saved, first, second])
+        XCTAssertEqual(dial.expectedPins, Array(repeating: fingerprint, count: 6))
+        XCTAssertTrue(try dial.verify(fingerprint, on: phone))
         XCTAssertEqual(defaults.dictionary(forKey: key) as? [String: String], record)
     }
 
@@ -580,30 +629,40 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let phone = NetworkManager(userDefaults: defaults, capabilities: .init(family: .phone))
         defer { phone.stopForTesting() }
-        phone.installTrustedHostStoresForTesting(credentials: TargetBacking(), pins: TargetBacking())
+        let pins = TargetBacking()
+        phone.installTrustedHostStoresForTesting(credentials: TargetBacking(), pins: pins)
         let fingerprint = String(repeating: "A", count: 64)
-        let record = ["host": "host.example", "fingerprint": fingerprint]
+        let host = UUID().uuidString.lowercased()
+        let selected = UUID().uuidString.lowercased()
+        let saved = NWEndpoint.hostPort(host: RemoteHostAddress.networkHost(host), port: 27020)
+        let otherPin = String(repeating: "B", count: 64)
+        // An endpoint pin alone would accept this peer. Resume must still require the saved PC.
+        let store = TrustedHostFingerprintStore(backing: pins)
+        XCTAssertTrue(store.save(otherPin, endpoint: saved, hostID: Data(count: 16)))
+        let record = ["host": host, "fingerprint": fingerprint]
         let key = "ScreenCasting.phone.remoteResume.v1"
         defaults.set(record, forKey: key)
-        var attempts = [NWEndpoint]()
-        phone.dialForTesting = { endpoint, pin in
-            if attempts.isEmpty { XCTAssertNil(pin) } else { XCTAssertEqual(pin, fingerprint) }
-            attempts.append(endpoint)
-        }
-        phone.connect(remote: .resume(.init(host: "host.example", port: 27020), remoteControl: true,
-            saved: .init(generation: phone.remoteKeyboardGeneration, fingerprint: String(repeating: "B", count: 64))))
+        let dial = PhoneDial(phone)
+        phone.connect(remote: .resume(.init(host: host, port: 27020), remoteControl: true,
+            saved: .init(generation: phone.remoteKeyboardGeneration, fingerprint: otherPin)))
         await drain(phone)
         XCTAssertEqual(phone.admissionError, .staleResume)
-        XCTAssertTrue(attempts.isEmpty)
-        phone.connect(remote: .recent(.init(host: "selected.example", remoteControl: true, lastUsed: Date())))
+        XCTAssertTrue(dial.attempts.isEmpty)
+        phone.connect(remote: .recent(.init(host: selected, remoteControl: true, lastUsed: Date())))
         await drain(phone)
+        XCTAssertEqual(dial.attempts, [.hostPort(host: RemoteHostAddress.networkHost(selected), port: 27020)])
+        XCTAssertTrue(try dial.verify(otherPin, on: phone))
         phone.stopForTesting()
+        dial.scheduled.removeAll()
         phone.reconnectLastPC()
         await drain(phone)
-        phone.expirePhoneDialForTesting(generation: phone.remoteKeyboardGeneration)
-        let saved = NWEndpoint.hostPort(host: RemoteHostAddress.networkHost("host.example"), port: 27020)
-        XCTAssertEqual(attempts, [.hostPort(host: RemoteHostAddress.networkHost("selected.example"), port: 27020),
-                                  saved, saved])
+        XCTAssertEqual(dial.attempts.last, saved)
+        try dial.timeoutAndRetry(phone)
+        XCTAssertEqual(dial.attempts, [.hostPort(host: RemoteHostAddress.networkHost(selected), port: 27020),
+                                       saved, saved])
+        XCTAssertEqual(dial.expectedPins, [nil, fingerprint, fingerprint])
+        XCTAssertEqual(store.load(endpoint: saved), otherPin)
+        XCTAssertFalse(try dial.verify(otherPin, on: phone))
         XCTAssertEqual(defaults.dictionary(forKey: key) as? [String: String], record)
     }
 

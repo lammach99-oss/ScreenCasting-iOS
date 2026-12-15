@@ -430,7 +430,7 @@ final class RemoteUdpLaneTests: XCTestCase {
         let socket = Socket()
         network.remoteUdpSocketForTesting = socket
         network.remoteUdpPeerForTesting = reachable ? .hostPort(host: .ipv4(.loopback), port: 27020)
-            : .hostPort(host: RemoteHostAddress.networkHost("host.example"), port: 27020)
+            : .hostPort(host: RemoteHostAddress.networkHost(UUID().uuidString.lowercased()), port: 27020)
         network.controlSendForAudioTesting = { _, done in done(nil) }
         var lines = [String]()
         var frames = [UInt32]()

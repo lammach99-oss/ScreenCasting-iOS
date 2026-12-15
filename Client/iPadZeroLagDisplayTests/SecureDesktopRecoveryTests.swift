@@ -245,6 +245,8 @@ final class SecureDesktopRecoveryTests: XCTestCase {
         XCTAssertFalse(secure.canSas)
         XCTAssertEqual(secure.softwareRoute, .blocked)
         XCTAssertNotNil(ack)
+        XCTAssertFalse(secure.admitRequest(.request(operation: .presented, videoSequence: 21, captureRevision: 4, sourceEpoch: 7)))
+        XCTAssertFalse(secure.admitRequest(.request(operation: .presented, videoSequence: 21, captureRevision: 3, sourceEpoch: 8)))
         if let ack { XCTAssertTrue(secure.admitRequest(ack)) }
         XCTAssertTrue(secure.canSas)
         XCTAssertEqual(secure.softwareRoute, .scan)
@@ -905,12 +907,20 @@ final class SecureDesktopRecoveryTests: XCTestCase {
         network.networkQueueForTesting.sync {}
     }
 
-    func testPhoneFirstFrameDecisionStillRequiresExactPresentation() throws {
+    @MainActor func testPhoneFirstFrameDecisionStillRequiresExactPresentation() async throws {
         let network = NetworkManager(capabilities: .init(family: .phone))
         defer { network.stopForTesting() }
         var lines = [String]()
+        var requests = [Data]()
         network.phoneRxDiagnosticForTesting = { lines.append($0) }
+        network.controlSendForAudioTesting = { data, done in
+            if data.count >= WireProtocol.headerSize && data[5] == WireMessageType.remoteSecureDesktopRequest.rawValue {
+                requests.append(data)
+            }
+            done(nil)
+        }
         let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginTransferWriterForTesting()
         network.beginRemoteMonitorForTesting(acceptedFeatures: 0x403, requestSecureDesktop: true)
         let first = remoteState(.standard, .firstFrame, revision: 3, epoch: 7, sequence: 21)
         network.receiveCaptureTargetWireForTesting(type: .remoteSecureDesktopState,
@@ -923,43 +933,84 @@ final class SecureDesktopRecoveryTests: XCTestCase {
         XCTAssertEqual(lines.filter { $0.contains("desktop.rx") }.count, 1)
         XCTAssertTrue(lines.contains { $0.contains("origin=state covered=true expects_idr=true decoder=\(decoder)") })
         XCTAssertTrue(lines.contains { $0.contains("video.rx generation=\(owner.generation) decision=barrierIDR") })
-        var gate = network.phoneDesktopForTesting
-        XCTAssertTrue(gate.covered)
-        XCTAssertNil(gate.presented(sequence: 22, decoder: decoder))
-        XCTAssertNil(gate.presented(sequence: 21, decoder: decoder &+ 1))
-        XCTAssertTrue(gate.covered)
-        let ack = try XCTUnwrap(gate.presented(sequence: 21, decoder: decoder))
-        XCTAssertEqual(ack, .request(operation: .presented, videoSequence: 21, captureRevision: 3, sourceEpoch: 7))
-        XCTAssertFalse(gate.covered)
-        XCTAssertFalse(gate.admitRequest(.request(operation: .presented, videoSequence: 21, captureRevision: 4, sourceEpoch: 7)))
-        XCTAssertFalse(gate.admitRequest(.request(operation: .presented, videoSequence: 21, captureRevision: 3, sourceEpoch: 8)))
-        XCTAssertTrue(gate.restrictsFeatures)
-        XCTAssertTrue(gate.admitRequest(ack))
-        XCTAssertFalse(gate.restrictsFeatures)
+        network.recordCapturePresentation(sequence: 22, generation: decoder)
+        network.recordCapturePresentation(sequence: 21, generation: decoder &+ 1)
+        await drain(network)
+        XCTAssertTrue(network.phoneDesktopForTesting.covered)
+        XCTAssertTrue(network.remoteSecureDesktopCovered)
+        XCTAssertTrue(requests.isEmpty)
+
+        network.recordCapturePresentation(sequence: 21, generation: decoder)
+        await drain(network)
+        XCTAssertFalse(network.phoneDesktopForTesting.covered)
+        XCTAssertFalse(network.remoteSecureDesktopCovered)
+        XCTAssertFalse(network.phoneDesktopForTesting.restrictsFeatures)
+        let payload = try XCTUnwrap(RemoteSecureDesktopProtocol.encode(
+            .request(operation: .presented, videoSequence: 21, captureRevision: 3, sourceEpoch: 7)))
+        let expected = ConnectionControlProtocol.frame(type: WireMessageType.remoteSecureDesktopRequest.rawValue,
+                                                       payload: payload)
+        XCTAssertEqual(requests, [expected])
+        network.recordCapturePresentation(sequence: 21, generation: decoder)
+        await drain(network)
+        XCTAssertEqual(requests, [expected])
     }
 
-    func testPhoneMissingDecisionsAreOneShotAndIgnoreRetiredGenerations() throws {
-        let network = NetworkManager(capabilities: .init(family: .phone))
+    @MainActor func testPhoneMissingDecisionsAreOneShotAndIgnoreRetiredGenerations() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let network = NetworkManager(userDefaults: defaults, capabilities: .init(family: .phone))
+        defer { network.stopForTesting() }
         var lines = [String]()
+        var socket: NWConnection?
+        var scheduled = [(delay: TimeInterval, item: DispatchWorkItem)]()
         network.phoneRxDiagnosticForTesting = { lines.append($0) }
-        let old = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.controlSendForAudioTesting = { _, done in done(nil) }
+        network.wifiSocketForTesting = (start: { connection, _ in socket = connection }, cancel: { _ in XCTFail("Unexpected dial timeout") })
+        network.scheduleConnectionWorkForTesting = { scheduled.append(($0, $1)) }
+
+        @MainActor func commit() async throws -> (connection: NWConnection, generation: UInt64, deadline: DispatchWorkItem) {
+            scheduled.removeAll()
+            socket = nil
+            network.connect(remote: .manual(.init(host: UUID().uuidString.lowercased(), port: 27020)))
+            await drain(network)
+            let peer = try XCTUnwrap(socket)
+            XCTAssertEqual(scheduled.map { $0.delay }, [8])
+            scheduled.removeAll()
+            network.beginTransferWriterForTesting()
+            for _ in 0..<2 {
+                network.commitAudioTransportForTesting(mode: RealtimeTransportMode.legacyTLS, audioAvailable: false)
+            }
+            XCTAssertEqual(scheduled.count, 1)
+            let summary = try XCTUnwrap(scheduled.first)
+            XCTAssertEqual(summary.delay, 5)
+            XCTAssertFalse(summary.item.isCancelled)
+            return (peer, network.remoteKeyboardGeneration, summary.item)
+        }
+
+        let stopped = try await commit()
         network.stopForTesting()
-        let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        XCTAssertTrue(stopped.deadline.isCancelled)
+        let retired = try await commit()
+        let cancelled = try XCTUnwrap(retired.connection.stateUpdateHandler)
+        network.networkQueueForTesting.sync { cancelled(.cancelled) }
+        XCTAssertTrue(retired.deadline.isCancelled)
+
+        let owner = try await commit()
         network.beginRemoteMonitorForTesting(acceptedFeatures: 0x403, requestSecureDesktop: true)
-        network.expirePhoneRxForTesting(generation: old.generation)
-        network.receiveCaptureTargetWireForTesting(type: .video, payload: Data(), generation: old.generation,
-            connection: old.connection)
+        network.receiveCaptureTargetWireForTesting(type: .video, payload: Data(), generation: stopped.generation,
+            connection: stopped.connection)
         XCTAssertTrue(lines.isEmpty)
         network.receiveRemoteMonitorContextForTesting(.init(state: 0, desktop: 255, token: 0,
             desktopEpoch: 7, left: 0, top: 0, width: 0, height: 0), keyframe: false)
-        for _ in 0..<2 { network.expirePhoneRxForTesting(generation: owner.generation) }
+        XCTAssertFalse(lines.contains { $0.contains("rx.missing") })
+        network.networkQueueForTesting.sync { owner.deadline.perform() }
+        XCTAssertTrue(owner.deadline.isCancelled)
+        network.networkQueueForTesting.sync { owner.deadline.perform() }
         XCTAssertEqual(lines.filter { $0.contains("rx.missing") },
             ["[REMOTE] rx.missing generation=\(owner.generation) offer=true video=true"])
         XCTAssertTrue(network.phoneDesktopForTesting.covered)
         XCTAssertFalse(network.remoteInputReadyForTesting)
-        network.stopForTesting()
-        network.expirePhoneRxForTesting(generation: owner.generation)
-        XCTAssertEqual(lines.filter { $0.contains("rx.missing") }.count, 1)
     }
 
     func testPhoneStandbyReportsFirstDropAndOnlyMissingOffer() {

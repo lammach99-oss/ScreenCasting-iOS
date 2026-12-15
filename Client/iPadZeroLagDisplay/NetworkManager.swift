@@ -1242,6 +1242,10 @@ public class NetworkManager: ObservableObject {
     #if targetEnvironment(simulator)
     var usbListenerFactoryForTesting: (() -> Void)?
     var dialForTesting: ((NWEndpoint, String?) -> Void)?
+    var scheduleConnectionWorkForTesting: ((TimeInterval, DispatchWorkItem) -> Void)?
+    var wifiSocketForTesting: (start: (NWConnection, String?) -> Void, cancel: (NWConnection) -> Void)?
+    private(set) var verifyWifiFingerprintForTesting: ((String, (Bool) -> Void) -> Void)?
+    var phoneResumeCandidateForTesting: ((NWEndpoint) -> Void)?
     var remoteAVCProbeForTesting: (() -> Bool)?
     #endif
 
@@ -1613,12 +1617,29 @@ public class NetworkManager: ObservableObject {
                 return
             }
             print("[IPAD][TIMEOUT] stage=TCP/TLS timeout=8s")
-            self.connection?.cancel()
+            self.cancelWifiSetup()
             self.setState(.disconnected(reason: "Timed out connecting to Windows host."))
         }
         connectionTimeoutWorkItem = timeout
-        networkQueue.asyncAfter(deadline: .now() + 8, execute: timeout)
+        scheduleConnectionWork(after: 8, execute: timeout)
+        #if targetEnvironment(simulator)
+        if let socket = wifiSocketForTesting { socket.start(newConnection, expectedFingerprint); return }
+        #endif
         connection?.start(queue: networkQueue)
+    }
+
+    private func cancelWifiSetup() {
+        #if targetEnvironment(simulator)
+        if let socket = wifiSocketForTesting, let connection { socket.cancel(connection); return }
+        #endif
+        connection?.cancel()
+    }
+
+    private func scheduleConnectionWork(after delay: TimeInterval, execute work: DispatchWorkItem) {
+        #if targetEnvironment(simulator)
+        if let schedule = scheduleConnectionWorkForTesting { schedule(delay, work); return }
+        #endif
+        networkQueue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     /// Port of the remote control service (ScreenCastingRemoteHost) — same protocol, the PC's real screen.
@@ -2575,7 +2596,7 @@ public class NetworkManager: ObservableObject {
             self?.summarizePhoneReceive(generation: generation)
         }
         phoneRx?.deadline = deadline
-        networkQueue.asyncAfter(deadline: .now() + 5, execute: deadline)
+        scheduleConnectionWork(after: 5, execute: deadline)
     }
 
     private func summarizePhoneReceive(generation: UInt64) {
@@ -4655,21 +4676,18 @@ public class NetworkManager: ObservableObject {
         sec_protocol_options_set_min_tls_protocol_version(
             tlsOptions.securityProtocolOptions, .TLSv12)
 
-        sec_protocol_options_set_verify_block(
-            tlsOptions.securityProtocolOptions,
-            { [weak self] _, securityTrust, completionHandler in
+        // Substitute only leaf extraction in simulator tests. Generation and pin checks stay shared.
+        let verifyFingerprint: (() -> String?, (Bool) -> Void) -> Void =
+            { [weak self] leafFingerprint, completionHandler in
                 guard let self, self.connectionGeneration == verificationGeneration else {
                     completionHandler(false)
                     return
                 }
-                let trust = sec_trust_copy_ref(securityTrust).takeRetainedValue()
-                guard let certificate = SecTrustGetCertificateAtIndex(trust, 0) else {
+                guard let fingerprint = leafFingerprint() else {
                     self.journal(.failure("tls", "missing_certificate"))
                     completionHandler(false)
                     return
                 }
-
-                let fingerprint = Self.certificateFingerprint(certificate)
                 if self.trustedHostCleanup[fingerprint] != nil {
                     self.journal(.failure("pin", "forget_pending"))
                     completionHandler(false)
@@ -4724,6 +4742,23 @@ public class NetworkManager: ObservableObject {
                     if !self.connectionHandoffInProgress { print("[IPAD][TLS_VERIFY] identity=mismatch accepted=false") }
                     completionHandler(false)
                 }
+            }
+        #if targetEnvironment(simulator)
+        if wifiSocketForTesting != nil {
+            verifyWifiFingerprintForTesting = { fingerprint, complete in
+                verifyFingerprint({ fingerprint }, complete)
+            }
+        }
+        #endif
+
+        sec_protocol_options_set_verify_block(
+            tlsOptions.securityProtocolOptions,
+            { _, securityTrust, completionHandler in
+                verifyFingerprint({
+                    let trust = sec_trust_copy_ref(securityTrust).takeRetainedValue()
+                    guard let certificate = SecTrustGetCertificateAtIndex(trust, 0) else { return nil }
+                    return Self.certificateFingerprint(certificate)
+                }, completionHandler)
             },
             networkQueue
         )
@@ -5086,6 +5121,10 @@ public class NetworkManager: ObservableObject {
             let candidates = reconnectEndpoints(saved: saved, fingerprint: context.fingerprint) { knownRoutes = Set($0) }
             var seen = Set<NWEndpoint>()
             for endpoint in [saved] + candidates where seen.insert(endpoint).inserted {
+                #if targetEnvironment(simulator)
+                // A duplicate hidden by the tried set is invisible at the socket boundary.
+                phoneResumeCandidateForTesting?(endpoint)
+                #endif
                 guard let target = WifiReconnectTargetPolicy.target(from: endpoint), let name = target.host,
                       target.port == Self.remoteControlPort, admittedEndpoint(resume(name)) == endpoint,
                       !triedWifiReconnectTargets.contains(target) else { continue }
@@ -5274,7 +5313,7 @@ public class NetworkManager: ObservableObject {
             self.connectSavedWifiOnQueue()
         }
         reconnectWorkItem = work
-        networkQueue.asyncAfter(deadline: .now() + delay, execute: work)
+        scheduleConnectionWork(after: delay, execute: work)
     }
 
     private func answerTrustedChallenge(_ payload: Data, generation: UInt64) {
@@ -9646,15 +9685,6 @@ public class NetworkManager: ObservableObject {
 
     func stopForTesting() {
         networkQueue.sync { self.stopOnQueue() }
-    }
-
-    func expirePhoneDialForTesting(generation: UInt64) {
-        networkQueue.sync {
-            guard dialForTesting != nil, generation == connectionGeneration, transportState == .connecting else { return }
-            // Simulate cancellation at the setup deadline and run the scheduled retry without sleeping.
-            handleStreamError("Simulated setup timeout.")
-            reconnectWorkItem?.perform()
-        }
     }
 
     var reconnectAttemptForTesting: Int {
