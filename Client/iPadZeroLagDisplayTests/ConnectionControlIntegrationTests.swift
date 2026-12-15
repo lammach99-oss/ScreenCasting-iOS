@@ -507,6 +507,106 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         XCTAssertNil(phone.admissionError)
     }
 
+    @MainActor func testPhoneVideoBeforeCommitReportsGenerationAndRetirementIsSilent() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let phone = NetworkManager(userDefaults: defaults, capabilities: .init(family: .phone))
+        phone.installTrustedHostStoresForTesting(credentials: TargetBacking(), pins: TargetBacking())
+        var lines = [String]()
+        phone.phoneRxDiagnosticForTesting = { lines.append($0) }
+        phone.dialForTesting = { _, _ in }
+        phone.connect(remote: .manual(.init(host: "host.example", port: 27020)))
+        await drain(phone)
+        let generation = phone.remoteKeyboardGeneration
+        phone.configureTransferAuthorizationForTesting(manager: nil, authenticated: true, committed: false)
+        phone.receiveIdentityWireForTesting(type: .video, payload: Data(), sequence: 1)
+        phone.expirePhoneRxForTesting(generation: generation)
+        phone.stopForTesting()
+        phone.expirePhoneRxForTesting(generation: generation)
+        XCTAssertEqual(lines, ["[REMOTE] video.rx generation=\(generation) decision=generation"])
+    }
+
+    @MainActor func testPhoneResumeRotatesSavedThenDistinctPinnedAliasesAfterTimeout() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let phone = NetworkManager(userDefaults: defaults, capabilities: .init(family: .phone))
+        defer { phone.stopForTesting() }
+        let pins = TargetBacking()
+        phone.installTrustedHostStoresForTesting(credentials: TargetBacking(), pins: pins)
+        let store = TrustedHostFingerprintStore(backing: pins)
+        let saved = NWEndpoint.hostPort(host: .ipv4(.loopback), port: 27020)
+        let host = try XCTUnwrap(WifiReconnectTargetPolicy.target(from: saved)?.host)
+        let fingerprint = String(repeating: "A", count: 64)
+        let record = ["host": host, "fingerprint": fingerprint]
+        let key = "ScreenCasting.phone.remoteResume.v1"
+        defaults.set(record, forKey: key)
+        func alias(_ name: String, pin: String) -> NWEndpoint {
+            let endpoint = NWEndpoint.hostPort(host: RemoteHostAddress.networkHost(name), port: 27020)
+            XCTAssertTrue(store.save(pin, endpoint: endpoint, hostID: Data(count: 16)))
+            RecentRemoteHostStore.record(host: name, remoteControl: true, defaults: defaults)
+            return endpoint
+        }
+        // Both aliases also appear in recents. Known endpoints are newest first.
+        let second = alias("second.example", pin: fingerprint)
+        let first = alias("first.example", pin: fingerprint)
+        _ = alias("other.example", pin: String(repeating: "B", count: 64))
+        var attempts = [NWEndpoint]()
+        phone.dialForTesting = { endpoint, expected in
+            XCTAssertEqual(expected, fingerprint)
+            XCTAssertEqual(WifiHostIdentityPolicy.decide(presentedFingerprint: String(repeating: "B", count: 64),
+                                                         pinnedFingerprint: expected), .rejected)
+            attempts.append(endpoint)
+        }
+        phone.reconnectLastPC()
+        phone.reconnectLastPC()
+        await drain(phone)
+        XCTAssertEqual(attempts, [saved])
+        let initial = phone.remoteKeyboardGeneration
+        phone.expirePhoneDialForTesting(generation: initial)
+        phone.expirePhoneDialForTesting(generation: initial)
+        XCTAssertEqual(attempts, [saved, first])
+        for _ in 0..<4 {
+            phone.expirePhoneDialForTesting(generation: phone.remoteKeyboardGeneration)
+        }
+        XCTAssertEqual(attempts, [saved, first, second, saved, first, second])
+        XCTAssertEqual(defaults.dictionary(forKey: key) as? [String: String], record)
+    }
+
+    @MainActor func testPhoneDNSResumeRejectsWrongPinAndKeepsExplicitRecentSelection() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let phone = NetworkManager(userDefaults: defaults, capabilities: .init(family: .phone))
+        defer { phone.stopForTesting() }
+        phone.installTrustedHostStoresForTesting(credentials: TargetBacking(), pins: TargetBacking())
+        let fingerprint = String(repeating: "A", count: 64)
+        let record = ["host": "host.example", "fingerprint": fingerprint]
+        let key = "ScreenCasting.phone.remoteResume.v1"
+        defaults.set(record, forKey: key)
+        var attempts = [NWEndpoint]()
+        phone.dialForTesting = { endpoint, pin in
+            if attempts.isEmpty { XCTAssertNil(pin) } else { XCTAssertEqual(pin, fingerprint) }
+            attempts.append(endpoint)
+        }
+        phone.connect(remote: .resume(.init(host: "host.example", port: 27020), remoteControl: true,
+            saved: .init(generation: phone.remoteKeyboardGeneration, fingerprint: String(repeating: "B", count: 64))))
+        await drain(phone)
+        XCTAssertEqual(phone.admissionError, .staleResume)
+        XCTAssertTrue(attempts.isEmpty)
+        phone.connect(remote: .recent(.init(host: "selected.example", remoteControl: true, lastUsed: Date())))
+        await drain(phone)
+        phone.stopForTesting()
+        phone.reconnectLastPC()
+        await drain(phone)
+        phone.expirePhoneDialForTesting(generation: phone.remoteKeyboardGeneration)
+        let saved = NWEndpoint.hostPort(host: RemoteHostAddress.networkHost("host.example"), port: 27020)
+        XCTAssertEqual(attempts, [.hostPort(host: RemoteHostAddress.networkHost("selected.example"), port: 27020),
+                                  saved, saved])
+        XCTAssertEqual(defaults.dictionary(forKey: key) as? [String: String], record)
+    }
+
     @MainActor func testFailedOtherPhoneDialPreservesPinnedResume() async throws {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
         let fingerprint = String(repeating: "A", count: 64)

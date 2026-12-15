@@ -905,6 +905,85 @@ final class SecureDesktopRecoveryTests: XCTestCase {
         network.networkQueueForTesting.sync {}
     }
 
+    func testPhoneFirstFrameDecisionStillRequiresExactPresentation() throws {
+        let network = NetworkManager(capabilities: .init(family: .phone))
+        defer { network.stopForTesting() }
+        var lines = [String]()
+        network.phoneRxDiagnosticForTesting = { lines.append($0) }
+        let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 0x403, requestSecureDesktop: true)
+        let first = remoteState(.standard, .firstFrame, revision: 3, epoch: 7, sequence: 21)
+        network.receiveCaptureTargetWireForTesting(type: .remoteSecureDesktopState,
+            payload: try XCTUnwrap(RemoteSecureDesktopProtocol.encode(first)),
+            generation: owner.generation, connection: owner.connection)
+        XCTAssertTrue(network.phoneDesktopForTesting.expectsIDR)
+        let decoder = network.decoder.currentSessionGeneration
+        network.receiveCaptureTargetWireForTesting(type: .video, payload: Data([0, 0, 1, 38, 1, 0x80]),
+            flags: WireProtocol.videoFlagIDR, sequence: 21, generation: owner.generation, connection: owner.connection)
+        XCTAssertEqual(lines.filter { $0.contains("desktop.rx") }.count, 1)
+        XCTAssertTrue(lines.contains { $0.contains("origin=state covered=true expects_idr=true decoder=\(decoder)") })
+        XCTAssertTrue(lines.contains { $0.contains("video.rx generation=\(owner.generation) decision=barrierIDR") })
+        var gate = network.phoneDesktopForTesting
+        XCTAssertTrue(gate.covered)
+        XCTAssertNil(gate.presented(sequence: 22, decoder: decoder))
+        XCTAssertNil(gate.presented(sequence: 21, decoder: decoder &+ 1))
+        XCTAssertTrue(gate.covered)
+        let ack = try XCTUnwrap(gate.presented(sequence: 21, decoder: decoder))
+        XCTAssertEqual(ack, .request(operation: .presented, videoSequence: 21, captureRevision: 3, sourceEpoch: 7))
+        XCTAssertFalse(gate.covered)
+        XCTAssertFalse(gate.admitRequest(.request(operation: .presented, videoSequence: 21, captureRevision: 4, sourceEpoch: 7)))
+        XCTAssertFalse(gate.admitRequest(.request(operation: .presented, videoSequence: 21, captureRevision: 3, sourceEpoch: 8)))
+        XCTAssertTrue(gate.restrictsFeatures)
+        XCTAssertTrue(gate.admitRequest(ack))
+        XCTAssertFalse(gate.restrictsFeatures)
+    }
+
+    func testPhoneMissingDecisionsAreOneShotAndIgnoreRetiredGenerations() throws {
+        let network = NetworkManager(capabilities: .init(family: .phone))
+        var lines = [String]()
+        network.phoneRxDiagnosticForTesting = { lines.append($0) }
+        let old = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.stopForTesting()
+        let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 0x403, requestSecureDesktop: true)
+        network.expirePhoneRxForTesting(generation: old.generation)
+        network.receiveCaptureTargetWireForTesting(type: .video, payload: Data(), generation: old.generation,
+            connection: old.connection)
+        XCTAssertTrue(lines.isEmpty)
+        network.receiveRemoteMonitorContextForTesting(.init(state: 0, desktop: 255, token: 0,
+            desktopEpoch: 7, left: 0, top: 0, width: 0, height: 0), keyframe: false)
+        for _ in 0..<2 { network.expirePhoneRxForTesting(generation: owner.generation) }
+        XCTAssertEqual(lines.filter { $0.contains("rx.missing") },
+            ["[REMOTE] rx.missing generation=\(owner.generation) offer=true video=true"])
+        XCTAssertTrue(network.phoneDesktopForTesting.covered)
+        XCTAssertFalse(network.remoteInputReadyForTesting)
+        network.stopForTesting()
+        network.expirePhoneRxForTesting(generation: owner.generation)
+        XCTAssertEqual(lines.filter { $0.contains("rx.missing") }.count, 1)
+    }
+
+    func testPhoneStandbyReportsFirstDropAndOnlyMissingOffer() {
+        let network = NetworkManager(capabilities: .init(family: .phone))
+        defer { network.stopForTesting() }
+        network.controlSendForAudioTesting = { _, done in done(nil) }
+        var lines = [String]()
+        network.phoneRxDiagnosticForTesting = { lines.append($0) }
+        network.captureTargetDecodeForTesting = { _, _, _ in XCTFail("Standby admitted a picture") }
+        let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: RemoteFeatureNegotiation.remoteVideoStandby | 3)
+        network.requestVideoStandby(park: true, expectedGeneration: owner.generation)
+        for _ in 0..<2 {
+            network.receiveCaptureTargetWireForTesting(type: .video, payload: Data([0, 0, 1, 38, 1, 0x80]),
+                flags: WireProtocol.videoFlagIDR, generation: owner.generation, connection: owner.connection)
+        }
+        network.expirePhoneRxForTesting(generation: owner.generation)
+        XCTAssertEqual(lines, [
+            "[REMOTE] video.rx generation=\(owner.generation) decision=standby",
+            "[REMOTE] rx.missing generation=\(owner.generation) offer=true video=false"
+        ])
+    }
+
     @MainActor func testActualTypedPauseKeepsDecoderAndSourceOnBothVideoPathsAndResumesOnlyAfterPresentation() async throws {
         for rtp in [false, true] {
           for physical in [false, true] {
