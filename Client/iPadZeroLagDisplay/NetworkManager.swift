@@ -1453,11 +1453,12 @@ public class NetworkManager: ObservableObject {
         }
     }
 
-    func chooseRemoteTarget(_ intent: RemoteIntent?) {
+    func chooseRemoteTarget(_ intent: RemoteIntent?, ifCurrent peer: DashboardPeer? = nil) {
         networkQueue.async { [weak self] in
             guard let self, Self.targetPickerEnabled, self.capabilities.family == .pad,
                   self.role == .primary, self.focusTransport == nil, self.isForegroundActive,
                   self.transportState == .idle || self.isDisconnectedOnQueue else { return }
+            if let peer, !self.matchesDashboardPeer(peer) { return }
             let endpoint: NWEndpoint?
             if let intent { endpoint = self.admittedEndpoint(intent) }
             else { endpoint = self.loadWifiReconnectEndpoint() }
@@ -1499,6 +1500,18 @@ public class NetworkManager: ObservableObject {
         capabilities.allowsCasting ? savedWifiReconnectTarget?.endpoint != nil : phoneResumeRecord != nil
     }
 
+    var dashboardSavedPeer: DashboardPeer? {
+        if capabilities.allowsCasting {
+            guard let endpoint = savedWifiReconnectTarget?.endpoint else { return nil }
+            return DashboardPeer(endpoint: endpoint, pin: trustedHostFingerprintStore.load(endpoint: endpoint))
+        }
+        guard let record = phoneResumeRecord, let host = record["host"], let pin = record["fingerprint"],
+              let endpoint = DashboardPeer.endpoint(host, port: Self.remoteControlPort) else { return nil }
+        return DashboardPeer(endpoint: endpoint, pin: pin)
+    }
+
+    var dashboardReconnectTarget: WifiReconnectTarget? { savedWifiReconnectTarget }
+
     private var savedWifiReconnectTarget: WifiReconnectTarget? {
         guard role == .primary else { return nil }
         return WifiReconnectTargetSelection.preferred(
@@ -1513,9 +1526,20 @@ public class NetworkManager: ObservableObject {
     }
 
     /// One-tap Reconnect on the connect screen: the same endpoint automatic reconnects use.
-    public func reconnectLastPC() {
+    public func reconnectLastPC() { reconnectSavedPeer(nil) }
+
+    func reconnectLastPC(ifCurrent peer: DashboardPeer) { reconnectSavedPeer(peer) }
+
+    private func matchesDashboardPeer(_ peer: DashboardPeer) -> Bool {
+        guard dashboardSavedPeer == peer else { return false }
+        let pinned = trustedHostFingerprintStore.load(endpoint: peer.endpoint)
+        return pinned == peer.pin || (!capabilities.allowsCasting && pinned == nil)
+    }
+
+    private func reconnectSavedPeer(_ peer: DashboardPeer?) {
         networkQueue.async { [weak self] in
             guard let self else { return }
+            if let peer, !self.matchesDashboardPeer(peer) { return }
             if self.capabilities.allowsCasting { self.publishAutoReconnectAttempt(0) }
             self.connectSavedWifiOnQueue(explicit: true)
         }
@@ -4008,6 +4032,28 @@ public class NetworkManager: ObservableObject {
             sequence: requestID)
     }
 
+    // A dashboard confirmation is offline and immutable. Never resolve it via the current session.
+    func forgetTrustedHost(_ request: DashboardForget) {
+        networkQueue.async { [weak self] in
+            guard let self, self.transportState == .idle || self.isDisconnectedOnQueue,
+                  self.pendingTrustedHostForget == nil,
+                  request.matches(saved: self.dashboardSavedPeer, pin: self.trustedHostFingerprintStore.load(endpoint:))
+            else { return }
+            if let pin = request.peer.pin {
+                self.removeLocalTrust(pin, endpoint: request.peer.endpoint, confirmed: false, closeSession: false,
+                                      confirmedSaved: request.saved)
+            } else {
+                if let saved = request.saved, saved.endpoint == request.peer.endpoint {
+                    self.clearSavedReconnectTarget()
+                }
+                DashboardCleanup(pin: nil, endpoints: [request.peer.endpoint], defaults: self.streamSettingsDefaults,
+                                 lookup: self.trustedHostFingerprintStore.load(endpoint:))
+                    .apply(defaults: self.streamSettingsDefaults)
+                self.publishTrustedHostForgetOutcome(.savedTargetRemoved)
+            }
+        }
+    }
+
     public func forgetTrustedHost(host: String, port: UInt16) {
         guard let port = NWEndpoint.Port(rawValue: port) else { return }
         forgetTrustedHost(endpoint: .hostPort(host: RemoteHostAddress.networkHost(host), port: port))
@@ -4016,13 +4062,17 @@ public class NetworkManager: ObservableObject {
         requestTrustedHostForget(endpoint: requestedEndpoint, useCurrentSession: false)
     }
 
-    func forgetCurrentTrustedHost() {
-        requestTrustedHostForget(endpoint: nil, useCurrentSession: true)
+    func forgetCurrentTrustedHost(expectedGeneration: UInt64? = nil) {
+        requestTrustedHostForget(endpoint: nil, useCurrentSession: true, expectedGeneration: expectedGeneration)
     }
 
-    private func requestTrustedHostForget(endpoint requestedEndpoint: NWEndpoint?, useCurrentSession: Bool) {
+    private func requestTrustedHostForget(endpoint requestedEndpoint: NWEndpoint?, useCurrentSession: Bool,
+                                          expectedGeneration: UInt64? = nil) {
         networkQueue.async { [weak self] in
             guard let self else { return }
+            if let expectedGeneration {
+                guard self.connectionGeneration == expectedGeneration, self.transportState == .streaming else { return }
+            }
             let incumbent = self.trustedCredential
             let endpoint: NWEndpoint?
             let currentFingerprint: String?
@@ -4069,7 +4119,8 @@ public class NetworkManager: ObservableObject {
 
     func retryTrustedHostCleanup() {
         networkQueue.async { [weak self] in
-            guard let self, let (fingerprint, pcConfirmed) = self.trustedHostCleanup.first else { return }
+            guard let self, self.transportState.canChooseHost || self.transportState == .streaming,
+                  let (fingerprint, pcConfirmed) = self.trustedHostCleanup.first else { return }
             self.removeLocalTrust(fingerprint, endpoint: nil, confirmed: pcConfirmed, closeSession: true)
         }
     }
@@ -4120,12 +4171,13 @@ public class NetworkManager: ObservableObject {
         publishAutoReconnectAttempt(0)
     }
 
-    private func removeLocalTrust(_ fingerprint: String, endpoint: NWEndpoint?, confirmed: Bool, closeSession: Bool) {
+    private func removeLocalTrust(_ fingerprint: String, endpoint: NWEndpoint?, confirmed: Bool, closeSession: Bool,
+                                  confirmedSaved: DashboardPeer? = nil) {
         let ownsSelectedEndpoint = expectedWifiReconnectFingerprint == fingerprint ||
             connectionSelectedEndpoint.flatMap { trustedHostFingerprintStore.load(endpoint: $0) } == fingerprint
         let ownsSession = ownsTrustedHostSession(fingerprint) ||
             (ownsSelectedEndpoint && activeTransportKind == .wifi && connection != nil)
-        let ownsSavedTarget = reconnectTargetBelongsTo(endpoint: endpoint, fingerprint: fingerprint)
+        let ownsSavedTarget = confirmedSaved != nil || reconnectTargetBelongsTo(endpoint: endpoint, fingerprint: fingerprint)
         let wasPending = trustedHostCleanup[fingerprint] != nil
         let pcConfirmed = confirmed || trustedHostCleanup[fingerprint] == true
         // Record which pairing to block and retry before invalidating its lookup keys.
@@ -4134,6 +4186,9 @@ public class NetworkManager: ObservableObject {
         if let credential = trustedCredentialStore.load(fingerprint: fingerprint) {
             ClientStreamSettingsStore.saveRemoteVideo(nil, hostID: credential.hostID, defaults: streamSettingsDefaults)
         }
+        let aliases = trustedHostFingerprintStore.targets(for: fingerprint).compactMap(\.endpoint)
+        let cleanup = DashboardCleanup(pin: fingerprint, endpoints: aliases, defaults: streamSettingsDefaults,
+                                       lookup: trustedHostFingerprintStore.load(endpoint:))
         let credentialRemoved = trustedCredentialStore.delete(fingerprint: fingerprint)
         var outcome: TrustedHostForgetOutcome
         if credentialRemoved {
@@ -4147,6 +4202,7 @@ public class NetworkManager: ObservableObject {
             if trustedCredential?.fingerprint == fingerprint { trustedCredential = nil }
             if connectionSelectedCredential?.fingerprint == fingerprint { connectionSelectedCredential = nil }
             if trustedHostFingerprintStore.delete(fingerprint: fingerprint) {
+                cleanup.apply(defaults: streamSettingsDefaults)
                 trustedHostCleanup.removeValue(forKey: fingerprint)
                 saveTrustedHostCleanup()
                 outcome = pcConfirmed ? .both : .localOnly

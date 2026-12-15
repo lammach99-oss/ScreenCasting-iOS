@@ -187,7 +187,7 @@ enum DashboardTab {
     }
 
     static func reconnectTransport(host: String) -> String {
-        RemoteHostAddress.parse(host)?.isTailnet == true ? "Tailscale" : "Wi-Fi"
+        RemoteHostAddress.parse(host)?.isTailnet == true ? "VPN" : "Wi-Fi"
     }
 
     func showsReconnect(_ target: WifiReconnectTarget?, available: Bool) -> Bool {
@@ -258,6 +258,7 @@ struct PhoneConnectScreenModel {
         customNames: [String: String] = [:],
         pin: (String) -> String? = { _ in nil },
         resumeHost: String? = nil,
+        resumeFingerprint: String? = nil,
         hasReconnectTarget: Bool = false,
         presenceStates: [RemoteHostAddress: HostPresence] = [:]
     ) -> [PhonePCCard] {
@@ -276,13 +277,15 @@ struct PhoneConnectScreenModel {
         }
 
         let normalizedResume = hasReconnectTarget ? resumeHost.flatMap { RemoteHostAddress.parse($0)?.host } : nil
-        let resumePin = normalizedResume.flatMap(pin)
+        let indexedPin = normalizedResume.flatMap(pin)
+        let resumePin = resumeFingerprint ?? indexedPin
+        let resumeConflict = indexedPin != nil && indexedPin != resumePin
         let resumeRoute = normalizedResume.map(PhonePCRoute.classify(host:))
 
         let lastUsedHost: String?
         let lastUsedPin: String?
         let lastUsedRoute: PhonePCRoute?
-        if hasReconnectTarget {
+        if hasReconnectTarget && !resumeConflict {
             if let normalizedResume {
                 lastUsedHost = normalizedResume
                 lastUsedPin = resumePin
@@ -319,11 +322,11 @@ struct PhoneConnectScreenModel {
                 intent: .recent(recent),
                 seen: false,
                 isSaved: true,
-                isResume: normalizedResume == host,
+                isResume: false,
                 pin: pin(host)
             ))
         }
-        if hasReconnectTarget {
+        if hasReconnectTarget && !resumeConflict {
             if let normalizedResume {
                 if resumeRoute == route {
                     candidates.append(Candidate(
@@ -357,7 +360,7 @@ struct PhoneConnectScreenModel {
                     intent: row.intent,
                     seen: true,
                     isSaved: false,
-                    isResume: normalizedResume == host,
+                    isResume: false,
                     pin: pin(host)
                 ))
             }
@@ -374,10 +377,11 @@ struct PhoneConnectScreenModel {
 
         let merged: [PhonePCCard] = groupOrder.compactMap { key in
             guard let group = grouped[key], let fallback = group.first else { return nil }
-            let primary = group.first(where: { $0.seen && $0.isResume })
-                ?? group.first(where: { $0.seen })
-                ?? group.first(where: { $0.isResume })
-                ?? fallback
+            let online = group.first { candidate in
+                guard let address = RemoteHostAddress.parse(candidate.host) else { return false }
+                return presenceStates[address] == .online
+            }
+            let primary = group.first(where: \.seen) ?? online ?? group.first(where: \.isResume) ?? fallback
             let cardPin = group.compactMap(\.pin).first(where: { !$0.isEmpty })
             let bestAdvertised = group.first(where: { $0.seen && !($0.advertised ?? "").isEmpty })?.advertised
                 ?? primary.advertised
@@ -391,6 +395,17 @@ struct PhoneConnectScreenModel {
                 hosts.append(entry.host)
             }
             let isLastUsed = group.contains { matchesLastUsed(host: $0.host, cardPin: cardPin) }
+            let saved = group.first(where: \.isResume).flatMap {
+                DashboardPeer.endpoint($0.host, port: NetworkManager.remoteControlPort)
+            }.map { DashboardPeer(endpoint: $0, pin: resumePin) }
+            let request: DashboardForget? = {
+                guard cardPin != nil || group.contains(where: \.isSaved) else { return nil }
+                if resumeConflict, hosts.contains(normalizedResume ?? "") { return nil }
+                if let saved, indexedPin == cardPin { return DashboardForget(peer: saved, saved: saved) }
+                guard let host = hosts.first(where: { pin($0) == cardPin }),
+                      let endpoint = DashboardPeer.endpoint(host, port: NetworkManager.remoteControlPort) else { return nil }
+                return DashboardForget(peer: .init(endpoint: endpoint, pin: cardPin), saved: saved)
+            }()
             return PhonePCCard(
                 host: primary.host,
                 defaultTitle: defaultTitle,
@@ -400,9 +415,10 @@ struct PhoneConnectScreenModel {
                 customName: cardPin.flatMap { customNames[$0] },
                 route: route,
                 isLastUsed: isLastUsed,
-                usesResume: primary.isResume,
                 isSaved: group.contains(where: \.isSaved),
-                mergedHosts: hosts
+                mergedHosts: hosts,
+                savedPeer: saved,
+                forgetRequest: request
             )
         }
 
@@ -501,12 +517,10 @@ struct PadConnectScreenModel {
         pinForEndpoint: (NWEndpoint) -> String? = { _ in nil },
         savedReconnectTarget: WifiReconnectTarget? = nil,
         hasReconnectTarget: Bool = false,
-        lastWifiHostLabel: String = "",
         presenceStates: [RemoteHostAddress: HostPresence] = [:]
     ) -> [PhonePCCard] {
         struct Candidate {
             let host: String
-            let serviceName: String?
             let advertised: String?
             let intent: RemoteIntent
             let seen: Bool
@@ -518,7 +532,6 @@ struct PadConnectScreenModel {
         }
         struct ReconnectInfo {
             let host: String
-            let serviceName: String?
             let endpoint: NWEndpoint?
             let route: PhonePCRoute
             let pin: String?
@@ -527,7 +540,7 @@ struct PadConnectScreenModel {
         enum IdentityKey: Hashable {
             case pin(String)
             case host(String)
-            case service(String)
+            case service(NWEndpoint)
             case resumeFallback
         }
 
@@ -541,10 +554,9 @@ struct PadConnectScreenModel {
                     let normalized = RemoteHostAddress.parse(raw)?.host ?? raw
                     let endpoint = target.endpoint
                     let targetRoute: PhonePCRoute = normalized.isEmpty ? .lan : PhonePCRoute.classify(host: normalized)
-                    let pin = (normalized.isEmpty ? nil : pinForHost(normalized)) ?? endpoint.flatMap(pinForEndpoint)
+                    let pin = endpoint.flatMap(pinForEndpoint) ?? (normalized.isEmpty ? nil : pinForHost(normalized))
                     return ReconnectInfo(
                         host: normalized,
-                        serviceName: nil,
                         endpoint: endpoint,
                         route: targetRoute,
                         pin: pin,
@@ -555,7 +567,6 @@ struct PadConnectScreenModel {
                     let endpoint = target.endpoint
                     return ReconnectInfo(
                         host: "",
-                        serviceName: svc.isEmpty ? nil : svc,
                         endpoint: endpoint,
                         route: .lan,
                         pin: endpoint.flatMap(pinForEndpoint),
@@ -563,57 +574,26 @@ struct PadConnectScreenModel {
                     )
                 }
             }
-            let trimmedLabel = lastWifiHostLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-            let normalized = RemoteHostAddress.parse(trimmedLabel)?.host ?? ""
-            let targetRoute: PhonePCRoute = normalized.isEmpty ? .lan : PhonePCRoute.classify(host: normalized)
-            return ReconnectInfo(
-                host: normalized,
-                serviceName: normalized.isEmpty && !trimmedLabel.isEmpty ? trimmedLabel : nil,
-                endpoint: nil,
-                route: targetRoute,
-                pin: normalized.isEmpty ? nil : pinForHost(normalized),
-                advertised: trimmedLabel.isEmpty ? "Last paired PC" : (names[normalized] ?? trimmedLabel)
-            )
+            // Legacy resume is resolved by NetworkManager, never by a mutable attempt label.
+            return nil
         }()
 
         let lastUsedRoute: PhonePCRoute?
         let lastUsedHost: String?
         let lastUsedPin: String?
-        let lastUsedServiceName: String?
         if let reconnect {
             lastUsedRoute = reconnect.route
             lastUsedHost = reconnect.host.isEmpty ? nil : reconnect.host
             lastUsedPin = reconnect.pin
-            lastUsedServiceName = reconnect.serviceName?.lowercased()
         } else if let firstRecent = mode.recent(in: recentHosts).first,
                   let parsed = RemoteHostAddress.parse(firstRecent.host) {
             lastUsedRoute = PhonePCRoute.classify(host: parsed.host)
             lastUsedHost = parsed.host
             lastUsedPin = pinForHost(parsed.host)
-            lastUsedServiceName = nil
-        } else if mode == .secondDisplay {
-            let trimmed = lastWifiHostLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty {
-                lastUsedRoute = nil
-                lastUsedHost = nil
-                lastUsedPin = nil
-                lastUsedServiceName = nil
-            } else if let parsed = RemoteHostAddress.parse(trimmed) {
-                lastUsedRoute = PhonePCRoute.classify(host: parsed.host)
-                lastUsedHost = parsed.host
-                lastUsedPin = pinForHost(parsed.host)
-                lastUsedServiceName = nil
-            } else {
-                lastUsedRoute = .lan
-                lastUsedHost = nil
-                lastUsedPin = nil
-                lastUsedServiceName = trimmed.lowercased()
-            }
         } else {
             lastUsedRoute = nil
             lastUsedHost = nil
             lastUsedPin = nil
-            lastUsedServiceName = nil
         }
 
         func matchesLastUsed(_ candidate: Candidate, cardPin: String?) -> Bool {
@@ -621,9 +601,6 @@ struct PadConnectScreenModel {
             if candidate.isResume { return true }
             if let cardPin, !cardPin.isEmpty, let lastUsedPin, cardPin == lastUsedPin { return true }
             if !candidate.host.isEmpty, let lastUsedHost, candidate.host == lastUsedHost { return true }
-            if let svc = candidate.serviceName?.lowercased(), let lastUsedServiceName, svc == lastUsedServiceName {
-                return true
-            }
             return false
         }
 
@@ -639,12 +616,11 @@ struct PadConnectScreenModel {
                           PhonePCRoute.classify(host: parsed.host) == .lan else { continue }
                     candidates.append(Candidate(
                         host: parsed.host,
-                        serviceName: nil,
                         advertised: names[parsed.host],
                         intent: .manual(.init(host: parsed.host, port: mode.port)),
                         seen: false,
                         isSaved: true,
-                        isResume: reconnect?.route == .lan && reconnect?.host == parsed.host,
+                        isResume: false,
                         pin: pinForHost(parsed.host),
                         discoveredCastingHost: nil,
                         reconnectEndpoint: nil
@@ -653,7 +629,6 @@ struct PadConnectScreenModel {
                 if let reconnect, reconnect.route == .lan {
                     candidates.append(Candidate(
                         host: reconnect.host,
-                        serviceName: reconnect.serviceName,
                         advertised: reconnect.advertised,
                         intent: .manual(.init(host: reconnect.host, port: mode.port)),
                         seen: false,
@@ -667,18 +642,13 @@ struct PadConnectScreenModel {
                 for host in discoveredCasting {
                     let svc = host.name.trimmingCharacters(in: .whitespacesAndNewlines)
                     let epPin = pinForEndpoint(host.endpoint)
-                    let matchesResume = reconnect?.route == .lan && (
-                        (reconnect?.serviceName?.lowercased() == svc.lowercased() && !svc.isEmpty) ||
-                        (epPin != nil && epPin == reconnect?.pin)
-                    )
                     candidates.append(Candidate(
                         host: "",
-                        serviceName: svc.isEmpty ? nil : svc,
                         advertised: svc.isEmpty ? host.name : svc,
                         intent: .manual(.init(host: "", port: mode.port)),
                         seen: true,
                         isSaved: false,
-                        isResume: matchesResume,
+                        isResume: false,
                         pin: epPin,
                         discoveredCastingHost: host,
                         reconnectEndpoint: nil
@@ -688,12 +658,11 @@ struct PadConnectScreenModel {
                 for address in TailnetCastingDirectory.rows(recent: recentHosts, paired: pairedVPNHosts) {
                     candidates.append(Candidate(
                         host: address.host,
-                        serviceName: nil,
                         advertised: names[address.host],
                         intent: .manual(.init(host: address.host, port: mode.port)),
                         seen: false,
                         isSaved: true,
-                        isResume: reconnect?.route == .remote && reconnect?.host == address.host,
+                        isResume: false,
                         pin: pinForHost(address.host),
                         discoveredCastingHost: nil,
                         reconnectEndpoint: nil
@@ -702,7 +671,6 @@ struct PadConnectScreenModel {
                 if let reconnect, reconnect.route == .remote {
                     candidates.append(Candidate(
                         host: reconnect.host,
-                        serviceName: reconnect.serviceName,
                         advertised: reconnect.advertised,
                         intent: .manual(.init(host: reconnect.host, port: mode.port)),
                         seen: false,
@@ -720,12 +688,11 @@ struct PadConnectScreenModel {
                       PhonePCRoute.classify(host: address.host) == route else { continue }
                 candidates.append(Candidate(
                     host: address.host,
-                    serviceName: nil,
                     advertised: names[address.host],
                     intent: .recent(entry),
                     seen: false,
                     isSaved: true,
-                    isResume: reconnect?.route == route && reconnect?.host == address.host,
+                    isResume: false,
                     pin: pinForHost(address.host),
                     discoveredCastingHost: nil,
                     reconnectEndpoint: nil
@@ -736,12 +703,11 @@ struct PadConnectScreenModel {
                     guard let address = RemoteHostAddress.parse(raw), address.isTailnet else { continue }
                     candidates.append(Candidate(
                         host: address.host,
-                        serviceName: nil,
                         advertised: names[address.host],
                         intent: .manual(.init(host: address.host, port: mode.port)),
                         seen: false,
                         isSaved: true,
-                        isResume: reconnect?.route == .remote && reconnect?.host == address.host,
+                        isResume: false,
                         pin: pinForHost(address.host),
                         discoveredCastingHost: nil,
                         reconnectEndpoint: nil
@@ -751,7 +717,6 @@ struct PadConnectScreenModel {
             if let reconnect, reconnect.route == route {
                 candidates.append(Candidate(
                     host: reconnect.host,
-                    serviceName: reconnect.serviceName,
                     advertised: reconnect.advertised,
                     intent: .manual(.init(host: reconnect.host, port: mode.port)),
                     seen: false,
@@ -768,12 +733,11 @@ struct PadConnectScreenModel {
                     else { continue }
                     candidates.append(Candidate(
                         host: address.host,
-                        serviceName: nil,
                         advertised: row.displayName,
                         intent: row.intent,
                         seen: true,
                         isSaved: false,
-                        isResume: reconnect?.route == .lan && reconnect?.host == address.host,
+                        isResume: false,
                         pin: pinForHost(address.host),
                         discoveredCastingHost: nil,
                         reconnectEndpoint: nil
@@ -790,8 +754,8 @@ struct PadConnectScreenModel {
                 key = .pin(pin)
             } else if !candidate.host.isEmpty {
                 key = .host(candidate.host)
-            } else if let svc = candidate.serviceName?.lowercased(), !svc.isEmpty {
-                key = .service(svc)
+            } else if let endpoint = candidate.discoveredCastingHost?.endpoint ?? candidate.reconnectEndpoint {
+                key = .service(endpoint)
             } else {
                 key = .resumeFallback
             }
@@ -801,10 +765,11 @@ struct PadConnectScreenModel {
 
         let merged: [PhonePCCard] = groupOrder.compactMap { key in
             guard let group = grouped[key], let fallback = group.first else { return nil }
-            let primary = group.first(where: { $0.seen && $0.isResume })
-                ?? group.first(where: { $0.seen })
-                ?? group.first(where: { $0.isResume })
-                ?? fallback
+            let online = group.first { candidate in
+                guard let address = RemoteHostAddress.parse(candidate.host) else { return false }
+                return presenceStates[address] == .online
+            }
+            let primary = group.first(where: \.seen) ?? online ?? group.first(where: \.isResume) ?? fallback
             let cardPin = group.compactMap(\.pin).first(where: { !$0.isEmpty })
             let bestAdvertised = group.first(where: { $0.seen && !($0.advertised ?? "").isEmpty })?.advertised
                 ?? primary.advertised
@@ -827,7 +792,25 @@ struct PadConnectScreenModel {
             }
             let isLastUsed = group.contains { matchesLastUsed($0, cardPin: cardPin) }
             let castingHost = primary.discoveredCastingHost ?? group.compactMap(\.discoveredCastingHost).first
-            let reconnectEp = primary.reconnectEndpoint ?? group.compactMap(\.reconnectEndpoint).first
+            let reconnectEp = group.compactMap(\.reconnectEndpoint).first
+            let saved = reconnectEp.map { DashboardPeer(endpoint: $0, pin: pinForEndpoint($0)) }
+            let request: DashboardForget? = {
+                guard cardPin != nil || group.contains(where: \.isSaved),
+                      let endpoint = reconnectEp ?? castingHost?.endpoint
+                        ?? DashboardPeer.endpoint(cardHost, port: mode.port) else { return nil }
+                let exact = pinForEndpoint(endpoint)
+                if let exact, exact != cardPin { return nil }
+                if let host = WifiReconnectTargetPolicy.target(from: endpoint)?.host,
+                   let other = DashboardPeer.endpoint(host, port: mode.remoteControlMode ? 27015 : NetworkManager.remoteControlPort) {
+                    let alternate = pinForEndpoint(other)
+                    if let alternate, alternate != cardPin { return nil }
+                    if exact == nil, let alternate {
+                        return DashboardForget(peer: .init(endpoint: other, pin: alternate), saved: saved, alternate: endpoint)
+                    }
+                    return DashboardForget(peer: .init(endpoint: endpoint, pin: cardPin), saved: saved, alternate: other)
+                }
+                return DashboardForget(peer: .init(endpoint: endpoint, pin: cardPin), saved: saved)
+            }()
             return PhonePCCard(
                 host: cardHost,
                 defaultTitle: defaultTitle,
@@ -837,12 +820,12 @@ struct PadConnectScreenModel {
                 customName: cardPin.flatMap { customNames[$0] },
                 route: route,
                 isLastUsed: isLastUsed,
-                usesResume: primary.isResume,
                 isSaved: group.contains(where: \.isSaved),
                 mergedHosts: hosts,
                 discoveredCastingHost: castingHost,
-                reconnectEndpoint: reconnectEp,
-                mode: mode
+                savedPeer: saved,
+                mode: mode,
+                forgetRequest: request
             )
         }
 
@@ -853,9 +836,10 @@ struct PadConnectScreenModel {
 enum PhonePCPreferences {
     static let selectedTabKey = "ScreenCasting.phone.selectedConnectTab.v1"
 
+    static let namesKey = "ScreenCasting.phone.pcNames"
     static var names: [String: String] {
-        get { UserDefaults.standard.dictionary(forKey: "ScreenCasting.phone.pcNames") as? [String: String] ?? [:] }
-        set { UserDefaults.standard.set(newValue, forKey: "ScreenCasting.phone.pcNames") }
+        get { UserDefaults.standard.dictionary(forKey: namesKey) as? [String: String] ?? [:] }
+        set { UserDefaults.standard.set(newValue, forKey: namesKey) }
     }
 
     // Read only the display address. NetworkManager owns resume admission and credentials.
@@ -870,6 +854,15 @@ enum PhonePCPreferences {
 
     static func saveTab(_ tab: PhoneConnectTab, defaults: UserDefaults = .standard) {
         defaults.set(tab.rawValue, forKey: selectedTabKey)
+    }
+}
+
+extension ConnectionState {
+    var canChooseHost: Bool {
+        switch self {
+        case .idle, .disconnected: return true
+        default: return false
+        }
     }
 }
 
@@ -889,6 +882,10 @@ enum PhonePCRoute: String, Equatable, Hashable, CaseIterable {
         case .lan: return "wifi"
         case .remote: return "globe"
         }
+    }
+
+    func requiresConfirmation(from origin: Self) -> Bool {
+        origin == .remote && self == .lan
     }
 
     var displayDescription: String {
@@ -1116,6 +1113,110 @@ struct PhonePCNameStore {
     }
 }
 
+/// Dashboard rows may merge aliases. Only an endpoint snapshot can authorize an action.
+struct DashboardPeer: Equatable {
+    let endpoint: NWEndpoint
+    let pin: String?
+
+    static func endpoint(_ host: String, port: UInt16) -> NWEndpoint? {
+        guard let address = RemoteHostAddress.parse(host) else { return nil }
+        return WifiReconnectTarget.hostPort(host: address.host, port: port).endpoint
+    }
+}
+
+struct DashboardForget {
+    let peer: DashboardPeer
+    var saved: DashboardPeer?
+    var alternate: NWEndpoint?
+
+    func matches(saved current: DashboardPeer?, pin: (NWEndpoint) -> String?) -> Bool {
+        guard pin(peer.endpoint) == peer.pin else { return false }
+        if let saved {
+            guard saved == current, saved.pin == peer.pin || (saved.pin == nil && alternate == saved.endpoint)
+            else { return false }
+            if let indexed = pin(saved.endpoint), indexed != saved.pin { return false }
+        }
+        if let current, current.endpoint == peer.endpoint, current.pin != peer.pin { return false }
+        if let alternate, let other = pin(alternate), other != peer.pin { return false }
+        return true
+    }
+}
+
+/// Capture aliases before the endpoint index is invalidated. Apply only after deletion succeeds.
+struct DashboardCleanup {
+    let pin: String?
+    private let entries: [RecentRemoteHost]
+    private let hosts: Set<String>
+
+    init(pin: String?, endpoints: [NWEndpoint], defaults: UserDefaults, lookup: (NWEndpoint) -> String?) {
+        self.pin = pin
+        let targets = endpoints.compactMap(WifiReconnectTargetPolicy.target(from:))
+        let aliases = Set(targets.compactMap(\.host))
+        entries = RecentRemoteHostStore.load(defaults: defaults).filter { entry in
+            guard let endpoint = DashboardPeer.endpoint(entry.host, port: entry.port) else { return false }
+            if let current = lookup(endpoint) { return current == pin }
+            if pin != nil { return aliases.contains(entry.host) }
+            return endpoints.contains(endpoint)
+        }
+        hosts = aliases.filter { host in
+            guard let remote = DashboardPeer.endpoint(host, port: NetworkManager.remoteControlPort) else { return false }
+            if let current = lookup(remote) { return current == pin }
+            return pin != nil || endpoints.contains(remote)
+        }
+    }
+
+    func apply(defaults: UserDefaults) {
+        if let pin { PhonePCNameStore(defaults: defaults).forget(pin: pin) }
+        for entry in entries {
+            RecentRemoteHostStore.remove(host: entry.host, remoteControl: entry.remoteControl, defaults: defaults)
+        }
+        let key = PhonePCPreferences.namesKey
+        if var names = defaults.dictionary(forKey: key) as? [String: String] {
+            for host in hosts { names.removeValue(forKey: host) }
+            defaults.set(names, forKey: key)
+        }
+    }
+}
+
+protocol DashboardNetwork {
+    func reconnectLastPC(ifCurrent peer: DashboardPeer)
+    func connect(to endpoint: NWEndpoint)
+    func connect(to host: String, port: UInt16)
+    func connect(remote intent: RemoteIntent)
+    func chooseRemoteTarget(_ intent: RemoteIntent?, ifCurrent peer: DashboardPeer?)
+    func forgetTrustedHost(_ request: DashboardForget)
+}
+
+extension NetworkManager: DashboardNetwork {}
+
+enum DashboardDial {
+    case resume(DashboardPeer)
+    case remote(RemoteIntent)
+    case casting(DiscoveredHost)
+    case host(String)
+
+    static func available(_ intent: RemoteIntent, rows: [DiscoveryManager.RemoteRow]) -> Bool {
+        guard case .discovered(_, let target) = intent else { return true }
+        guard let target, let link = target.discoveryLink, link.isLive else { return false }
+        return rows.contains {
+            $0.target.discoveryLink === link && $0.target.host == target.host && $0.target.port == target.port
+        }
+    }
+
+    func dispatch(using network: DashboardNetwork, picker: Bool = false) {
+        switch self {
+        case .resume(let peer):
+            if picker { network.chooseRemoteTarget(nil, ifCurrent: peer) }
+            else { network.reconnectLastPC(ifCurrent: peer) }
+        case .remote(let intent):
+            if picker { network.chooseRemoteTarget(intent, ifCurrent: nil) }
+            else { network.connect(remote: intent) }
+        case .casting(let live): network.connect(to: live.endpoint)
+        case .host(let host): network.connect(to: host, port: 27015)
+        }
+    }
+}
+
 struct PhonePCCard: Identifiable {
     let host: String
     /// The advertised or address-derived name, shown when the user has not named the PC.
@@ -1127,26 +1228,46 @@ struct PhonePCCard: Identifiable {
     var customName: String? = nil
     var route: PhonePCRoute = .lan
     var isLastUsed: Bool = false
-    var usesResume: Bool = false
+    var usesResume: Bool { savedPeer != nil }
     var isSaved: Bool = false
     /// All host addresses merged into this card within its tab (primary `host` first).
     var mergedHosts: [String] = []
     /// Live Bonjour casting host when the card targets a discovered Second display PC.
     var discoveredCastingHost: DiscoveredHost? = nil
-    /// Saved Bonjour service endpoint when a casting reconnect target has no IP/DNS host string.
-    var reconnectEndpoint: NWEndpoint? = nil
+    /// The saved route has its own pin, independent of the address supplying the display name.
+    var savedPeer: DashboardPeer? = nil
     /// Mode that produced this card (`.remoteControl` on iPhone; either mode on iPad).
     var mode: DashboardTab = .remoteControl
     var id: String {
         if !host.isEmpty { return host }
         if let discoveredCastingHost { return "\(route.rawValue)|service|\(discoveredCastingHost.id)" }
-        if let reconnectEndpoint { return "\(route.rawValue)|endpoint|\(String(describing: reconnectEndpoint))" }
+        if let reconnectEndpoint = savedPeer?.endpoint { return "\(route.rawValue)|endpoint|\(String(describing: reconnectEndpoint))" }
         return "\(route.rawValue)|resume"
     }
     var title: String { customName ?? defaultTitle }
     var primaryActionTitle: String { mode.primaryActionTitle }
     var canRename: Bool { pin != nil }
-    var canForget: Bool { isSaved || usesResume || pin != nil }
+    var forgetRequest: DashboardForget?
+    var canForget: Bool { forgetRequest != nil }
+
+    func dial(explicitLive: Bool = false, rows: [DiscoveryManager.RemoteRow] = [],
+              casting: [DiscoveredHost] = []) -> DashboardDial? {
+        if let savedPeer, !explicitLive { return .resume(savedPeer) }
+        if explicitLive && !seen { return nil }
+        if let live = discoveredCastingHost {
+            guard casting.contains(where: { $0.id == live.id && $0.endpoint == live.endpoint }) else { return nil }
+            return .casting(live)
+        }
+        guard !host.isEmpty else { return nil }
+        if mode == .secondDisplay { return .host(host) }
+        guard DashboardDial.available(intent, rows: rows) else { return nil }
+        return .remote(intent)
+    }
+
+    func forget(using network: DashboardNetwork) {
+        guard let request = forgetRequest else { return }
+        network.forgetTrustedHost(request)
+    }
     var subtitle: PhonePCCardSubtitle {
         if isLastUsed { return .lastUsed }
         if seen { return .foundOnNetwork }
@@ -1167,7 +1288,10 @@ struct PhonePCCard: Identifiable {
 
     func presence(in states: [RemoteHostAddress: HostPresence]) -> HostPresence {
         if seen { return .online }
-        return RemoteHostAddress.parse(host).flatMap { states[$0] } ?? .checking
+        let addresses = (mergedHosts.isEmpty ? [host] : mergedHosts).compactMap(RemoteHostAddress.parse)
+        if addresses.isEmpty { return .offline }
+        if addresses.contains(where: { states[$0] == .online }) { return .online }
+        return addresses.allSatisfy { states[$0] == .offline } ? .offline : .checking
     }
 
     /// Orders cards within a single tab: last-used PC first, then online, checking, and offline.
@@ -1268,7 +1392,13 @@ enum PhoneStatusBadge: Equatable {
 
 /// The connect screen's single status line: plain words, one tone, at most one action.
 public struct ConnectScreenStatus: Equatable {
-    public static func connectionRecommendation(_ state: ConnectionSwitchState) -> String { state.recommendationText }
+    public static func connectionRecommendation(_ state: ConnectionSwitchState) -> String {
+        if let snapshot = state.snapshot, !state.needsRefresh,
+           snapshot.usb != .detectedUnverified, snapshot.recommended == .wifi {
+            return "Wi-Fi or VPN recommended"
+        }
+        return state.recommendationText
+    }
     public enum Tone: Equatable { case neutral, busy, warning, danger, ready }
     static let hostEndedMessage = "The PC user ended the session."
     public enum Action: Equatable { case none, cancel, stop, retry, restartUSB, connect }
@@ -1323,7 +1453,7 @@ public struct ConnectScreenStatus: Equatable {
             if reconnecting { return Self(text: reconnectText, detail: detail, tone: .warning, action: .stop) }
             if reason.isEmpty { return nil }
             if usb { return Self(text: "The USB-C connection ended.", detail: detail, tone: .danger, action: .restartUSB) }
-            let failureDetail = tailnetTarget ? reason + " Check that Tailscale is connected on this iPad and on the PC." : reason
+            let failureDetail = tailnetTarget ? reason + " Check that the VPN is connected on this iPad and on the PC." : reason
             return Self(text: "Couldn't connect to \(pc).", detail: failureDetail, tone: .danger, action: canRetry ? .retry : .none)
         }
     }

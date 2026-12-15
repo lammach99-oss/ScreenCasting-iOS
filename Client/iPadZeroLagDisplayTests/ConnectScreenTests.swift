@@ -190,13 +190,13 @@ final class ConnectScreenTests: XCTestCase {
         state.begin(generation: 1)
         _ = state.advertise(flags: ConnectionControlProtocol.advertisementFlag, authenticated: true, generation: 1)
         XCTAssertTrue(state.receive(try ConnectionSwitchStateTests.snapshot(allowed: false), generation: 1, now: 0))
-        XCTAssertEqual(DashboardTab.secondDisplay.usbRecommendation(state), "Wi-Fi/Tailscale recommended")
+        XCTAssertEqual(DashboardTab.secondDisplay.usbRecommendation(state), "Wi-Fi or VPN recommended")
         XCTAssertNil(DashboardTab.remoteControl.usbRecommendation(state))
     }
 
     func testReconnectTransportClassifiesTailnetIPv4IPv6AndDNS() {
         for host in ["100.64.0.0", "100.127.255.255", "Desk.Office.TS.NET.", "fd7a:115c:a1e0::1"] {
-            XCTAssertEqual(DashboardTab.reconnectTransport(host: host), "Tailscale", host)
+            XCTAssertEqual(DashboardTab.reconnectTransport(host: host), "VPN", host)
         }
         for host in ["100.63.255.255", "100.128.0.0", "192.168.1.1", "pc", "pc.local",
                      "ts.net", "pc.ts.net.example", "2001:db8::1", ""] {
@@ -362,16 +362,16 @@ final class ConnectScreenTests: XCTestCase {
         XCTAssertEqual(status(.streaming, pc: nil).text, "Connected to your PC")
     }
 
-    func testTailnetFailureAppendsTailscaleHintToReason() {
+    func testVPNFailureAppendsNeutralHintToReason() {
         let s = ConnectScreenStatus.make(state: .disconnected(reason: "Host unreachable"), pcName: "office-pc",
                                          discoveredCount: 0, reconnectAttempt: 0, tailnetTarget: true)
         XCTAssertEqual(s, ConnectScreenStatus(text: "Couldn't connect to office-pc.",
-                                             detail: "Host unreachable Check that Tailscale is connected on this iPad and on the PC.",
+                                             detail: "Host unreachable Check that the VPN is connected on this iPad and on the PC.",
                                              tone: .danger, action: .retry))
         let noRetry = ConnectScreenStatus.make(state: .disconnected(reason: "Connection reset"), pcName: "100.64.0.10",
                                                discoveredCount: 0, reconnectAttempt: 0, canRetry: false, tailnetTarget: true)
         XCTAssertEqual(noRetry, ConnectScreenStatus(text: "Couldn't connect to 100.64.0.10.",
-                                                   detail: "Connection reset Check that Tailscale is connected on this iPad and on the PC.",
+                                                   detail: "Connection reset Check that the VPN is connected on this iPad and on the PC.",
                                                    tone: .danger, action: .none))
     }
 
@@ -619,9 +619,9 @@ final class PhonePCNameStoreTests: XCTestCase {
     }
 }
 
-final class PhoneConnectTabsTests: XCTestCase {
+class DashboardFixtureTests: XCTestCase {
     private var suite = ""
-    private var defaults: UserDefaults!
+    fileprivate var defaults: UserDefaults!
 
     override func setUp() {
         super.setUp()
@@ -635,26 +635,36 @@ final class PhoneConnectTabsTests: XCTestCase {
         super.tearDown()
     }
 
-    private func syntheticVPNHost(_ lastOctet: Int) -> String {
+    fileprivate func syntheticVPNHost(_ lastOctet: Int) -> String {
         [100, 64, 0, lastOctet].map(String.init).joined(separator: ".")
     }
 
-    private func syntheticVPNIPv6Host(_ suffix: String) -> String {
+    fileprivate func syntheticVPNIPv6Host(_ suffix: String) -> String {
         ["fd7a", "115c", "a1e0", "", suffix].joined(separator: ":")
     }
 
-    private func syntheticLANHost(_ lastOctet: Int) -> String {
+    fileprivate func syntheticLANHost(_ lastOctet: Int) -> String {
         [192, 168, 1, lastOctet].map(String.init).joined(separator: ".")
+    }
+}
+
+final class PhoneConnectTabsTests: DashboardFixtureTests {
+    func testBusyTabsAndRemoteManualRouteConfirmation() {
+        XCTAssertFalse(ConnectionState.connecting.canChooseHost)
+        XCTAssertFalse(ConnectionState.awaitingPIN.canChooseHost)
+        XCTAssertTrue(ConnectionState.idle.canChooseHost)
+        XCTAssertTrue(PhonePCRoute.lan.requiresConfirmation(from: .remote))
+        XCTAssertFalse(PhonePCRoute.remote.requiresConfirmation(from: .remote))
+        XCTAssertFalse(PhonePCRoute.lan.requiresConfirmation(from: .lan))
     }
 
     func testRouteClassificationSeparatesLANAndRemoteAddresses() {
-        let lanName = "work-pc.local"
+        let lanName = UUID().uuidString.lowercased()
         let lanHost = syntheticLANHost(12)
         let vpnHost = syntheticVPNHost(12)
         let vpnV6Host = syntheticVPNIPv6Host("1")
 
         XCTAssertEqual(PhonePCRoute.classify(host: lanName), .lan)
-        XCTAssertEqual(PhonePCRoute.classify(host: "desk-pc"), .lan)
         XCTAssertEqual(PhonePCRoute.classify(host: lanHost), .lan)
         XCTAssertEqual(PhonePCRoute.classify(host: vpnHost), .remote)
         XCTAssertEqual(PhonePCRoute.classify(host: vpnV6Host), .remote)
@@ -676,11 +686,11 @@ final class PhoneConnectTabsTests: XCTestCase {
     }
 
     func testPerTabDeduplicationAndResumeCardMerging() throws {
-        let lanOld = "work-old.local"
-        let lanLive = "work-pc.local"
+        let lanOld = syntheticLANHost(72)
+        let lanLive = syntheticLANHost(71)
         let vpnRoute = syntheticVPNHost(20)
-        let deskOld = "desk-old.local"
-        let deskCurrent = "desk-pc.local"
+        let deskOld = syntheticLANHost(73)
+        let deskCurrent = syntheticLANHost(74)
         let pinWork = "AA:11"
         let pinDesk = "BB:22"
         let pins: [String: String] = [
@@ -700,9 +710,9 @@ final class PhoneConnectTabsTests: XCTestCase {
         ]
         let model = try XCTUnwrap(PhoneConnectScreenModel(capabilities: .resolve(.phone), history: history))
         let discovered = [
-            DiscoveryManager.RemoteRow(displayName: "Work-PC", target: .init(host: lanLive, port: 27020)),
-            DiscoveryManager.RemoteRow(displayName: "Guest-A", target: .init(host: "guest-a.local", port: 27020)),
-            DiscoveryManager.RemoteRow(displayName: "Guest-B", target: .init(host: "guest-b.local", port: 27020)),
+            DiscoveryManager.RemoteRow(displayName: String(101), target: .init(host: lanLive, port: 27020)),
+            DiscoveryManager.RemoteRow(displayName: String(102), target: .init(host: syntheticLANHost(75), port: 27020)),
+            DiscoveryManager.RemoteRow(displayName: String(103), target: .init(host: syntheticLANHost(76), port: 27020)),
         ]
 
         // LAN tab: Work PC dedupes lanOld + lanLive into 1 card (prefers live Bonjour),
@@ -730,7 +740,7 @@ final class PhoneConnectTabsTests: XCTestCase {
         let workLanCard = try XCTUnwrap(lanCards.first(where: { $0.pin == pinWork }))
         XCTAssertEqual(workLanCard.host, lanLive)
         XCTAssertEqual(workLanCard.title, "Studio PC")
-        XCTAssertEqual(workLanCard.defaultTitle, "Work-PC")
+        XCTAssertEqual(workLanCard.defaultTitle, String(101))
         XCTAssertTrue(workLanCard.seen)
         XCTAssertTrue(workLanCard.isSaved)
         XCTAssertFalse(workLanCard.usesResume)
@@ -774,11 +784,11 @@ final class PhoneConnectTabsTests: XCTestCase {
     }
 
     func testTabOrderingPlacesLastUsedFirstThenByPresence() throws {
-        let lastOffline = "pc-last.local"
-        let savedChecking = "pc-checking.local"
-        let savedOnline = "pc-online.local"
-        let discoveredOnline = "pc-found.local"
-        let savedOffline = "pc-offline.local"
+        let lastOffline = syntheticLANHost(77)
+        let savedChecking = syntheticLANHost(78)
+        let savedOnline = syntheticLANHost(79)
+        let discoveredOnline = syntheticLANHost(80)
+        let savedOffline = syntheticLANHost(81)
 
         let history = [
             RecentRemoteHost(host: savedOffline, remoteControl: true, lastUsed: Date()),
@@ -788,7 +798,7 @@ final class PhoneConnectTabsTests: XCTestCase {
         ]
         let model = try XCTUnwrap(PhoneConnectScreenModel(capabilities: .resolve(.phone), history: history))
         let discovered = [
-            DiscoveryManager.RemoteRow(displayName: "Found PC", target: .init(host: discoveredOnline, port: 27020)),
+            DiscoveryManager.RemoteRow(displayName: String(105), target: .init(host: discoveredOnline, port: 27020)),
         ]
         let states: [RemoteHostAddress: HostPresence] = [
             try XCTUnwrap(RemoteHostAddress.parse(lastOffline)): .offline,
@@ -841,13 +851,13 @@ final class PhoneConnectTabsTests: XCTestCase {
         // VoiceOver summary and Connect button label combine PC name, status, secondary badge, and Connect.
         let model = try XCTUnwrap(PhoneConnectScreenModel(
             capabilities: .resolve(.phone),
-            history: [RecentRemoteHost(host: "work-pc.local", remoteControl: true, lastUsed: Date())]
+            history: [RecentRemoteHost(host: syntheticLANHost(71), remoteControl: true, lastUsed: Date())]
         ))
         let card = try XCTUnwrap(model.tabCards(
             for: .lan,
             discovered: [],
-            names: ["work-pc.local": "Work PC"],
-            resumeHost: "work-pc.local",
+            names: [syntheticLANHost(71): "Work PC"],
+            resumeHost: syntheticLANHost(71),
             hasReconnectTarget: true
         ).first)
         XCTAssertEqual(card.accessibilitySummary(status: .online), "Work PC, Online, Last used")
@@ -892,28 +902,202 @@ final class PhoneConnectTabsTests: XCTestCase {
     }
 }
 
-final class PadConnectDashboardTests: XCTestCase {
-    private var suite = ""
-    private var defaults: UserDefaults!
+private final class DashboardSpy: DashboardNetwork {
+    var forgotten: [DashboardForget] = []
+    var resumed: [DashboardPeer] = []
+    var remote: [RemoteIntent] = []
+    var picked: [RemoteIntent?] = []
+    var services: [NWEndpoint] = []
+    var casts: [String] = []
+    func reconnectLastPC(ifCurrent peer: DashboardPeer) { resumed.append(peer) }
+    func connect(to endpoint: NWEndpoint) { services.append(endpoint) }
+    func connect(to host: String, port: UInt16) {
+        XCTAssertEqual(port, 27015)
+        casts.append(host)
+    }
+    func connect(remote intent: RemoteIntent) { remote.append(intent) }
+    func chooseRemoteTarget(_ intent: RemoteIntent?, ifCurrent peer: DashboardPeer?) { picked.append(intent) }
+    func forgetTrustedHost(_ request: DashboardForget) { forgotten.append(request) }
+}
 
-    override func setUp() {
-        super.setUp()
-        suite = "PadConnectDashboardTests.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suite)
+final class PadConnectDashboardTests: DashboardFixtureTests {
+    private func service(_ domainID: Int) -> WifiReconnectTarget {
+        .service(name: String(42), type: DashboardTab.secondDisplay.serviceType, domain: String(domainID))
     }
 
-    override func tearDown() {
-        defaults.removePersistentDomain(forName: suite)
-        defaults = nil
-        super.tearDown()
+    func testSavedServiceWithoutLiveRowHasDefinedStatus() throws {
+        let card = try XCTUnwrap(PadConnectScreenModel(mode: .secondDisplay, history: []).tabCards(
+            for: .lan, savedReconnectTarget: service(1), hasReconnectTarget: true).first)
+        XCTAssertEqual(card.presence(in: [:]), .offline)
     }
 
-    private func syntheticVPNHost(_ lastOctet: Int) -> String {
-        [100, 64, 0, lastOctet].map(String.init).joined(separator: ".")
+    func testCastMergedResumeAndExplicitLiveStayDistinct() throws {
+        let saved = service(1)
+        let endpoint = try XCTUnwrap(saved.endpoint)
+        let live = DiscoveredHost(name: String(42), endpoint: endpoint)
+        let card = try XCTUnwrap(PadConnectScreenModel(mode: .secondDisplay, history: []).tabCards(
+            for: .lan, discoveredCasting: [live], pinForEndpoint: { _ in "A" },
+            savedReconnectTarget: saved, hasReconnectTarget: true).first)
+        let spy = DashboardSpy()
+        card.dial(casting: [live])?.dispatch(using: spy)
+        XCTAssertEqual(spy.resumed, [.init(endpoint: endpoint, pin: "A")])
+        XCTAssertTrue(spy.services.isEmpty)
+        card.dial(explicitLive: true, casting: [live])?.dispatch(using: spy)
+        XCTAssertEqual(spy.services, [endpoint])
+        XCTAssertNil(card.dial(explicitLive: true, casting: []))
     }
 
-    private func syntheticLANHost(_ lastOctet: Int) -> String {
-        [192, 168, 1, lastOctet].map(String.init).joined(separator: ".")
+    func testPhoneConflictingRecordedPinCannotResumeOrForgetReplacement() throws {
+        let host = syntheticLANHost(58)
+        let phone = try XCTUnwrap(PhoneConnectScreenModel(capabilities: .init(family: .phone), history: []))
+        let row = DiscoveryManager.RemoteRow(displayName: String(58), target: .init(host: host, port: 27020))
+        let cards = phone.tabCards(for: .lan, discovered: [row], names: [:], pin: { _ in "B" },
+            resumeHost: host, resumeFingerprint: "A", hasReconnectTarget: true)
+        XCTAssertEqual(cards.count, 1)
+        let card = try XCTUnwrap(cards.first)
+        XCTAssertFalse(card.usesResume)
+        XCTAssertFalse(card.canForget)
+        let spy = DashboardSpy()
+        card.forget(using: spy)
+        XCTAssertTrue(spy.forgotten.isEmpty)
+    }
+
+    func testPadExplicitLiveAtSavedAddressRejectsReplacementLink() throws {
+        let host = syntheticLANHost(59)
+        let saved = WifiReconnectTarget.hostPort(host: host, port: 27020)
+        let endpoint = try XCTUnwrap(saved.endpoint)
+        let link = RemoteDiscoveryLink(.init(endpoint: endpoint))
+        var target = RemoteIntent.Target(host: host, port: 27020)
+        target.discoveryLink = link
+        let row = DiscoveryManager.RemoteRow(displayName: String(59), target: target)
+        target.discoveryLink = RemoteDiscoveryLink(.init(endpoint: endpoint))
+        let replacement = DiscoveryManager.RemoteRow(displayName: row.displayName, target: target)
+        let card = try XCTUnwrap(PadConnectScreenModel(mode: .remoteControl, history: []).tabCards(
+            for: .lan, discoveredRemote: [row], pinForHost: { _ in "A" }, pinForEndpoint: { _ in "A" },
+            savedReconnectTarget: saved, hasReconnectTarget: true).first)
+        XCTAssertNil(card.dial(explicitLive: true, rows: [replacement]))
+        let spy = DashboardSpy()
+        card.dial(explicitLive: true, rows: [replacement, row])?.dispatch(using: spy)
+        XCTAssertTrue(spy.resumed.isEmpty)
+        guard case .discovered(_, let selected) = try XCTUnwrap(spy.remote.first) else { return XCTFail() }
+        XCTAssertTrue(selected?.discoveryLink === link)
+    }
+
+    func testRemoteLiveLinkAndSavedAliasDispatchOnBothDevices() throws {
+        let host = syntheticLANHost(60)
+        let alias = syntheticLANHost(61)
+        let saved = WifiReconnectTarget.hostPort(host: host, port: 27020)
+        let endpoint = try XCTUnwrap(saved.endpoint)
+        let link = RemoteDiscoveryLink(.init(endpoint: endpoint))
+        var target = RemoteIntent.Target(host: alias, port: 27020)
+        target.discoveryLink = link
+        let row = DiscoveryManager.RemoteRow(displayName: String(61), target: target)
+        target.discoveryLink = RemoteDiscoveryLink(.init(endpoint: endpoint))
+        let replacement = DiscoveryManager.RemoteRow(displayName: row.displayName, target: target)
+        let phone = try XCTUnwrap(PhoneConnectScreenModel(capabilities: .init(family: .phone), history: []))
+        let phoneCard = try XCTUnwrap(phone.tabCards(for: .lan, discovered: [row], names: [:],
+            pin: { _ in "A" }, resumeHost: host, hasReconnectTarget: true).first)
+        let padCard = try XCTUnwrap(PadConnectScreenModel(mode: .remoteControl, history: []).tabCards(
+            for: .lan, discoveredRemote: [row], pinForHost: { _ in "A" }, pinForEndpoint: { _ in "A" },
+            savedReconnectTarget: saved, hasReconnectTarget: true).first)
+        for card in [phoneCard, padCard] {
+            let spy = DashboardSpy()
+            card.dial(rows: [row])?.dispatch(using: spy)
+            XCTAssertEqual(spy.resumed, [.init(endpoint: endpoint, pin: "A")])
+            card.forget(using: spy)
+            XCTAssertEqual(spy.forgotten.map(\.peer), spy.resumed)
+            XCTAssertNil(card.dial(explicitLive: true, rows: [replacement]))
+            let action = try XCTUnwrap(card.dial(explicitLive: true, rows: [replacement, row]))
+            action.dispatch(using: spy)
+            action.dispatch(using: spy, picker: true)
+            XCTAssertEqual(spy.remote.count, 1)
+            XCTAssertEqual(spy.picked.count, 1)
+            for intent in spy.remote + spy.picked.compactMap({ $0 }) {
+                guard case .discovered(_, let resolved) = intent else { return XCTFail() }
+                XCTAssertTrue(resolved?.discoveryLink === link)
+                XCTAssertEqual(resolved?.host, alias)
+            }
+        }
+        link.invalidate()
+        XCTAssertNil(padCard.dial(explicitLive: true, rows: [row]))
+    }
+
+    func testReachableAliasWinsBothOrdersOnPhoneAndPad() throws {
+        let first = syntheticLANHost(62)
+        let other = syntheticLANHost(63)
+        let states: [RemoteHostAddress: HostPresence] = [
+            try XCTUnwrap(RemoteHostAddress.parse(first)): .offline,
+            try XCTUnwrap(RemoteHostAddress.parse(other)): .online
+        ]
+        for order in [[first, other], [other, first]] {
+            let history = order.flatMap { host in
+                [true, false].map { RecentRemoteHost(host: host, remoteControl: $0, lastUsed: Date()) }
+            }
+            let phone = try XCTUnwrap(PhoneConnectScreenModel(capabilities: .init(family: .phone), history: history))
+            let cards = phone.tabCards(for: .lan, discovered: [], names: [:], pin: { _ in "A" }, presenceStates: states)
+                + PadConnectScreenModel(mode: .secondDisplay, history: history).tabCards(
+                    for: .lan, pinForHost: { _ in "A" }, presenceStates: states)
+                + PadConnectScreenModel(mode: .remoteControl, history: history).tabCards(
+                    for: .lan, pinForHost: { _ in "A" }, presenceStates: states)
+            let spy = DashboardSpy()
+            for card in cards {
+                XCTAssertEqual(card.presence(in: states), .online)
+                card.dial()?.dispatch(using: spy)
+            }
+            XCTAssertEqual(spy.casts, [other])
+            XCTAssertEqual(spy.remote.count, 2)
+            for intent in spy.remote { XCTAssertEqual(phone.preview(intent)?.destination, other) }
+        }
+    }
+
+    func testForgetSameNameDifferentDomainNeverTargetsSavedPC() throws {
+        let saved = service(1)
+        let first = try XCTUnwrap(saved.endpoint)
+        let second = try XCTUnwrap(service(2).endpoint)
+        let live = DiscoveredHost(name: String(42), endpoint: second)
+        let cards = PadConnectScreenModel(mode: .secondDisplay, history: []).tabCards(
+            for: .lan, discoveredCasting: [live], pinForEndpoint: { $0 == first ? "A" : "B" },
+            savedReconnectTarget: saved, hasReconnectTarget: true)
+        let other = try XCTUnwrap(cards.first { $0.seen })
+        XCTAssertFalse(other.usesResume)
+        XCTAssertFalse(other.isLastUsed)
+        let spy = DashboardSpy()
+        other.forget(using: spy)
+        let last = try XCTUnwrap(cards.first { !$0.seen })
+        last.forget(using: spy)
+        let peer = DashboardPeer(endpoint: first, pin: "A")
+        XCTAssertEqual(spy.forgotten.map(\.peer), [DashboardPeer(endpoint: second, pin: "B"), peer])
+        let request = try XCTUnwrap(spy.forgotten.last)
+        XCTAssertTrue(request.matches(saved: peer, pin: { _ in "A" }))
+        XCTAssertFalse(request.matches(saved: nil, pin: { _ in "A" }))
+        XCTAssertFalse(request.matches(saved: peer, pin: { _ in "B" }))
+        XCTAssertFalse(request.matches(saved: .init(endpoint: second, pin: "A"), pin: { _ in "A" }))
+    }
+
+    func testForgetCastUsesSupplyingPortAndCleansBothHistories() throws {
+        let host = syntheticVPNHost(61)
+        let remote = try XCTUnwrap(WifiReconnectTarget.hostPort(host: host, port: 27020).endpoint)
+        let cast = try XCTUnwrap(WifiReconnectTarget.hostPort(host: host, port: 27015).endpoint)
+        for mode in [true, false] {
+            RecentRemoteHostStore.record(host: host, remoteControl: mode, defaults: defaults)
+        }
+        let history = RecentRemoteHostStore.load(defaults: defaults)
+        let model = PadConnectScreenModel(mode: .secondDisplay, history: history)
+        let card = try XCTUnwrap(model.tabCards(for: .remote, pinForHost: { _ in "A" },
+            pinForEndpoint: { $0 == remote ? "A" : nil }).first)
+        let spy = DashboardSpy()
+        card.forget(using: spy)
+        XCTAssertEqual(spy.forgotten.map(\.peer), [DashboardPeer(endpoint: remote, pin: "A")])
+        let request = try XCTUnwrap(spy.forgotten.first)
+        XCTAssertFalse(request.matches(saved: nil, pin: { $0 == cast ? "B" : "A" }))
+        let names = PhonePCNameStore(defaults: defaults)
+        names.rename(pin: "A", to: String(61))
+        let cleanup = DashboardCleanup(pin: "A", endpoints: [remote], defaults: defaults,
+                                       lookup: { $0 == remote ? "A" : nil })
+        XCTAssertEqual(RecentRemoteHostStore.load(defaults: defaults).count, 2)
+        cleanup.apply(defaults: defaults)
+        XCTAssertTrue(RecentRemoteHostStore.load(defaults: defaults).isEmpty)
+        XCTAssertNil(names.name(pin: "A"))
     }
 
     func testPadRouteSplitAndRoutePreferencePersistence() throws {
@@ -978,22 +1162,22 @@ final class PadConnectDashboardTests: XCTestCase {
         let pinStudio = "AA:11"
 
         let studioService = WifiReconnectTarget.service(
-            name: "Studio-PC",
-            type: "_screencasting._tcp",
-            domain: "local."
+            name: String(104),
+            type: DashboardTab.secondDisplay.serviceType,
+            domain: String(1)
         )
         let studioEndpoint = try XCTUnwrap(studioService.endpoint)
         let guestEndpointA = try XCTUnwrap(
-            WifiReconnectTarget.service(name: "Guest-A", type: "_screencasting._tcp", domain: "local.").endpoint
+            WifiReconnectTarget.service(name: String(102), type: DashboardTab.secondDisplay.serviceType, domain: String(1)).endpoint
         )
         let guestEndpointB = try XCTUnwrap(
-            WifiReconnectTarget.service(name: "Guest-B", type: "_screencasting._tcp", domain: "local.").endpoint
+            WifiReconnectTarget.service(name: String(103), type: DashboardTab.secondDisplay.serviceType, domain: String(1)).endpoint
         )
 
         let discovered = [
-            DiscoveredHost(id: "svc-studio", name: "Studio-PC", endpoint: studioEndpoint),
-            DiscoveredHost(id: "svc-guest-a", name: "Guest-A", endpoint: guestEndpointA),
-            DiscoveredHost(id: "svc-guest-b", name: "Guest-B", endpoint: guestEndpointB),
+            DiscoveredHost(id: String(106), name: String(104), endpoint: studioEndpoint),
+            DiscoveredHost(id: String(107), name: String(102), endpoint: guestEndpointA),
+            DiscoveredHost(id: String(108), name: String(103), endpoint: guestEndpointB),
         ]
         let history = [
             RecentRemoteHost(host: lanIP, remoteControl: false, lastUsed: Date()),
@@ -1022,7 +1206,7 @@ final class PadConnectDashboardTests: XCTestCase {
         XCTAssertEqual(lanCards.count, 3)
         let studioLAN = try XCTUnwrap(lanCards.first)
         XCTAssertEqual(studioLAN.title, "Studio PC")
-        XCTAssertEqual(studioLAN.defaultTitle, "Studio-PC")
+        XCTAssertEqual(studioLAN.defaultTitle, String(104))
         XCTAssertEqual(studioLAN.host, lanIP)
         XCTAssertTrue(studioLAN.seen)
         XCTAssertTrue(studioLAN.isLastUsed)
@@ -1060,7 +1244,7 @@ final class PadConnectDashboardTests: XCTestCase {
         let unpairedModel = PadConnectScreenModel(mode: .secondDisplay, history: [])
         let unpairedLAN = unpairedModel.tabCards(
             for: .lan,
-            discoveredCasting: [DiscoveredHost(id: "svc-studio", name: "Studio-PC", endpoint: studioEndpoint)],
+            discoveredCasting: [DiscoveredHost(id: String(106), name: String(104), endpoint: studioEndpoint)],
             savedReconnectTarget: studioService,
             hasReconnectTarget: true
         )
@@ -1070,8 +1254,8 @@ final class PadConnectDashboardTests: XCTestCase {
     }
 
     func testPadRemoteControlDeduplicatesAcrossRecentDiscoveredVPNAndReconnect() throws {
-        let lanOld = "studio-old.local"
-        let lanLive = "studio-pc.local"
+        let lanOld = syntheticLANHost(82)
+        let lanLive = syntheticLANHost(83)
         let vpnHost = syntheticVPNHost(31)
         let vpnAlt = syntheticVPNHost(32)
         let pinStudio = "CC:33"
@@ -1086,7 +1270,7 @@ final class PadConnectDashboardTests: XCTestCase {
             RecentRemoteHost(host: vpnHost, remoteControl: true, lastUsed: Date()),
         ]
         let discovered = [
-            DiscoveryManager.RemoteRow(displayName: "Studio-PC", target: .init(host: lanLive, port: 27020)),
+            DiscoveryManager.RemoteRow(displayName: String(104), target: .init(host: lanLive, port: 27020)),
         ]
         let model = PadConnectScreenModel(mode: .remoteControl, history: history)
         let savedVPN = WifiReconnectTarget.hostPort(host: vpnHost, port: 27020)

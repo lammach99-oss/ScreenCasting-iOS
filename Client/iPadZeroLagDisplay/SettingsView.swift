@@ -9,7 +9,7 @@ import SwiftUI
 ///   `NetworkManager`; Host reports never move these controls.
 @MainActor public struct SettingsView: View {
 
-    @State private var phoneForgetTarget: RecentRemoteHost?
+    @State private var phoneForgetTarget: DashboardForget?
     @State private var phoneRenamePin: String?
     @State private var phoneRenameDraft = ""
     @State private var phoneCustomNames = PhonePCNameStore().all
@@ -38,6 +38,28 @@ import SwiftUI
     @State private var draftOrientationMode: DisplayOrientationMode = .automatic
     @State private var showDisconnectConfirmation = false
     @State private var showForgetConfirmation = false
+    @State private var forgetGeneration: UInt64?
+
+    private var canChooseHost: Bool {
+        networkManager.connectionState.canChooseHost && networkManager.autoReconnectAttempt == 0
+    }
+
+    private func confirmCurrentPC() {
+        guard networkManager.connectionState == .streaming else { return }
+        forgetGeneration = networkManager.remoteKeyboardGeneration
+        showForgetConfirmation = true
+    }
+
+    private func forgetCurrentPC() {
+        guard networkManager.connectionState == .streaming, let forgetGeneration else { return }
+        networkManager.forgetCurrentTrustedHost(expectedGeneration: forgetGeneration)
+    }
+
+    private func refreshSavedPCs() {
+        guard phone else { return }
+        phoneHistory = RecentRemoteHostStore.load().filter(\.remoteControl)
+        phoneCustomNames = PhonePCNameStore().all
+    }
     @State private var showDeleteLogsConfirmation = false
     @State private var showAdvanced = false
     @State private var isTransferPresented = false
@@ -113,7 +135,15 @@ import SwiftUI
                         let defaultTitle = PhonePCCard.name(host: host.host, advertised: PhonePCPreferences.names[host.host])
                         let title = PhonePCNameStore.title(defaultTitle: defaultTitle, pin: pin, names: phoneCustomNames)
                         DisclosureGroup {
-                            Button("Forget saved PC", role: .destructive) { phoneForgetTarget = host }
+                            if let endpoint = DashboardPeer.endpoint(host.host, port: host.port) {
+                                let peer = DashboardPeer(endpoint: endpoint, pin: pin)
+                                let saved = networkManager.dashboardSavedPeer
+                                let request = DashboardForget(peer: peer, saved: saved?.endpoint == endpoint ? saved : nil)
+                                Button("Forget saved PC", role: .destructive) {
+                                    guard canChooseHost else { return }
+                                    phoneForgetTarget = request
+                                }
+                            }
                         } label: {
                             VStack(alignment: .leading) {
                                 Text(title)
@@ -124,32 +154,27 @@ import SwiftUI
                         }
                         if let pin {
                             Button {
+                                guard canChooseHost else { return }
                                 phoneRenameDraft = title
                                 phoneRenamePin = pin
                             } label: { Label("Rename", systemImage: "pencil") }
                             .accessibilityHint("Rename \(title) at \(host.host)")
                         }
                     }
+                    .disabled(!canChooseHost)
                     .confirmationDialog("Forget this saved PC?", isPresented: Binding(
                         get: { phoneForgetTarget != nil }, set: { if !$0 { phoneForgetTarget = nil } }),
-                        presenting: phoneForgetTarget) { host in
+                        presenting: phoneForgetTarget) { request in
                             Button("Forget PC", role: .destructive) {
-                                // Read the pin before the forget removes it.
-                                let names = PhonePCNameStore()
-                                if let pin = names.pin(host: host.host) { names.forget(pin: pin) }
-                                networkManager.forgetTrustedHost(host: host.host, port: host.port)
-                                phoneHistory = RecentRemoteHostStore.remove(host: host.host, remoteControl: true).filter(\.remoteControl)
-                                PhonePCPreferences.names.removeValue(forKey: host.host)
+                                guard canChooseHost else { return }
+                                networkManager.forgetTrustedHost(request)
                             }
                         }
                     if networkManager.isConnected {
-                        Button("Forget this PC", role: .destructive) { showForgetConfirmation = true }
+                        Button("Forget this PC", role: .destructive) { confirmCurrentPC() }
                             .confirmationDialog("Forget this PC?", isPresented: $showForgetConfirmation) {
                                 Button("Forget PC", role: .destructive) {
-                                    if let pin = networkManager.hostFingerprint {
-                                        PhonePCNameStore().forget(pin: pin)
-                                    }
-                                    networkManager.forgetCurrentTrustedHost()
+                                    forgetCurrentPC()
                                 }
                             }
                     }
@@ -177,7 +202,7 @@ import SwiftUI
                     padSections
                 }
             }
-            .modifier(PhonePCRenameAlert(pin: $phoneRenamePin, draft: $phoneRenameDraft) {
+            .modifier(PhonePCRenameAlert(pin: $phoneRenamePin, draft: $phoneRenameDraft, canChooseHost: { canChooseHost }) {
                 phoneCustomNames = PhonePCNameStore().all
             })
             .scrollContentBackground(.hidden)
@@ -227,14 +252,14 @@ import SwiftUI
                                         capabilities: networkManager.displayCapabilities)
             }
         }
+        .onChange(of: networkManager.trustedHostForgetOutcome) { _, _ in
+            refreshSavedPCs()
+        }
         .onChange(of: clientDebugLoggingEnabled) { _, enabled in
             networkManager.setClientDebugLoggingEnabled(enabled)
         }
         .onAppear {
-            if phone {
-                phoneHistory = RecentRemoteHostStore.load().filter(\.remoteControl)
-                phoneCustomNames = PhonePCNameStore().all
-            }
+            refreshSavedPCs()
             draftBitrate = networkManager.desiredBitrateMbps
             draftAudioEnabled = networkManager.desiredAudioEnabled
             draftAdaptiveBitrateEnabled = networkManager.desiredAdaptiveBitrateEnabled
@@ -545,14 +570,14 @@ import SwiftUI
                     Button("Cancel", role: .cancel) {}
                 }
                 Button(role: .destructive) {
-                    owner.showForgetConfirmation = true
+                    owner.confirmCurrentPC()
                 } label: {
                     Text("Forget this PC").frame(minHeight: 44)
                 }
                 .confirmationDialog("Forget this PC?", isPresented: owner.$showForgetConfirmation,
                                     titleVisibility: .visible) {
                     Button("Forget PC", role: .destructive) {
-                        owner.networkManager.forgetCurrentTrustedHost()
+                        owner.forgetCurrentPC()
                     }
                     Button("Cancel", role: .cancel) {}
                 } message: {
