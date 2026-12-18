@@ -5,7 +5,9 @@ extension IPadInputSession {
     /// Keep phone input preferences in their own persistent domain.
     static func phoneRemote() -> IPadInputSession {
         let defaults = UserDefaults(suiteName: "ScreenCasting.client.phoneRemote")!
-        return IPadInputSession(defaults: defaults, phone: true)
+        let input = IPadInputSession(defaults: defaults)
+        input.selectTouchMode(.trackpad)
+        return input
     }
 }
 

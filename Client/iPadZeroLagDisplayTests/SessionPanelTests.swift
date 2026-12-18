@@ -394,27 +394,6 @@ final class SessionPanelTests: XCTestCase {
         }
     }
 
-    @MainActor func testViewportAndFocusChangesRetireHeldTrackpadInput() {
-        let session = IPadInputSession(clock: { 0 }, automaticallyTicks: false)
-        let view = PencilUIKitView(frame: .zero)
-        view.inputSession = session
-        session.engine.mode = .trackpad
-        var events = [IPadInputEvent]()
-        session.configure(identity: "surface", point: true, type: true, direct: true, zoom: true,
-                          reason: nil) { events.append($0) }
-        session.engine.begin(id: 1, pencil: false, point: .zero, normalized: .zero, tapCount: 2)
-        view.retireViewportContacts()
-        session.engine.end(id: 1, point: .zero, normalized: .zero, cancelled: false)
-        XCTAssertEqual(events, [.button(1, 0, 1), .button(1, 1, 1)])
-        events.removeAll()
-        session.engine.begin(id: 2, pencil: true, point: .zero, normalized: .zero)
-        session.retireFocus()
-        session.engine.move(id: 2, point: CGPoint(x: 10, y: 10), normalized: CGPoint(x: 1, y: 1))
-        XCTAssertEqual(events, [.pointer(0, 0, 0, 0), .button(1, 0, 2), .button(1, 1, 2)])
-        XCTAssertFalse(session.canPoint)
-        XCTAssertFalse(session.canType)
-    }
-
     @MainActor func testPanelOpeningRetiresPointerBeforePhysicalModifier() {
         let session = IPadInputSession(clock: { 0 }, automaticallyTicks: false)
         var events: [IPadInputEvent] = []
@@ -515,67 +494,6 @@ final class SessionPanelTests: XCTestCase {
         XCTAssertEqual(events, retired, "Panel retirement must remain idempotent")
     }
 
-    @MainActor func testCastStillUsesCursorOwnershipMessages() async {
-        let network = NetworkManager(capabilities: .init(family: .pad))
-        defer { network.stopForTesting() }
-        let peer = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: false)
-        await drainPanelPublications(network)
-        XCTAssertNil(network.cursorOwnershipState)
-        for owner in [CursorOwnershipState.hostActive, .clientActive] {
-            network.receiveCaptureTargetWireForTesting(type: .cursorOwnership,
-                payload: CursorOwnershipCommand(state: owner).encode(), generation: peer.generation, connection: peer.connection)
-            await drainPanelPublications(network)
-            XCTAssertEqual(network.cursorOwnershipState, owner)
-        }
-    }
-
-    @MainActor func testRemoteCursorOwnershipIsBoundToConnection() async throws {
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
-        let network = NetworkManager(userDefaults: defaults, capabilities: .init(family: .pad))
-        let context = RemoteMonitorStateTests.context()
-        let move = RemotePointerCommand(kind: 1, button: 0, token: context.token, a: 4, b: -2)
-        let sent = expectation(description: "Relative movement reaches the Remote writer without message 42")
-        network.controlSendForAudioTesting = { data, done in
-            if data.count >= WireProtocol.headerSize, data[5] == WireMessageType.remotePointer.rawValue,
-               RemotePointerCommand.decode(Data(data.dropFirst(WireProtocol.headerSize))) == move {
-                sent.fulfill()
-            }
-            done(nil)
-        }
-        defer { network.stopForTesting() }
-        let peer = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
-        network.beginTransferWriterForTesting()
-        network.beginRemoteMonitorForTesting(acceptedFeatures: 0x17)
-        await drainPanelPublications(network)
-        XCTAssertNil(network.trackpadBlockReason)
-        XCTAssertEqual(network.cursorOwnershipState, .hostActive)
-        network.receiveRemoteMonitorContextForTesting(context, keyframe: true)
-        await drainPanelPublications(network)
-        let input = IPadInputSession(defaults: defaults, automaticallyTicks: false)
-        input.bind(network, active: true)
-        XCTAssertTrue(input.canPoint)
-        XCTAssertTrue(input.canType)
-        input.engine.nudge(CGPoint(x: 4, y: -2))
-        await fulfillment(of: [sent], timeout: 2)
-        for owner in [CursorOwnershipState.hostActive, .clientActive] {
-            network.receiveCaptureTargetWireForTesting(type: .cursorOwnership,
-                payload: CursorOwnershipCommand(state: owner).encode(), generation: peer.generation, connection: peer.connection)
-            await drainPanelPublications(network)
-            XCTAssertNil(network.trackpadBlockReason)
-            XCTAssertEqual(network.cursorOwnershipState, .hostActive)
-        }
-        _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
-        network.receiveCaptureTargetWireForTesting(type: .cursorOwnership,
-            payload: CursorOwnershipCommand(state: .hostActive).encode(), generation: peer.generation, connection: peer.connection)
-        await drainPanelPublications(network)
-        XCTAssertNil(network.cursorOwnershipState)
-        XCTAssertNotNil(network.trackpadBlockReason)
-        network.beginRemoteMonitorForTesting(acceptedFeatures: 1)
-        await drainPanelPublications(network)
-        XCTAssertNil(network.cursorOwnershipState)
-        XCTAssertEqual(network.trackpadBlockReason, "View only. This PC does not support relative pointer movement.")
-    }
-
     /// Exercise the previously unopened branch, including every eagerly built input section.
     /// UIKit cannot be hosted on a background Thread with an artificially small stack.
     @MainActor func testOpenPanelMetadataInHostingWindow() async throws {
@@ -587,7 +505,7 @@ final class SessionPanelTests: XCTestCase {
             defer { network.stopForTesting() }
             network.beginTransferWriterForTesting()
             if variant == "remote" {
-                network.beginRemoteMonitorForTesting(acceptedFeatures: 0x17)
+                network.beginRemoteMonitorForTesting(acceptedFeatures: 0x1f)
             } else if variant != "unavailable" {
                 network.receiveCaptureTargetWireForTesting(type: .displayCapabilities,
                     payload: CaptureTargetIntegrationTests.modes, flags: variant.hasPrefix("typed") ? 0x7c00 : 0x6000,
@@ -913,11 +831,8 @@ final class SessionPanelTests: XCTestCase {
         let panel = try String(contentsOf: root.appendingPathComponent("iPadZeroLagDisplay/SessionPanelOverlay.swift"), encoding: .utf8)
         XCTAssertEqual(panel.components(separatedBy: ".accessibilityIdentifier(\"session.switch-screen\")").count - 1, 1)
         XCTAssertFalse(panel.contains("tileView("))
-        let shell = try XCTUnwrap(panel.components(separatedBy: "struct PanelSections: View").last?
+        let sections = try XCTUnwrap(panel.components(separatedBy: "struct PanelSections: View").last?
             .components(separatedBy: "struct PanelHeader: View").first)
-        // A Remote target session shows only its status and, once input is ready, the touch controls.
-        XCTAssertTrue(shell.contains("if owner.networkManager.remoteInputReady { owner.touchSection }"))
-        let sections = try XCTUnwrap(shell.components(separatedBy: "struct ClassicSections").last)
         var previous = sections.startIndex
         for name in ["owner.screens", "connectionPicker", "tools", "touchSection", "remoteActions"] {
             let range = try XCTUnwrap(sections.range(of: name))

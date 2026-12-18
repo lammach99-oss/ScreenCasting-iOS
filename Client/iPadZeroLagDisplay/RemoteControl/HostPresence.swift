@@ -28,6 +28,13 @@ enum HostPresence: Equatable {
     private var pending: [RemoteHostAddress] = []
     private var missed = Set<RemoteHostAddress>()
     private var inFlight: [RemoteHostAddress: (id: UUID, cancel: () -> Void)] = [:]
+    private struct WakeWatch {
+        let id: UUID
+        let onOnline: () -> Void
+        let onStop: () -> Void
+        var pollingSince: DispatchTime?
+    }
+    private var wakeWatches: [RemoteHostAddress: WakeWatch] = [:]
     private var refresh: Task<Void, Never>?
     private var generation: UInt64 = 0
 
@@ -41,11 +48,27 @@ enum HostPresence: Equatable {
         var unique = Set<RemoteHostAddress>()
         let next = addresses.filter { !excluded.contains($0) && unique.insert($0).inserted }
         guard hosts != next else { return }
-        invalidate()
+        let additions = next.filter { states[$0] == nil }
+        for host in hosts where !unique.contains(host) {
+            discardProbe(host)
+            missed.remove(host)
+            wakeWatches.removeValue(forKey: host)?.onStop()
+        }
         hosts = next
         states = Dictionary(uniqueKeysWithValues: next.map { ($0, states[$0] ?? .checking) })
-        missed = missed.intersection(next).filter { states[$0] == .online }
-        tick()
+        guard refresh != nil else { return }
+        pending.append(contentsOf: additions)
+        drain()
+    }
+
+    func updateTracking(_ addresses: [RemoteHostAddress], excluding excluded: Set<RemoteHostAddress>,
+                        sightings: [DiscoveryManager.RemoteSighting]) {
+        let retained: Set<RemoteHostAddress> = refresh == nil ? [] : Set(hosts)
+        track(addresses, excluding: excluded)
+        start()
+        for sighting in sightings where !retained.contains(sighting.address) {
+            markSeen(sighting.address)
+        }
     }
 
     func start() {
@@ -68,6 +91,9 @@ enum HostPresence: Equatable {
         refresh?.cancel()
         refresh = nil
         invalidate()
+        let watches = wakeWatches
+        wakeWatches.removeAll()
+        for watch in watches.values { watch.onStop() }
         missed = missed.filter { states[$0] == .online }
     }
 
@@ -82,25 +108,76 @@ enum HostPresence: Equatable {
     }
 
     func tick() {
-        guard refresh != nil, pending.isEmpty, inFlight.isEmpty else { return }
-        pending = hosts.filter { checkingRetries[$0] == nil }
+        guard refresh != nil else { return }
+        let queued = Set(pending)
+        for host in hosts where !queued.contains(host) && inFlight[host] == nil && checkingRetries[host] == nil {
+            pending.append(host)
+        }
         drain()
     }
 
-    func probeNow(_ host: RemoteHostAddress) {
-        guard refresh != nil, states[host] != nil, inFlight[host] == nil, !pending.contains(host) else { return }
+    func beginWake(_ host: RemoteHostAddress, id: UUID, onOnline: @escaping () -> Void, onStop: @escaping () -> Void) {
+        guard refresh != nil, states[host] != nil else { onStop(); return }
+        if let previous = wakeWatches[host] {
+            endWake(host, id: previous.id)
+            previous.onStop()
+        }
+        wakeWatches[host] = WakeWatch(id: id, onOnline: onOnline, onStop: onStop)
+        if states[host] == .online { onOnline() }
+    }
+
+    func endWake(_ host: RemoteHostAddress, id: UUID) {
+        guard let watch = wakeWatches[host], watch.id == id else { return }
+        wakeWatches[host] = nil
+        if watch.pollingSince != nil {
+            discardProbe(host)
+            drain()
+        }
+    }
+
+    private func discardProbe(_ host: RemoteHostAddress) {
+        checkingRetries.removeValue(forKey: host)?.cancel()
+        pending.removeAll { $0 == host }
+        inFlight.removeValue(forKey: host)?.cancel()
+    }
+
+    func probeNow(_ host: RemoteHostAddress, fresh: Bool = false) {
+        guard refresh != nil, states[host] != nil else { return }
+        if fresh {
+            // Never coalesce the first post-delivery probe with an older observation.
+            discardProbe(host)
+            wakeWatches[host]?.pollingSince = .now()
+        }
+        guard inFlight[host] == nil, !pending.contains(host) else { return }
         pending.append(host)
         drain()
     }
 
-    func markSeen(_ host: RemoteHostAddress) {
+    func isRemoteOnline(_ host: RemoteHostAddress) -> Bool {
+        port.rawValue == NetworkManager.remoteControlPort && refresh != nil && states[host] == .online
+    }
+
+    func applySightings(_ sightings: [DiscoveryManager.RemoteSighting], replacing old: [DiscoveryManager.RemoteSighting]) {
+        for sighting in sightings where !old.contains(sighting) {
+            markSeen(sighting.address, resolvedAt: sighting.resolvedAt)
+        }
+    }
+
+    func markSeen(_ host: RemoteHostAddress, resolvedAt: DispatchTime? = nil) {
         guard refresh != nil, states[host] != nil else { return }
-        checkingRetries.removeValue(forKey: host)?.cancel()
-        pending.removeAll { $0 == host }
-        inFlight.removeValue(forKey: host)?.cancel()
+        if let watch = wakeWatches[host] {
+            guard let resolvedAt else { return }
+            if let since = watch.pollingSince, resolvedAt <= since { return }
+        }
+        discardProbe(host)
+        recordOnline(host)
+        drain()
+    }
+
+    private func recordOnline(_ host: RemoteHostAddress) {
         missed.remove(host)
         states[host] = .online
-        drain()
+        wakeWatches[host]?.onOnline()
     }
 
     private func scheduleCheckingRetry(_ host: RemoteHostAddress) {
@@ -124,8 +201,7 @@ enum HostPresence: Equatable {
                 guard let self, self.generation == epoch, self.inFlight[host]?.id == id else { return }
                 self.inFlight.removeValue(forKey: host)
                 if online {
-                    self.missed.remove(host)
-                    self.states[host] = .online
+                    self.recordOnline(host)
                 } else if !self.missed.insert(host).inserted {
                     self.states[host] = .offline
                 } else if self.states[host] == .checking {
@@ -176,12 +252,12 @@ struct HostPresenceBadge: View {
     let hosts: [RemoteHostAddress]
     var excluded: Set<RemoteHostAddress> = []
     var enabled = true
-    var sightings: [RemoteHostAddress] = []
+    var sightings: [DiscoveryManager.RemoteSighting] = []
     @Environment(\.scenePhase) private var phase
     @State private var visible = false
 
     init(monitor: HostPresenceMonitor, hosts: [RemoteHostAddress], excluded: Set<RemoteHostAddress> = [],
-         enabled: Bool = true, sightings: [RemoteHostAddress] = []) {
+         enabled: Bool = true, sightings: [DiscoveryManager.RemoteSighting] = []) {
         self.monitor = monitor
         self.hosts = hosts
         self.excluded = excluded
@@ -198,15 +274,13 @@ struct HostPresenceBadge: View {
             .onChange(of: enabled) { _, _ in if visible { update() } }
             .onChange(of: phase) { _, _ in if visible { update() } }
             .onChange(of: sightings) { old, new in
-                for host in new where !old.contains(host) { monitor.markSeen(host) }
+                monitor.applySightings(new, replacing: old)
             }
     }
 
     private func update() {
         guard enabled, phase == .active else { monitor.stop(); return }
-        monitor.track(hosts, excluding: excluded)
-        monitor.start()
-        for host in sightings { monitor.markSeen(host) }
+        monitor.updateTracking(hosts, excluding: excluded, sightings: sightings)
     }
 
     static func liveAddresses(_ network: NetworkManager) -> Set<RemoteHostAddress> {

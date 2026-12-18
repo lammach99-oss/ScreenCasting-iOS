@@ -9,7 +9,7 @@ import SwiftUI
 ///   `NetworkManager`; Host reports never move these controls.
 @MainActor public struct SettingsView: View {
 
-    @State private var phoneForgetTarget: DashboardForget?
+    @State private var phoneForgetTarget: RecentRemoteHost?
     @State private var phoneRenamePin: String?
     @State private var phoneRenameDraft = ""
     @State private var phoneCustomNames = PhonePCNameStore().all
@@ -21,7 +21,6 @@ import SwiftUI
 
     var pairFocus: FocusCoordinator? = nil
     var pairScene: String = ""
-    var showsDoneButton: Bool = true
     @State private var diagnosticsURL: URL?
     @State private var exportIssue: String?
 
@@ -38,34 +37,6 @@ import SwiftUI
     @State private var draftOrientationMode: DisplayOrientationMode = .automatic
     @State private var showDisconnectConfirmation = false
     @State private var showForgetConfirmation = false
-    @State private var forgetGeneration: UInt64?
-
-    private var canChooseHost: Bool {
-        networkManager.connectionState.canChooseHost && networkManager.autoReconnectAttempt == 0
-    }
-
-    private func confirmCurrentPC() {
-        guard networkManager.connectionState == .streaming else { return }
-        forgetGeneration = networkManager.remoteKeyboardGeneration
-        showForgetConfirmation = true
-    }
-
-    private func forgetCurrentPC() {
-        guard networkManager.connectionState == .streaming, let forgetGeneration else { return }
-        networkManager.forgetCurrentTrustedHost(expectedGeneration: forgetGeneration)
-    }
-
-    private func refreshSavedPCs() {
-        guard phone else { return }
-        var history = RecentRemoteHostStore.load().filter(\.remoteControl)
-        if let saved = networkManager.dashboardSavedPeer,
-           let host = WifiReconnectTargetPolicy.target(from: saved.endpoint)?.host,
-           !history.contains(where: { $0.host == host }) {
-            history.insert(.init(host: host, remoteControl: true, lastUsed: .distantPast), at: 0)
-        }
-        phoneHistory = history
-        phoneCustomNames = PhonePCNameStore().all
-    }
     @State private var showDeleteLogsConfirmation = false
     @State private var showAdvanced = false
     @State private var isTransferPresented = false
@@ -141,14 +112,7 @@ import SwiftUI
                         let defaultTitle = PhonePCCard.name(host: host.host, advertised: PhonePCPreferences.names[host.host])
                         let title = PhonePCNameStore.title(defaultTitle: defaultTitle, pin: pin, names: phoneCustomNames)
                         DisclosureGroup {
-                            if let endpoint = DashboardPeer.endpoint(host.host, port: host.port),
-                               let request = DashboardForget.phoneSettings(
-                                   peer: .init(endpoint: endpoint, pin: pin), saved: networkManager.dashboardSavedPeer) {
-                                Button("Forget saved PC", role: .destructive) {
-                                    guard canChooseHost else { return }
-                                    phoneForgetTarget = request
-                                }
-                            }
+                            Button("Forget saved PC", role: .destructive) { phoneForgetTarget = host }
                         } label: {
                             VStack(alignment: .leading) {
                                 Text(title)
@@ -159,27 +123,32 @@ import SwiftUI
                         }
                         if let pin {
                             Button {
-                                guard canChooseHost else { return }
                                 phoneRenameDraft = title
                                 phoneRenamePin = pin
                             } label: { Label("Rename", systemImage: "pencil") }
                             .accessibilityHint("Rename \(title) at \(host.host)")
                         }
                     }
-                    .disabled(!canChooseHost)
                     .confirmationDialog("Forget this saved PC?", isPresented: Binding(
                         get: { phoneForgetTarget != nil }, set: { if !$0 { phoneForgetTarget = nil } }),
-                        presenting: phoneForgetTarget) { request in
+                        presenting: phoneForgetTarget) { host in
                             Button("Forget PC", role: .destructive) {
-                                guard canChooseHost else { return }
-                                networkManager.forgetTrustedHost(request)
+                                // Read the pin before the forget removes it.
+                                let names = PhonePCNameStore()
+                                if let pin = names.pin(host: host.host) { names.forget(pin: pin) }
+                                networkManager.forgetTrustedHost(host: host.host, port: host.port)
+                                phoneHistory = RecentRemoteHostStore.remove(host: host.host, remoteControl: true).filter(\.remoteControl)
+                                PhonePCPreferences.names.removeValue(forKey: host.host)
                             }
                         }
                     if networkManager.isConnected {
-                        Button("Forget this PC", role: .destructive) { confirmCurrentPC() }
+                        Button("Forget this PC", role: .destructive) { showForgetConfirmation = true }
                             .confirmationDialog("Forget this PC?", isPresented: $showForgetConfirmation) {
                                 Button("Forget PC", role: .destructive) {
-                                    forgetCurrentPC()
+                                    if let pin = networkManager.hostFingerprint {
+                                        PhonePCNameStore().forget(pin: pin)
+                                    }
+                                    networkManager.forgetCurrentTrustedHost()
                                 }
                             }
                     }
@@ -207,7 +176,7 @@ import SwiftUI
                     padSections
                 }
             }
-            .modifier(PhonePCRenameAlert(pin: $phoneRenamePin, draft: $phoneRenameDraft, canChooseHost: { canChooseHost }) {
+            .modifier(PhonePCRenameAlert(pin: $phoneRenamePin, draft: $phoneRenameDraft) {
                 phoneCustomNames = PhonePCNameStore().all
             })
             .scrollContentBackground(.hidden)
@@ -221,13 +190,11 @@ import SwiftUI
                 }
             }
             .navigationTitle("Settings")
-            .navigationBarTitleDisplayMode(phone && !showsDoneButton ? .large : .inline)
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if showsDoneButton {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Done") { dismiss() }
-                            .fontWeight(.semibold)
-                    }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                        .fontWeight(.semibold)
                 }
             }
         }
@@ -257,14 +224,11 @@ import SwiftUI
                                         capabilities: networkManager.displayCapabilities)
             }
         }
-        .onChange(of: networkManager.trustedHostForgetOutcome) { _, _ in
-            refreshSavedPCs()
-        }
         .onChange(of: clientDebugLoggingEnabled) { _, enabled in
             networkManager.setClientDebugLoggingEnabled(enabled)
         }
         .onAppear {
-            refreshSavedPCs()
+            if phone { phoneHistory = RecentRemoteHostStore.load().filter(\.remoteControl) }
             draftBitrate = networkManager.desiredBitrateMbps
             draftAudioEnabled = networkManager.desiredAudioEnabled
             draftAdaptiveBitrateEnabled = networkManager.desiredAdaptiveBitrateEnabled
@@ -429,7 +393,6 @@ import SwiftUI
             let manualFallback = owner.networkManager.legacyAutomaticBitrateUnavailable
             let automaticBitrate = owner.draftAdaptiveBitrateEnabled && owner.supportsAudioAndAuto && !manualFallback
             Section {
-                RemoteVideoPicker(network: owner.networkManager)
                 AdaptiveQualityControls(network: owner.networkManager, switchTint: owner.switchTint)
                 Toggle("Automatic bitrate", isOn: Binding(
                     get: { automaticBitrate },
@@ -575,14 +538,14 @@ import SwiftUI
                     Button("Cancel", role: .cancel) {}
                 }
                 Button(role: .destructive) {
-                    owner.confirmCurrentPC()
+                    owner.showForgetConfirmation = true
                 } label: {
                     Text("Forget this PC").frame(minHeight: 44)
                 }
                 .confirmationDialog("Forget this PC?", isPresented: owner.$showForgetConfirmation,
                                     titleVisibility: .visible) {
                     Button("Forget PC", role: .destructive) {
-                        owner.forgetCurrentPC()
+                        owner.networkManager.forgetCurrentTrustedHost()
                     }
                     Button("Cancel", role: .cancel) {}
                 } message: {
@@ -774,57 +737,4 @@ private extension Notification.Name {
 
 enum PhoneSettingsSection: String, CaseIterable {
     case quality = "Connection", clipboard = "Clipboard", trusted = "Trusted PCs", diagnostics = "Advanced"
-}
-
-@MainActor private struct RemoteVideoMenu: View {
-    @Binding var selection: RemoteVideoPreference
-
-    var body: some View {
-        Picker("Video", selection: $selection) {
-            Text("Automatic (HEVC)").tag(RemoteVideoPreference.automatic)
-            Text("Compatibility (H.264)").tag(RemoteVideoPreference.compatibility)
-        }
-        .pickerStyle(.menu)
-        .font(.subheadline)
-        .tint(Color(uiColor: SessionInk.accent))
-        .frame(minHeight: 44)
-    }
-}
-
-@MainActor struct SavedRemoteVideoPicker: View {
-    let network: NetworkManager
-    let target: WifiReconnectTarget
-    @State private var preference: RemoteVideoPreference?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if let preference {
-                RemoteVideoMenu(selection: Binding(get: { preference }, set: { update($0) }))
-                    .accessibilityHint("Applies the next time you connect to this PC.")
-            }
-        }
-        .onAppear { update(nil) }
-    }
-
-    private func update(_ mode: RemoteVideoPreference?) {
-        guard let endpoint = target.endpoint else { return }
-        network.savedRemoteVideo(for: endpoint, setting: mode) { preference = $0 }
-    }
-}
-
-@MainActor struct RemoteVideoPicker: View {
-    @ObservedObject var network: NetworkManager
-
-    var body: some View {
-        if let preference = network.remoteVideoPreference, network.isRemoteControlSession {
-            RemoteVideoMenu(selection: Binding(get: { preference }, set: { network.setRemoteVideoPreference($0) }))
-                .accessibilityHint("Changing video reconnects to this PC.")
-            if let transport = network.remoteVideoTransport {
-                Text("\(transport) · Changing video reconnects to this PC.")
-                    .font(.footnote)
-                    .foregroundStyle(Color(uiColor: SessionInk.secondary))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
 }

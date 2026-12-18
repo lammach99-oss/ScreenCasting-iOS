@@ -45,7 +45,9 @@
 		A322B0000000000000000002 /* FocusCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A322F0000000000000000002 /* FocusCoordinator.swift */; };
 		A317B0000000000000000003 /* RemotePairStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A317F0000000000000000003 /* RemotePairStore.swift */; };
 		A388B0000000000000000001 /* RemoteWake.swift in Sources */ = {isa = PBXBuildFile; fileRef = A388F0000000000000000001 /* RemoteWake.swift */; };
+		A389B0000000000000000001 /* PowerCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = A389F0000000000000000001 /* PowerCard.swift */; };
 		A388B0000000000000000002 /* RemoteWakeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A388F0000000000000000002 /* RemoteWakeTests.swift */; };
+		A389B0000000000000000002 /* PowerCardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A389F0000000000000000002 /* PowerCardTests.swift */; };
 		A11500000000000000000001 /* RemoteFeatureNegotiation.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11400000000000000000001 /* RemoteFeatureNegotiation.swift */; };
 		A318B0000000000000000001 /* RemoteSlotRole.swift in Sources */ = {isa = PBXBuildFile; fileRef = A318F0000000000000000001 /* RemoteSlotRole.swift */; };
 		C71500000000000000000002 /* RemoteMonitorState.swift in Sources */ = {isa = PBXBuildFile; fileRef = C71400000000000000000002 /* RemoteMonitorState.swift */; };
@@ -223,7 +225,9 @@
 		A322F0000000000000000002 /* FocusCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusCoordinator.swift; sourceTree = "<group>"; };
 		A317F0000000000000000003 /* RemotePairStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemotePairStore.swift; sourceTree = "<group>"; };
 		A388F0000000000000000001 /* RemoteWake.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteWake.swift; sourceTree = "<group>"; };
+		A389F0000000000000000001 /* PowerCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PowerCard.swift; sourceTree = "<group>"; };
 		A388F0000000000000000002 /* RemoteWakeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteWakeTests.swift; sourceTree = "<group>"; };
+		A389F0000000000000000002 /* PowerCardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PowerCardTests.swift; sourceTree = "<group>"; };
 		A11400000000000000000001 /* RemoteFeatureNegotiation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteControl/RemoteFeatureNegotiation.swift; sourceTree = "<group>"; };
 		A318F0000000000000000001 /* RemoteSlotRole.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteControl/RemoteSlotRole.swift; sourceTree = "<group>"; };
 		C71400000000000000000002 /* RemoteMonitorState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteControl/RemoteMonitorState.swift; sourceTree = "<group>"; };
@@ -427,6 +431,7 @@
 				A322F0000000000000000002 /* FocusCoordinator.swift */,
 				A317F0000000000000000003 /* RemotePairStore.swift */,
 				A388F0000000000000000001 /* RemoteWake.swift */,
+				A389F0000000000000000001 /* PowerCard.swift */,
 				A11400000000000000000001 /* RemoteFeatureNegotiation.swift */,
 				A318F0000000000000000001 /* RemoteSlotRole.swift */,
 				C71400000000000000000002 /* RemoteMonitorState.swift */,
@@ -512,6 +517,7 @@
 				FA2200000000000000000009 /* RemoteHostDirectoryTests.swift */,
 				B340F0000000000000000002 /* HostPresenceTests.swift */,
 				A388F0000000000000000002 /* RemoteWakeTests.swift */,
+				A389F0000000000000000002 /* PowerCardTests.swift */,
 				A317F0000000000000000004 /* SessionSwitcherTests.swift */,
 				A323F0000000000000000004 /* PairPanelModelTests.swift */,
 				A321F0000000000000000005 /* SlotDataLifecycleTests.swift */,
@@ -709,6 +715,7 @@
 				A322B0000000000000000002 /* FocusCoordinator.swift in Sources */,
 				A317B0000000000000000003 /* RemotePairStore.swift in Sources */,
 				A388B0000000000000000001 /* RemoteWake.swift in Sources */,
+				A389B0000000000000000001 /* PowerCard.swift in Sources */,
 				A11500000000000000000001 /* RemoteFeatureNegotiation.swift in Sources */,
 				A318B0000000000000000001 /* RemoteSlotRole.swift in Sources */,
 				C71500000000000000000002 /* RemoteMonitorState.swift in Sources */,
@@ -781,6 +788,7 @@
 				FA2300000000000000000009 /* RemoteHostDirectoryTests.swift in Sources */,
 				B340B0000000000000000002 /* HostPresenceTests.swift in Sources */,
 				A388B0000000000000000002 /* RemoteWakeTests.swift in Sources */,
+				A389B0000000000000000002 /* PowerCardTests.swift in Sources */,
 				A317B0000000000000000004 /* SessionSwitcherTests.swift in Sources */,
 				A323B0000000000000000004 /* PairPanelModelTests.swift in Sources */,
 				A321B0000000000000000005 /* SlotDataLifecycleTests.swift in Sources */,

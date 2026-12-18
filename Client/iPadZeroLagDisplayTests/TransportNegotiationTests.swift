@@ -64,204 +64,6 @@ final class PairingReconnectRegressionTests: XCTestCase {
         }
     }
 
-    private var videoEndpoint: NWEndpoint {
-        .hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: NetworkManager.remoteControlPort)!)
-    }
-
-    private func videoFixture() throws -> (Fixture, () -> Void) {
-        let suite = UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let fixture = Fixture(defaults: defaults)
-        let cleanup = {
-            fixture.network.stopForTesting()
-            defaults.removePersistentDomain(forName: suite)
-        }
-        fixture.network.controlSendForAudioTesting = { _, done in done(nil) }
-        fixture.network.dialForTesting = { _, _ in }
-        return (fixture, cleanup)
-    }
-
-    @MainActor func testSavedVideoChangesOnlyPairedPCAndForgetClearsPin() async throws {
-        let (fixture, cleanup) = try videoFixture()
-        defer { cleanup() }
-        let network = fixture.network, endpoint = videoEndpoint
-        let pc = fixture.pair(endpoint, identity: 1)
-        let other = fixture.pair(service("B"), identity: 2)
-        ClientStreamSettingsStore.saveRemoteVideo(.compatibility, hostID: other.hostID, defaults: fixture.defaults)
-        func check(_ expected: RemoteVideoPreference?, setting: RemoteVideoPreference? = nil) async {
-            let read = expectation(description: "Saved video mode")
-            network.savedRemoteVideo(for: endpoint, setting: setting) { actual in
-                XCTAssertEqual(actual, expected)
-                read.fulfill()
-            }
-            await fulfillment(of: [read], timeout: 2)
-        }
-        await check(.compatibility, setting: .compatibility)
-        await check(.compatibility)
-        await check(.automatic, setting: .automatic)
-        XCTAssertEqual(ClientStreamSettingsStore.remoteVideo(hostID: other.hostID, defaults: fixture.defaults), .compatibility)
-        XCTAssertEqual(network.connectionState, .idle)
-        await check(.compatibility, setting: .compatibility)
-        network.forgetTrustedHost(endpoint: endpoint)
-        await check(nil, setting: .compatibility)
-        XCTAssertEqual(ClientStreamSettingsStore.remoteVideo(hostID: pc.hostID, defaults: fixture.defaults), .automatic)
-    }
-
-    func testLiveRemoteVideoRedialsTrustedPCBothWays() throws {
-        let (fixture, cleanup) = try videoFixture()
-        defer { cleanup() }
-        let network = fixture.network, endpoint = videoEndpoint
-        let pc = fixture.pair(endpoint, identity: 1)
-        ClientStreamSettingsStore.saveRemoteVideo(.compatibility, hostID: pc.hostID, defaults: fixture.defaults)
-        for mode in [RemoteVideoPreference.automatic, .compatibility] {
-            _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
-            network.beginTransferWriterForTesting()
-            let startsOnAVC = mode == .automatic
-            network.beginRemoteMonitorForTesting(acceptedFeatures: startsOnAVC ? 0x04000003 : 3, offerAVC: startsOnAVC)
-            network.setPairedHostForTesting(endpoint: endpoint, credential: pc)
-            let dial = expectation(description: "Redial with saved identity")
-            network.dialForTesting = { target, pin in
-                XCTAssertEqual(target, endpoint)
-                XCTAssertEqual(pin, pc.fingerprint)
-                dial.fulfill()
-            }
-            network.setRemoteVideoPreference(mode)
-            wait(for: [dial], timeout: 2)
-            XCTAssertEqual(ClientStreamSettingsStore.remoteVideo(hostID: pc.hostID, defaults: fixture.defaults), mode)
-        }
-    }
-
-    func testRemoteVideoProbeOnlyForCompatibilityAndNewPairingClearsPins() throws {
-        let (fixture, cleanup) = try videoFixture()
-        defer { cleanup() }
-        let network = fixture.network, endpoint = videoEndpoint
-        let pc = fixture.pair(endpoint, identity: 1)
-        let replacement = Data(repeating: 2, count: 16)
-        var probes = 0
-        network.remoteAVCProbeForTesting = { probes += 1; return true }
-        for mode in [RemoteVideoPreference.automatic, .compatibility] {
-            ClientStreamSettingsStore.saveRemoteVideo(mode, hostID: pc.hostID, defaults: fixture.defaults)
-            _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
-            network.beginTransferWriterForTesting()
-            network.configureAuthenticationForTesting(confirmed: true, fingerprint: pc.fingerprint,
-                endpoint: endpoint, credentials: fixture.credentials, pins: fixture.pins)
-            XCTAssertEqual(probes, mode == .automatic ? 0 : 1)
-        }
-        ClientStreamSettingsStore.saveRemoteVideo(.compatibility, hostID: replacement, defaults: fixture.defaults)
-        network.receiveIdentityWireForTesting(type: .pairingRequired, payload: Data([0]))
-        network.sendAuthPIN("1234")
-        network.networkQueueForTesting.sync {}
-        network.receiveIdentityWireForTesting(type: .authResult, payload: Data([1]),
-            flags: WireProtocol.realtimeNegotiationSupportedFlag)
-        network.receiveIdentityWireForTesting(type: .pairingSuccess,
-            payload: replacement + pc.deviceID + Data(repeating: 3, count: 48))
-        XCTAssertEqual(TrustedHostCredentialStore(backing: fixture.credentials).load(fingerprint: pc.fingerprint)?.hostID, replacement)
-        for id in [pc.hostID, replacement] {
-            XCTAssertEqual(ClientStreamSettingsStore.remoteVideo(hostID: id, defaults: fixture.defaults), .automatic)
-        }
-    }
-
-    @discardableResult
-    private func startVideo(_ network: NetworkManager, accepted: UInt64 = 0x04000003, offer: Bool = true)
-        -> (connection: NWConnection, generation: UInt64) {
-        network.connect(to: videoEndpoint)
-        let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
-        network.beginTransferWriterForTesting()
-        network.beginRemoteMonitorForTesting(acceptedFeatures: accepted, offerAVC: offer)
-        return owner
-    }
-
-    @MainActor func testRemoteVideoFailureStopsRetriesAndOffersAutomaticRecovery() async throws {
-        for reason: UInt8 in [1, 2, 3] {
-            let (fixture, cleanup) = try videoFixture()
-            defer { cleanup() }
-            let network = fixture.network
-            try fixture.saveTarget(videoEndpoint)
-            let pc = fixture.pair(videoEndpoint, identity: 1)
-            ClientStreamSettingsStore.saveRemoteVideo(.compatibility, hostID: pc.hostID, defaults: fixture.defaults)
-            startVideo(network)
-            network.setPairedHostForTesting(endpoint: videoEndpoint, credential: pc)
-            let failure = Data([1,0,24,0,2,2,reason,0,9]) + Data(count: 15)
-            network.receiveIdentityWireForTesting(type: .videoFailureV1, payload: failure)
-            await drainMainQueue()
-            XCTAssertEqual(network.connectionState, .disconnected(reason:
-                "H.264 video unavailable on this PC. Choose Automatic video and reconnect."))
-            XCTAssertEqual(network.reconnectAttemptForTesting, 0)
-            let saved = expectation(description: "Switch back after failure")
-            network.savedRemoteVideo(for: videoEndpoint, setting: .automatic) { mode in
-                XCTAssertEqual(mode, .automatic)
-                saved.fulfill()
-            }
-            await fulfillment(of: [saved], timeout: 2)
-            XCTAssertEqual(ClientStreamSettingsStore.remoteVideo(hostID: pc.hostID, defaults: fixture.defaults), .automatic)
-        }
-    }
-
-    func testRemoteAVCSourceOrDesktopChangeSchedulesReconnect() throws {
-        for desktop: UInt8 in [1, 2] {
-            let (fixture, cleanup) = try videoFixture()
-            defer { cleanup() }
-            let network = fixture.network
-            try fixture.saveTarget(videoEndpoint)
-            let retry = expectation(description: "Reconnect to saved Remote endpoint")
-            let endpoint = videoEndpoint
-            network.reconnectRouteForTesting = { target, _ in
-                XCTAssertEqual(target, endpoint)
-                retry.fulfill()
-            }
-            startVideo(network)
-            network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: 1,
-                desktopEpoch: 1, left: 0, top: 0, width: 320, height: 192), keyframe: false)
-            XCTAssertEqual(network.reconnectAttemptForTesting, 0)
-            network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: desktop, token: 2,
-                desktopEpoch: 1, left: desktop == 1 ? 1 : 0, top: 0, width: 320, height: 192), keyframe: false)
-            XCTAssertFalse(network.remoteInputReadyForTesting)
-            wait(for: [retry], timeout: 2)
-            XCTAssertEqual(network.reconnectAttemptForTesting, 1)
-        }
-    }
-
-    func testOldRemoteHostRestoresSettingsAndAdaptiveProbeAfterDecliningAVC() throws {
-        let (fixture, cleanup) = try videoFixture()
-        defer { cleanup() }
-        let network = fixture.network
-        let settings = expectation(description: "HEVC settings")
-        let probe = expectation(description: "Adaptive video probe")
-        network.controlSendForAudioTesting = { bytes, done in
-            if bytes[5] == WireMessageType.settingsGet.rawValue { settings.fulfill() }
-            if bytes[5] == WireMessageType.ping.rawValue,
-               bytes.loadLittleEndian(UInt16.self, at: 6) == AdaptiveMediaProtocol.probeFlag { probe.fulfill() }
-            XCTAssertNotEqual(bytes[5], WireMessageType.videoPreferencesV1.rawValue)
-            done(nil)
-        }
-        startVideo(network, accepted: 3)
-        wait(for: [settings, probe], timeout: 2)
-    }
-
-    @MainActor func testRemoteAVCProtocolErrorsAndAutomaticLegacyConfigKeepStreamErrors() async throws {
-        let cases: [(Bool, WireMessageType?, String)] = [
-            (true, nil, "Invalid wire-protocol header."),
-            (true, .audio, "Unexpected media or settings during video playback."),
-            (true, .video, "Unexpected video unit."),
-            (true, .videoConfiguration, "Unexpected legacy video configuration."),
-            (false, .videoConfiguration, "Malformed or stale video configuration.")
-        ]
-        for (offer, type, reason) in cases {
-            let (fixture, cleanup) = try videoFixture()
-            defer { cleanup() }
-            let network = fixture.network
-            let owner = startVideo(network, accepted: offer ? 0x04000003 : 3, offer: offer)
-            if let type {
-                network.receiveIdentityWireForTesting(type: type, payload: Data())
-            } else {
-                network.receiveRemoteQualityFrameForTesting(Data(count: WireProtocol.headerSize),
-                    generation: owner.generation, connection: owner.connection)
-            }
-            await drainMainQueue()
-            XCTAssertEqual(network.connectionState, .disconnected(reason: reason))
-        }
-    }
-
     @MainActor func testForgetWaitsForTheAuthenticatedHostResult() async throws {
         for accepted in [true, false] {
             let suite = UUID().uuidString
@@ -365,22 +167,8 @@ final class PairingReconnectRegressionTests: XCTestCase {
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
             let fixture = Fixture(defaults: defaults)
-            let endpoint = service(String(1))
+            let endpoint = service("Fixture A")
             let credential = fixture.pair(endpoint, identity: 1)
-            let original = UUID().uuidString.lowercased()
-            let reused = UUID().uuidString.lowercased()
-            let reusedEndpoint = try XCTUnwrap(DashboardPeer.endpoint(reused, port: 27020))
-            let directory = TrustedHostFingerprintStore(backing: fixture.pins)
-            for host in [original, reused] {
-                let alias = try XCTUnwrap(DashboardPeer.endpoint(host, port: 27020))
-                XCTAssertTrue(directory.save(credential.fingerprint, endpoint: alias, hostID: credential.hostID))
-                for remote in [false, true] {
-                    RecentRemoteHostStore.record(host: host, remoteControl: remote, defaults: defaults)
-                }
-            }
-            let names = PhonePCNameStore(defaults: defaults, directory: directory)
-            names.rename(pin: credential.fingerprint, to: String(1))
-            defaults.set([original: String(1), reused: String(1)], forKey: PhonePCPreferences.namesKey)
             try fixture.saveTarget(endpoint)
             fixture.network.networkQueueForTesting.sync {
                 _ = fixture.pins.save(Data(credential.fingerprint.utf8), fingerprint: "selected-host")
@@ -394,12 +182,6 @@ final class PairingReconnectRegressionTests: XCTestCase {
             XCTAssertFalse(fixture.network.hasReconnectTarget)
             XCTAssertEqual(fixture.network.trustedHostForgetOutcome, .cleanupIncomplete(pcConfirmed: false))
 
-            XCTAssertEqual(RecentRemoteHostStore.load(defaults: defaults).count, 4)
-            XCTAssertEqual(defaults.dictionary(forKey: PhonePCPreferences.namesKey)?.count, 2)
-            XCTAssertEqual(names.name(pin: credential.fingerprint), String(1))
-            let replacement = fixture.pair(reusedEndpoint, identity: 2)
-            names.rename(pin: replacement.fingerprint, to: String(2))
-            defaults.set([original: String(1), reused: String(2)], forKey: PhonePCPreferences.namesKey)
             let relaunched = NetworkManager(userDefaults: defaults)
             relaunched.installTrustedHostStoresForTesting(credentials: fixture.credentials, pins: fixture.pins)
             XCTAssertEqual(relaunched.trustedHostForgetOutcome, .cleanupIncomplete(pcConfirmed: false))
@@ -410,16 +192,6 @@ final class PairingReconnectRegressionTests: XCTestCase {
                 relaunched.networkQueueForTesting.sync {}
             }
             relaunched.networkQueueForTesting.sync { fixture.pins.rejectDelete = { _ in false } }
-            if failedKey == "index." {
-                relaunched.networkQueueForTesting.sync { fixture.pins.rejectRead = { $0.hasPrefix("endpoint.") } }
-                relaunched.retryTrustedHostCleanup()
-                relaunched.networkQueueForTesting.sync {}
-                await drainMainQueue()
-                XCTAssertEqual(relaunched.trustedHostForgetOutcome, .cleanupIncomplete(pcConfirmed: false))
-                XCTAssertEqual(RecentRemoteHostStore.load(defaults: defaults).count, 4)
-                XCTAssertEqual(defaults.dictionary(forKey: PhonePCPreferences.namesKey)?.count, 2)
-                relaunched.networkQueueForTesting.sync { fixture.pins.rejectRead = { _ in false } }
-            }
             relaunched.retryTrustedHostCleanup()
             relaunched.networkQueueForTesting.sync {}
             await drainMainQueue()
@@ -430,18 +202,8 @@ final class PairingReconnectRegressionTests: XCTestCase {
                 XCTAssertNil(fixture.pins.load(fingerprint: index))
                 XCTAssertNil(TrustedHostFingerprintStore(backing: fixture.pins).load(endpoint: endpoint))
                 XCTAssertNil(TrustedHostFingerprintStore(backing: fixture.pins).fingerprintForCleanup(endpoint: endpoint))
-                XCTAssertNil(fixture.pins.load(fingerprint: "selected-host"))
-                XCTAssertEqual(directory.load(), replacement.fingerprint)
-                XCTAssertEqual(directory.load(endpoint: reusedEndpoint), replacement.fingerprint)
+                XCTAssertNil(TrustedHostFingerprintStore(backing: fixture.pins).load())
             }
-            XCTAssertTrue(fixture.isPaired(replacement))
-            XCTAssertNil(names.name(pin: credential.fingerprint))
-            XCTAssertEqual(names.name(pin: replacement.fingerprint), String(2))
-            let remaining = RecentRemoteHostStore.load(defaults: defaults)
-            XCTAssertEqual(remaining.map(\.host), [reused, reused])
-            XCTAssertEqual(remaining.map(\.remoteControl), [true, false])
-            XCTAssertEqual(defaults.dictionary(forKey: PhonePCPreferences.namesKey) as? [String: String],
-                           [reused: String(2)])
         }
     }
 
@@ -512,178 +274,6 @@ final class PairingReconnectRegressionTests: XCTestCase {
         await drainMainQueue()
         XCTAssertFalse(fixture.network.hasReconnectTarget)
         XCTAssertEqual(fixture.network.trustedHostForgetOutcome, .localOnly)
-    }
-
-    @MainActor func testDashboardForgetDispatchProtectsSavedPeerAndRejectsConnectingManager() async throws {
-        let suite = UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let fixture = Fixture(defaults: defaults)
-        let network = fixture.network
-        let title = String(42)
-        func endpoint(_ domain: Int) -> NWEndpoint {
-            .service(name: title, type: DashboardTab.secondDisplay.serviceType, domain: String(domain), interface: nil)
-        }
-        let saved = endpoint(1)
-        let selected = endpoint(2)
-        let retained = fixture.pair(saved, identity: 1)
-        let removed = fixture.pair(selected, identity: 2)
-        try fixture.saveTarget(saved)
-        let directory = TrustedHostFingerprintStore(backing: fixture.pins)
-        let host = UUID().uuidString.lowercased()
-        let cast = try XCTUnwrap(DashboardPeer.endpoint(host, port: 27015))
-        let remote = try XCTUnwrap(DashboardPeer.endpoint(host, port: 27020))
-        XCTAssertTrue(directory.save(retained.fingerprint, endpoint: remote, hostID: retained.hostID))
-        XCTAssertTrue(directory.save(removed.fingerprint, endpoint: cast, hostID: removed.hostID))
-        for mode in [true, false] {
-            RecentRemoteHostStore.record(host: host, remoteControl: mode, defaults: defaults)
-        }
-        defaults.set([host: title], forKey: PhonePCPreferences.namesKey)
-        let cards = PadConnectScreenModel(mode: .secondDisplay, history: []).tabCards(for: .lan,
-            discoveredCasting: [.init(name: title, endpoint: selected)], pinForEndpoint: directory.load(endpoint:),
-            savedReconnectTarget: WifiReconnectTargetStore.load(defaults: defaults), hasReconnectTarget: true)
-        let card = try XCTUnwrap(cards.first { $0.seen })
-        let request = try XCTUnwrap(card.forgetRequest)
-        XCTAssertEqual(request.peer, DashboardPeer(endpoint: selected, pin: removed.fingerprint))
-        XCTAssertNil(request.saved)
-        var attempts: [NWEndpoint] = []
-        network.dialForTesting = { target, _ in attempts.append(target) }
-        network.connect(to: saved)
-        network.networkQueueForTesting.sync {}
-        await drainMainQueue()
-        XCTAssertEqual(attempts, [saved])
-        XCTAssertEqual(network.connectionState, .connecting)
-        card.forget(using: network)
-        network.networkQueueForTesting.sync {}
-        await drainMainQueue()
-        XCTAssertNil(network.trustedHostForgetOutcome)
-        XCTAssertTrue(fixture.isPaired(removed))
-        XCTAssertTrue(fixture.isPaired(retained))
-        XCTAssertEqual(directory.load(endpoint: selected), removed.fingerprint)
-        XCTAssertEqual(RecentRemoteHostStore.load(defaults: defaults).count, 2)
-
-        network.stopForTesting()
-        card.forget(using: network)
-        network.networkQueueForTesting.sync {}
-        await drainMainQueue()
-        XCTAssertEqual(network.trustedHostForgetOutcome, .localOnly)
-        XCTAssertEqual(network.dashboardSavedPeer, DashboardPeer(endpoint: saved, pin: retained.fingerprint))
-        XCTAssertTrue(fixture.isPaired(retained))
-        XCTAssertFalse(fixture.isPaired(removed))
-        XCTAssertNil(directory.load(endpoint: selected))
-        XCTAssertNil(directory.load(endpoint: cast))
-        XCTAssertEqual(directory.load(endpoint: remote), retained.fingerprint)
-        XCTAssertEqual(RecentRemoteHostStore.load(defaults: defaults).map(\.remoteControl), [true])
-        XCTAssertEqual(defaults.dictionary(forKey: PhonePCPreferences.namesKey)?[host] as? String, title)
-    }
-
-    @MainActor func testDashboardSavedCastDispatchRejectsChangedConfirmation() async throws {
-        let suite = UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let fixture = Fixture(defaults: defaults)
-        let saved = service(String(1))
-        let other = service(String(2))
-        let original = fixture.pair(saved, identity: 1)
-        let replacement = fixture.pair(other, identity: 2)
-        try fixture.saveTarget(saved)
-        let directory = TrustedHostFingerprintStore(backing: fixture.pins)
-        let card = try XCTUnwrap(PadConnectScreenModel(mode: .secondDisplay, history: []).tabCards(
-            for: .lan, discoveredCasting: [.init(name: String(1), endpoint: saved)],
-            pinForEndpoint: directory.load(endpoint:), savedReconnectTarget: WifiReconnectTargetStore.load(defaults: defaults),
-            hasReconnectTarget: true).first)
-        var routes: [NWEndpoint] = []
-        fixture.network.reconnectRouteForTesting = { endpoint, pin in
-            routes.append(endpoint)
-            XCTAssertEqual(pin, original.fingerprint)
-        }
-        card.dial()?.dispatch(using: fixture.network)
-        fixture.network.networkQueueForTesting.sync {}
-        XCTAssertEqual(routes, [saved])
-        try fixture.saveTarget(other)
-        card.dial()?.dispatch(using: fixture.network)
-        card.forget(using: fixture.network)
-        fixture.network.networkQueueForTesting.sync {}
-        XCTAssertEqual(routes, [saved])
-        XCTAssertTrue(fixture.isPaired(original))
-        XCTAssertTrue(fixture.isPaired(replacement))
-        try fixture.saveTarget(saved)
-        card.forget(using: fixture.network)
-        fixture.network.networkQueueForTesting.sync {}
-        await drainMainQueue()
-        XCTAssertFalse(fixture.isPaired(original))
-        XCTAssertTrue(fixture.isPaired(replacement))
-        XCTAssertFalse(fixture.network.hasReconnectTarget)
-        XCTAssertEqual(fixture.network.trustedHostForgetOutcome, .localOnly)
-    }
-
-    @MainActor func testDashboardCastForgetClearsContributingUnpinnedSavedRoute() async throws {
-        let suite = UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let fixture = Fixture(defaults: defaults)
-        let host = UUID().uuidString.lowercased()
-        let saved = try XCTUnwrap(DashboardPeer.endpoint(host, port: 27015))
-        let remote = try XCTUnwrap(DashboardPeer.endpoint(host, port: 27020))
-        let identity = fixture.pair(remote, identity: 1)
-        try fixture.saveTarget(saved)
-        let directory = TrustedHostFingerprintStore(backing: fixture.pins)
-        let card = try XCTUnwrap(PadConnectScreenModel(mode: .secondDisplay, history: []).tabCards(
-            for: .lan, pinForHost: { _ in identity.fingerprint }, pinForEndpoint: directory.load(endpoint:),
-            savedReconnectTarget: WifiReconnectTargetStore.load(defaults: defaults), hasReconnectTarget: true).first)
-        var attempted: [NWEndpoint] = []
-        fixture.network.reconnectRouteForTesting = { endpoint, pin in
-            attempted.append(endpoint)
-            XCTAssertNil(pin)
-        }
-        card.dial()?.dispatch(using: fixture.network)
-        fixture.network.networkQueueForTesting.sync {}
-        XCTAssertEqual(attempted, [saved])
-        card.forget(using: fixture.network)
-        fixture.network.networkQueueForTesting.sync {}
-        await drainMainQueue()
-        XCTAssertFalse(fixture.isPaired(identity))
-        XCTAssertFalse(fixture.network.hasReconnectTarget)
-        XCTAssertEqual(fixture.network.trustedHostForgetOutcome, .localOnly)
-    }
-
-    @MainActor func testDashboardForgetOneIdentityPreservesMetadataUntilSuccess() async throws {
-        let suite = UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let fixture = Fixture(defaults: defaults)
-        let hosts = [UUID().uuidString.lowercased(), UUID().uuidString.lowercased()]
-        let directory = TrustedHostFingerprintStore(backing: fixture.pins)
-        let names = PhonePCNameStore(defaults: defaults, directory: directory)
-        for host in hosts {
-            let endpoint = try XCTUnwrap(DashboardPeer.endpoint(host, port: 27020))
-            let credential = fixture.pair(endpoint, identity: 1)
-            names.rename(pin: credential.fingerprint, to: String(1))
-            for remote in [true, false] {
-                RecentRemoteHostStore.record(host: host, remoteControl: remote, defaults: defaults)
-            }
-        }
-        defaults.set([hosts[0]: String(1), hosts[1]: String(2)], forKey: PhonePCPreferences.namesKey)
-        let model = try XCTUnwrap(PhoneConnectScreenModel(capabilities: .init(family: .phone),
-            history: RecentRemoteHostStore.load(defaults: defaults)))
-        let card = try XCTUnwrap(model.tabCards(for: .lan, discovered: [], names: [:], pin: names.pin(host:)).first)
-        fixture.credentials.canDelete = false
-        card.forget(using: fixture.network)
-        fixture.network.networkQueueForTesting.sync {}
-        await drainMainQueue()
-        XCTAssertEqual(fixture.network.trustedHostForgetOutcome, .localFailed(pcConfirmed: false))
-        XCTAssertEqual(names.all.count, 1)
-        XCTAssertEqual(defaults.dictionary(forKey: PhonePCPreferences.namesKey)?.count, 2)
-        XCTAssertEqual(RecentRemoteHostStore.load(defaults: defaults).count, 4)
-        fixture.credentials.canDelete = true
-        card.forget(using: fixture.network)
-        fixture.network.networkQueueForTesting.sync {}
-        await drainMainQueue()
-        XCTAssertEqual(fixture.network.trustedHostForgetOutcome, .localOnly)
-        XCTAssertTrue(names.all.isEmpty)
-        XCTAssertEqual(defaults.dictionary(forKey: PhonePCPreferences.namesKey)?.count, 0)
-        XCTAssertTrue(RecentRemoteHostStore.load(defaults: defaults).isEmpty)
-        for host in hosts { XCTAssertNil(names.pin(host: host)) }
     }
 
     func testReconnectPrefersVerifiedBonjourAndFallsBackToManual() throws {

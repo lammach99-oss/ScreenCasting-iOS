@@ -389,10 +389,10 @@ final class RemoteUdpLaneTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         XCTAssertTrue(RemoteUdpLane.preferred(in: defaults))
         defaults.set(false, forKey: RemoteUdpLane.preferenceKey)
-        var exchange = RemoteFeatureNegotiation.trackpadSession()
+        var exchange = RemoteFeatureNegotiation(requestedFeatures: 0x201f)
         XCTAssertTrue(exchange.begin(now: 0))
         let request = exchange.pong(flags: 0x4000, now: 1, requestRealtimeVideo: RemoteUdpLane.preferred(in: defaults))
-        XCTAssertEqual(request, Data([1,0,0,0,0,0,0,0,0x17,0x20,0,0,0,0,0,0]))
+        XCTAssertEqual(request, Data([1,0,0,0,0,0,0,0,0x1f,0x20,0,0,0,0,0,0]))
     }
 
     func testDescriptionsAndJournalAreRedacted() throws {
@@ -404,151 +404,6 @@ final class RemoteUdpLaneTests: XCTestCase {
     }
 
     #if targetEnvironment(simulator)
-    func testPhoneUnavailableContextKeepsCoverAcrossReadyOfferAndOrdinaryIDR() throws {
-        try replayPhoneStartup(unavailable: true, secure: true, reachable: true)
-    }
-
-    func testPhoneDelayedDefaultAdmitsTCPBeforeUDPConfirmation() throws {
-        try replayPhoneStartup(unavailable: false, secure: true, reachable: true)
-        try replayPhoneStartup(unavailable: false, secure: true, reachable: false)
-    }
-
-    func testPhoneLegacyDesktopDoesNotFenceOnUnavailableContext() throws {
-        try replayPhoneStartup(unavailable: true, secure: false, reachable: true)
-    }
-
-    private func replayPhoneStartup(unavailable: Bool, secure: Bool, reachable: Bool) throws {
-        let suite = UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        defaults.set(secure, forKey: RemoteSecureDesktopState.preferenceKey)
-        let network = NetworkManager(userDefaults: defaults, capabilities: .init(family: .phone))
-        defer { network.stopForTesting() }
-        let wireOffer = try LaneFixtures.vector("offer")
-        let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(wireOffer))
-        let idr = try LaneFixtures.vector("idrAU")
-        let socket = Socket()
-        network.remoteUdpSocketForTesting = socket
-        network.remoteUdpPeerForTesting = reachable ? .hostPort(host: .ipv4(.loopback), port: 27020)
-            : .hostPort(host: RemoteHostAddress.networkHost(UUID().uuidString.lowercased()), port: 27020)
-        network.controlSendForAudioTesting = { _, done in done(nil) }
-        var lines = [String]()
-        var frames = [UInt32]()
-        network.phoneRxDiagnosticForTesting = { lines.append($0) }
-        network.captureTargetDecodeForTesting = { _, sequence, _ in frames.append(sequence) }
-        let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
-        network.beginTransferWriterForTesting()
-        let features = RemoteFeatureNegotiation.realtimeVideo | 3 |
-            (secure ? RemoteFeatureNegotiation.remoteSecureDesktopFeature : 0)
-        network.beginRemoteMonitorForTesting(acceptedFeatures: features, requestUDP: true, requestSecureDesktop: secure)
-        func tls(_ type: WireMessageType, _ bytes: Data, flags: UInt16 = 0, sequence: UInt32 = 0) {
-            network.receiveCaptureTargetWireForTesting(type: type, payload: bytes, flags: flags, sequence: sequence,
-                generation: owner.generation, connection: owner.connection)
-        }
-        let paused = RemoteInputContextCommand(state: 0, desktop: unavailable ? 255 : 1, token: 0,
-            desktopEpoch: 7, left: 0, top: 0, width: 0, height: 0)
-        let ready = RemoteInputContextCommand(state: 1, desktop: 1, token: offer.contextToken,
-            desktopEpoch: 7, left: 0, top: 0, width: 8, height: 8)
-        for context in [paused, paused, ready] {
-            tls(.remoteInputContext, try XCTUnwrap(context.encode()))
-            tls(.pong, Data(count: 16))
-        }
-        let covered = secure && unavailable
-        XCTAssertEqual(network.phoneDesktopForTesting.covered, covered)
-        XCTAssertFalse(network.remoteInputReadyForTesting)
-        for sequence: UInt32 in [40, 41] {
-            tls(.remoteUdpLane, wireOffer)
-            tls(.video, idr, flags: WireProtocol.videoFlagIDR | WireProtocol.videoFlagLengthPrefixed, sequence: sequence)
-        }
-        network.expirePhoneRxForTesting(generation: owner.generation)
-        let desktop = lines.filter { $0.contains("desktop.rx") }
-        XCTAssertEqual(desktop.count, 2)
-        XCTAssertTrue(desktop.first?.contains("context=paused") == true)
-        XCTAssertTrue(desktop.last?.contains("context=ready") == true)
-        XCTAssertTrue(desktop.allSatisfy { $0.contains("secure_desktop=\(secure)") && $0.contains("origin=context") })
-        if covered {
-            XCTAssertFalse(network.remoteInputReadyForTesting)
-            XCTAssertTrue(desktop.first?.contains("old=standard new=unavailable") == true)
-            XCTAssertTrue(desktop.last?.contains("old=unavailable new=standard") == true)
-            XCTAssertTrue(desktop.allSatisfy { $0.contains("covered=true expects_idr=false") })
-        } else {
-            XCTAssertTrue(desktop.allSatisfy { $0.contains("covered=false") })
-        }
-        let result = covered ? "desktop" : (reachable ? "admitted" : "route")
-        XCTAssertEqual(lines.filter { $0.contains("offer.rx") },
-            ["[REMOTE] offer.rx generation=\(owner.generation) decision=\(result)"])
-        let video = covered ? "covered" : "admitted"
-        XCTAssertEqual(lines.filter { $0.contains("video.rx") },
-            ["[REMOTE] video.rx generation=\(owner.generation) decision=\(video)"])
-        XCTAssertFalse(lines.contains { $0.contains("rx.missing") })
-        XCTAssertEqual(network.phoneDesktopForTesting.covered, covered)
-        XCTAssertEqual(frames, covered ? [] : [40, 41])
-        XCTAssertEqual(socket.receive != nil, reachable && !covered)
-    }
-
-    func testPhoneMissingContextAndTransportReportTheirFirstRejections() throws {
-        let suite = UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let network = NetworkManager(userDefaults: defaults, capabilities: .init(family: .phone))
-        defer { network.stopForTesting() }
-        var lines = [String]()
-        network.phoneRxDiagnosticForTesting = { lines.append($0) }
-        let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.wifiRTP, remote: true)
-        network.beginRemoteMonitorForTesting(acceptedFeatures: RemoteFeatureNegotiation.realtimeVideo | 3, requestUDP: true)
-        network.receiveCaptureTargetWireForTesting(type: .remoteUdpLane, payload: try LaneFixtures.vector("offer"),
-            generation: owner.generation, connection: owner.connection)
-        network.expirePhoneRxForTesting(generation: owner.generation)
-        network.receiveCaptureTargetWireForTesting(type: .video, payload: try LaneFixtures.vector("idrAU"),
-            flags: WireProtocol.videoFlagIDR | WireProtocol.videoFlagLengthPrefixed, sequence: 40,
-            generation: owner.generation, connection: owner.connection)
-        XCTAssertEqual(lines, [
-            "[REMOTE] offer.rx generation=\(owner.generation) decision=context",
-            "[REMOTE] rx.missing generation=\(owner.generation) offer=false video=true",
-            "[REMOTE] video.rx generation=\(owner.generation) decision=transport"
-        ])
-        XCTAssertEqual(ConnectionJournal.Event.phoneReceive(.offer("context")).fields,
-                       "remote_rx event=offer.rx decision=context")
-    }
-
-    func testPhoneTimedVideoReportsOnlyAfterReassemblyAndNegotiationRejectionWins() throws {
-        let network = NetworkManager(capabilities: .init(family: .phone))
-        defer { network.stopForTesting() }
-        var lines = [String]()
-        var frames = [UInt32]()
-        network.phoneRxDiagnosticForTesting = { lines.append($0) }
-        network.captureTargetDecodeForTesting = { _, sequence, _ in frames.append(sequence) }
-        network.controlSendForAudioTesting = { _, done in done(nil) }
-        let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
-        network.beginTransferWriterForTesting()
-        network.beginRemoteMonitorForTesting(acceptedFeatures: 0x203, requestRemoteAudio: true)
-        func tls(_ type: WireMessageType, _ bytes: Data, _ sequence: UInt32 = 0) {
-            network.receiveCaptureTargetWireForTesting(type: type, payload: bytes, sequence: sequence,
-                generation: owner.generation, connection: owner.connection)
-        }
-        tls(.remoteUdpLane, try LaneFixtures.vector("offer"))
-        let state = RemoteAudioProtocol.Message.state(phase: .streaming, reason: .none, requestId: 0,
-                                                      audioEpoch: 1, startUs: 1_000_000)
-        tls(.remoteAudioState, try XCTUnwrap(RemoteAudioProtocol.encode(state)))
-        let bytes = try LaneFixtures.vector("idrAU")
-        let flags = UInt8(WireProtocol.videoFlagIDR | WireProtocol.videoFlagLengthPrefixed)
-        let split = bytes.count / 2
-        for offset in [0, split] {
-            XCTAssertFalse(lines.contains { $0.contains("video.rx") })
-            let sequence: UInt32 = offset == 0 ? 40 : 41
-            let end = offset == 0 ? split : bytes.count
-            let fragment = RemoteAudioProtocol.Message.timedVideo(videoFlags: flags, frameSequence: 40,
-                totalBytes: UInt32(bytes.count), offset: UInt32(offset), captureUs: 1_030_000,
-                fragment: bytes.subdata(in: offset..<end))
-            tls(.remoteTimedVideo, try XCTUnwrap(RemoteAudioProtocol.encode(fragment, sequence: sequence)), sequence)
-        }
-        XCTAssertEqual(frames, [40])
-        XCTAssertEqual(lines, [
-            "[REMOTE] offer.rx generation=\(owner.generation) decision=negotiation",
-            "[REMOTE] video.rx generation=\(owner.generation) decision=admitted"
-        ])
-    }
-
     func testStreamingOnActiveLaneKeepsTimedUDPAndRetiresLegacyUDP() throws {
         try checkStreamingCutover(timed: true, streamBeforeCommit: false)
         try checkStreamingCutover(timed: false, streamBeforeCommit: false)
@@ -815,20 +670,5 @@ final class RemoteUdpLaneTests: XCTestCase {
         p.lane.tick()
         XCTAssertEqual(p.ops.last, 14)
         XCTAssertFalse(p.lane.needsTimer)
-    }
-}
-
-extension RemoteUdpLaneTests {
-    func testClassicAVCExcludesUDPAndIncompatibleFeaturesEvenWhenPreferred() throws {
-        var f = RemoteFeatureNegotiation.trackpadSession()
-        XCTAssertTrue(f.begin(now: 0, offerAVC: true))
-        let bytes = try XCTUnwrap(f.pong(flags: 0x4000, now: 1, requestSecureDesktop: true,
-                                       requestRemoteAudio: true, requestRealtimeVideo: true))
-        XCTAssertEqual(RemoteFeaturesMessage.decode(bytes)?.features, 0x04000013)
-        XCTAssertFalse(f.result(flags: 0, payload: RemoteFeaturesMessage(features: 0x04040013).encode(), now: 1))
-        var next = RemoteFeatureNegotiation.trackpadSession()
-        XCTAssertTrue(next.begin(now: 0))
-        let legacy = try XCTUnwrap(next.pong(flags: 0x4000, now: 1, requestRealtimeVideo: true))
-        XCTAssertEqual(RemoteFeaturesMessage.decode(legacy)?.features, 0x242017)
     }
 }

@@ -72,36 +72,16 @@ struct PhonePointerBatch {
     static let inertiaKey = "ScreenCasting.client.input.scrollInertia.v1"
     static let reverseKey = "ScreenCasting.client.input.reverseScroll.v1"
 
-    private let phone: Bool
-    private var remote = false
-    private static let remoteModeKey = "ScreenCasting.client.input.remoteTouchMode.v2"
-
-    private static func castMode(_ defaults: UserDefaults) -> IPadTouchMode {
-        if let raw = defaults.string(forKey: touchModeKey), let mode = IPadTouchMode(rawValue: raw) {
-            return mode
-        }
-        if defaults.object(forKey: RemoteMouseModeStore.key) != nil {
-            return RemoteMouseModeStore.load(defaults: defaults).resolved(for: .finger) == .direct ? .direct : .trackpad
-        }
-        return .direct
-    }
-
-    func setRemoteMode(_ value: Bool) {
-        guard !phone, value != remote else { return }
-        releaseAll()
-        remote = value
-        let saved = defaults.string(forKey: Self.remoteModeKey).flatMap(IPadTouchMode.init(rawValue:))
-        touchMode = value ? (saved ?? .trackpad) : Self.castMode(defaults)
-        engine.mode = touchMode
-    }
-
-    init(defaults: UserDefaults = .standard, clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }, automaticallyTicks: Bool = true, phone: Bool = false) {
+    init(defaults: UserDefaults = .standard, clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }, automaticallyTicks: Bool = true) {
         self.defaults = defaults; self.automaticallyTicks = automaticallyTicks
-        self.phone = phone
-        touchMode = phone ? .trackpad : Self.castMode(defaults)
+        if let raw = defaults.string(forKey: Self.touchModeKey), let mode = IPadTouchMode(rawValue: raw) {
+            touchMode = mode
+        } else if defaults.object(forKey: RemoteMouseModeStore.key) != nil {
+            touchMode = RemoteMouseModeStore.load(defaults: defaults).resolved(for: .finger) == .direct ? .direct : .trackpad
+        } else { touchMode = .direct }
         scrollInertiaEnabled = defaults.object(forKey: Self.inertiaKey) as? Bool ?? true
         reverseScrollEnabled = defaults.bool(forKey: Self.reverseKey)
-        engine = IPadInputEngine(clock: clock, trackpadOnly: phone)
+        engine = IPadInputEngine(clock: clock)
         engine.mode = touchMode; engine.inertiaEnabled = scrollInertiaEnabled; engine.reverseScroll = reverseScrollEnabled
         engine.emit = { [weak self] event in
             guard let self else { return }
@@ -126,9 +106,8 @@ struct PhonePointerBatch {
     /// Tests drive engine.tick directly. Production uses a single main-run-loop ticker.
     func configure(identity: String, point: Bool, type: Bool, direct: Bool, zoom: Bool,
                    reason: String?, batchPhoneInput: Bool = false, sink: @escaping (IPadInputEvent) -> Void) {
-        let direct = direct && !phone
         let replacingScope = self.identity != identity
-        if replacingScope || (canDirect && !direct) || (canPoint && !point) || (canType && !type) {
+        if replacingScope || (canPoint && !point) || (canType && !type) {
             releaseAll()
         }
         if replacingScope {
@@ -157,7 +136,7 @@ struct PhonePointerBatch {
                 if let move = self.phoneMoves.take() { self.sink?(move) }
             }
         }
-        RunLoop.main.add(timer,forMode: .common)
+        RunLoop.main.add(timer, forMode: .common)
         tickTimer = timer
     }
 
@@ -168,13 +147,12 @@ struct PhonePointerBatch {
         engine.setModifier(modifier, state)
     }
     func selectTouchMode(_ mode: IPadTouchMode) {
-        guard !phone, touchMode != mode else { return }
+        guard touchMode != mode else { return }
         guard mode != .trackpad || trackpadAvailable else {
             unavailableReason = "Trackpad requires an updated PC host"; return
         }
         releaseAll(); touchMode = mode; engine.mode = mode
-        defaults.set(mode.rawValue, forKey: remote ? Self.remoteModeKey : Self.touchModeKey)
-        if canPoint || canType { startTickingIfNeeded() }
+        defaults.set(mode.rawValue, forKey: Self.touchModeKey)
         unavailableReason = mode == .direct && !canDirect ? "Direct touch requires an updated PC host" : nil
     }
     func setScrollInertia(_ enabled: Bool) {
@@ -231,22 +209,14 @@ struct PhonePointerBatch {
     func moveAccessibleTarget(_ direction: IPadNudgeDirection, coarse: Bool) {
         guard canPoint else { return }; clearTextHistory?()
         let step: CGFloat = coarse ? 0.05 : 0.005
-        let stepDelta: CGPoint
         switch direction {
-        case .up: stepDelta = CGPoint(x: 0, y: -step)
-        case .down: stepDelta = CGPoint(x: 0, y: step)
-        case .left: stepDelta = CGPoint(x: -step, y: 0)
-        case .right: stepDelta = CGPoint(x: step, y: 0)
+        case .up: accessibleTarget.y -= step
+        case .down: accessibleTarget.y += step
+        case .left: accessibleTarget.x -= step
+        case .right: accessibleTarget.x += step
         }
-        accessibleTarget = CGPoint(x: min(1, max(0, accessibleTarget.x + stepDelta.x)),
-                                   y: min(1, max(0, accessibleTarget.y + stepDelta.y)))
-        if touchMode == .direct && canDirect {
-            engine.withoutCommandRestoration { engine.accessibleMove(to: accessibleTarget) }
-            return
-        }
-        let size = sourceSize ?? CGSize(width: 1200, height: 800)
-        let delta = CGPoint(x: stepDelta.x * size.width, y: stepDelta.y * size.height)
-        engine.withoutCommandRestoration { engine.nudge(delta) }
+        accessibleTarget.x = min(1, max(0, accessibleTarget.x)); accessibleTarget.y = min(1, max(0, accessibleTarget.y))
+        engine.withoutCommandRestoration { engine.accessibleMove(to: accessibleTarget) }
     }
     func showSoftwareKeyboard() { guard canType else { return }; requestSoftwareKeyboard?() }
     static func preview() -> IPadInputSession { IPadInputSession(automaticallyTicks: false) }

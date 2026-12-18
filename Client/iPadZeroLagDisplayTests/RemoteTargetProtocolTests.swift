@@ -38,7 +38,6 @@ final class RemoteTargetProtocolTests: XCTestCase {
                        RemoteMonitorProtocolTests.bytes("01000000000000001300800100000000"))
         XCTAssertEqual(RemoteFeatureNegotiation.knownFeatures & 0x01800000, 0)
         XCTAssertTrue(Target.validFeatures(0x01800013))
-        XCTAssertTrue(Target.validFeatures(0x0180000b))
         for mask: UInt64 in [3, 0x01000003, 0x01800008, 0x01800004, UInt64.max] {
             XCTAssertFalse(Target.validFeatures(mask))
         }

@@ -5,8 +5,7 @@ enum RemoteTargetProtocol {
     static let remoteExtendV1: UInt64 = 1 << 24
 
     static func validFeatures(_ bits: UInt64) -> Bool {
-        bits & targetIntentV1 != 0 && bits & ~(targetIntentV1 | remoteExtendV1 | 0x1b) == 0 &&
-            (bits & 0x18 == 0 || bits & 2 != 0)
+        bits & targetIntentV1 != 0 && bits & ~(targetIntentV1 | remoteExtendV1 | 0x13) == 0
     }
 
     enum Kind: UInt8 { case existing = 1, extend = 2 }

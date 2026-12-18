@@ -212,7 +212,6 @@ private enum AudioWireProtocol {
 ///   2. PIN authentication handshake phase before video payload begins.
 ///   3. Observable ConnectionState for SwiftUI bindings.
 public class NetworkManager: ObservableObject {
-    private static let savedRemoteRequiresSelection = "ScreenCasting.wifi.savedRemoteRequiresSelection.v1"
     private static let lastKnownHostKey = "lastKnownScreenCastingHost.v1"
     private enum ActiveTransportKind: Equatable {
         case wifi
@@ -310,10 +309,8 @@ public class NetworkManager: ObservableObject {
         didSet { if oldValue != usbListenerExplicitlyStarted { refreshAutoAcceptPolicyOnQueue() } }
     }
     private var usbScdpConnection: NWConnection?
-    private var activeDirectTouchCommand: DirectTouchContactCommand?
-    private var remoteDirectLifetime = InputLifetime()
     private var legacyInputLifetime = InputLifetime()
-    private var cursorOwnerOnQueue: CursorOwnershipState?
+    private var activeDirectTouchCommand: DirectTouchContactCommand?
     @Published private(set) var transferSnapshot = DataTransferManager.Snapshot()
     private var dataTransfers: DataTransferManager?
     @Published private(set) var remoteFileStatus: String?
@@ -326,16 +323,6 @@ public class NetworkManager: ObservableObject {
     @Published private(set) var secureSoftwareRoute: SecureSoftwareKeyboard.Route = .committed
     private(set) var unsupportedSecureCharacterCount = 0
     private var remoteSecureDesktop = RemoteSecureDesktopState()
-
-    // Network queue only. Keep no payload, endpoint, token or session identity.
-    private struct PhoneReceiveDiagnostics {
-        let generation: UInt64
-        var deadline: DispatchWorkItem? = nil
-        var context: (state: UInt8, desktop: UInt8)? = nil
-        var sawOffer = false
-        var sawVideo = false
-    }
-    private var phoneRx: PhoneReceiveDiagnostics?
     private let remoteSecureDesktopPublicationClock = ConnectionGenerationClock()
     private var remoteSecureControlIntent = false
     private var remoteTimedVideoLatched = false
@@ -380,7 +367,6 @@ public class NetworkManager: ObservableObject {
         networkQueue.sync {
             remoteUdpLane?.retire(.standby)
             focusParked = true
-            parkRemoteAVCOnQueue()
             focusOutputAllowed = false
             updateRemoteAudioSuspensionOnQueue()
             remoteAudioPlayback.flushRevokedOutput()
@@ -455,7 +441,7 @@ public class NetworkManager: ObservableObject {
             if resume { requestVideoStandbyOnQueue(park: false, generation: binding.transport) }
             focusRevision = remoteFeatures.revision
             focusTransport = binding.transport
-            if focusParked && standby.phase == .idle && !remoteFeatures.selectedAVC {
+            if focusParked && standby.phase == .idle {
                 // No parked acknowledgement to trigger a host resume IDR.
                 sendVideoFeedback(reportDecodeLoss: true)
             }
@@ -464,7 +450,6 @@ public class NetworkManager: ObservableObject {
                 decoder.beginSession(generation: nextMirrorDecoder)
             }
             focusDecoder = decoder.currentSessionGeneration
-            if focusParked { resumeRemoteAVCOnQueue() }
             focusParked = false
         }
     }
@@ -482,7 +467,6 @@ public class NetworkManager: ObservableObject {
             if park {
                 remoteUdpLane?.retire(.standby)
                 focusParked = true
-                parkRemoteAVCOnQueue()
                 resetRemoteTimedVideoOnQueue()
                 decoder.invalidate()
             }
@@ -497,8 +481,7 @@ public class NetworkManager: ObservableObject {
             if focusParked && generation == connectionGeneration {
                 nextMirrorDecoder += 1
                 decoder.beginSession(generation: nextMirrorDecoder)
-                if remoteFeatures.selectedAVC { resumeRemoteAVCOnQueue() }
-                else { sendVideoFeedback(reportDecodeLoss: true) }
+                sendVideoFeedback(reportDecodeLoss: true)
             }
             focusParked = false
             focusOutputAllowed = true
@@ -674,19 +657,7 @@ public class NetworkManager: ObservableObject {
         connectionGenerationClock.current
     }
     var remoteKeyboardGeneration: UInt64 { connectionGenerationClock.current }
-    private var remoteInputConnection = false {
-        didSet {
-            // Track the live dial before commit so a premature picture can report its rejection.
-            if capabilities.family == .phone, !remoteInputConnection || phoneRx?.generation != connectionGeneration {
-                phoneRx?.deadline?.cancel()
-                phoneRx = remoteInputConnection ? PhoneReceiveDiagnostics(generation: connectionGeneration) : nil
-            }
-        }
-    }
-    private var offerRemoteAVC = false
-    private var remoteAVC = RemoteAVCStream()
-    @Published private(set) var remoteVideoPreference: RemoteVideoPreference?
-    @Published private(set) var remoteVideoTransport: String?
+    private var remoteInputConnection = false
     private var remoteUdpRequested = false
     private var remoteUdpAVCGeneration: UInt64?
     private var remoteUdpLane: RemoteUdpLane?
@@ -703,21 +674,14 @@ public class NetworkManager: ObservableObject {
     #endif
     private var standby = RemoteStandbyClient()
     @Published private(set) var videoStandby = RemoteStandbyStatus(generation: 0, negotiated: false, phase: .idle)
-    private var remoteFeatures: RemoteFeatureNegotiation
-    // Explicit iPad choice only. Support still requires a trusted, marked handshake.
-    static let targetPickerEnabled = true
-    private var targetOnQueue: RemoteTargetSession?
-    private var targetTimeout: DispatchWorkItem?
-    private var targetStartSent = false
-    private var targetReceiptSent = false
-    private var targetResetToken: UInt64?
-    @Published private(set) var targetSession: RemoteTargetSession?
-    @Published var targetNotice: String?
+    private var remoteFeatures = RemoteFeatureNegotiation(requestedFeatures: 0x1f | RemoteFeatureNegotiation.remoteVideoStandby)
     private var remoteMonitors = RemoteMonitorState()
     private let remoteMonitorControl = RemoteMonitorControlAuthority()
     private var remoteMonitorAdmission: (requestId: UInt64, inputRevision: UInt64, controlRevision: UInt64)?
     private let remoteMonitorPublicationClock = ConnectionGenerationClock()
     @Published public private(set) var remoteMonitorState = RemoteMonitorState()
+    @Published var shutdownFailure: String?
+    private var shutdownFailureGeneration: UInt64?
     @Published public private(set) var remoteInputFeatures: UInt64 = 0
     @Published public private(set) var remoteInputReady = false
     @Published public private(set) var remoteInputContext: RemoteInputContextCommand?
@@ -758,6 +722,7 @@ public class NetworkManager: ObservableObject {
     @Published public private(set) var captureInputBlocked = false
     @Published private(set) var iPadPointerV2Supported = false
     @Published private(set) var iPadPointerV2Generation: UInt64 = 0
+    private var remoteDirectLifetime = InputLifetime()
     private var captureTargetVideo = CaptureTargetVideoBuffer()
     private var captureTargetMirrorRevisionAtTap: UInt64 = 0
     private var captureTargetDecodeStarted = false
@@ -872,12 +837,6 @@ public class NetworkManager: ObservableObject {
                 completion(.posix(.ECANCELED))
                 return
             }
-            if self.capabilities.family == .pad {
-                // Cast uses its Mirror ticket or Extend lifetime, independent of cursor ownership.
-                let enabled = !self.remoteInputConnection ||
-                    (self.remoteFeatures.accepted & 2 != 0 && self.cursorOwnerOnQueue == .hostActive)
-                guard IPadTrackpadPolicy.permitsWrite(data, enabled: enabled) else { completion(nil); return }
-            }
             guard self.remoteFilePacketIsCurrent(data, startingWrite: true),
                   self.remoteClipboardPacketIsCurrent(data, startingWrite: true) else { completion(.posix(.ECANCELED)); return }
             if self.captureAvailability.inputBlocked && (CaptureAvailabilityProtocol.isNewInputPacket(data) || self.isNewRemoteV2InputPacket(data)) {
@@ -950,8 +909,6 @@ public class NetworkManager: ObservableObject {
         allowsSecureDesktop: { [weak self] in self?.remoteSecureDesktop.supported == true },
         allowsSasAvailability: { [weak self] in self?.remoteSecureDesktop.sasAvailabilitySupported == true },
         allowsRemoteAudio: { [weak self] in self?.mayReceiveRemoteAudio == true },
-        allowsRemoteAVC: { [weak self] in self?.awaitingRemoteAVCConfig == true },
-        allowsRemoteTargets: { [weak self] in self?.targetsNegotiated == true },
         allowsRemoteClipboard: { [weak self] in
             guard let self else { return false }
             return self.remoteClipboardNegotiated || self.castingClipboardParserGeneration == self.connectionGeneration
@@ -1244,11 +1201,6 @@ public class NetworkManager: ObservableObject {
     #if targetEnvironment(simulator)
     var usbListenerFactoryForTesting: (() -> Void)?
     var dialForTesting: ((NWEndpoint, String?) -> Void)?
-    var scheduleConnectionWorkForTesting: ((TimeInterval, DispatchWorkItem) -> Void)?
-    var wifiSocketForTesting: (start: (NWConnection, String?) -> Void, cancel: (NWConnection) -> Void)?
-    private(set) var verifyWifiFingerprintForTesting: ((String, (Bool) -> Void) -> Void)?
-    var phoneResumeCandidateForTesting: ((NWEndpoint) -> Void)?
-    var remoteAVCProbeForTesting: (() -> Bool)?
     #endif
 
     public convenience init(userDefaults: UserDefaults = .standard, receivedFilesDirectory: URL? = nil,
@@ -1260,8 +1212,10 @@ public class NetworkManager: ObservableObject {
     init(userDefaults: UserDefaults = .standard, receivedFilesDirectory: URL? = nil,
                 role: RemoteSlotRole = .primary, capabilities: ClientDeviceCapabilities) {
         self.capabilities = capabilities
-        remoteFeatures = RemoteFeatureNegotiation(requestedFeatures: capabilities.remoteInputFeatureMask | RemoteFeatureNegotiation.remoteVideoStandby)
         self.role = role
+        if !capabilities.allowsCasting {
+            remoteFeatures = RemoteFeatureNegotiation(requestedFeatures: capabilities.remoteInputFeatureMask | RemoteFeatureNegotiation.remoteVideoStandby)
+        }
         streamSettingsDefaults = userDefaults
         trustedHostCleanup = userDefaults.dictionary(forKey: Self.trustedHostCleanupKey) as? [String: Bool] ?? [:]
         remoteClipboardEnabled = userDefaults.bool(forKey: Clipboard.preferenceKey)
@@ -1309,7 +1263,6 @@ public class NetworkManager: ObservableObject {
             [weak self] sequence, generation, succeeded in
             guard let self else { return }
             self.networkQueue.async {
-                if self.remoteFeatures.selectedAVC, self.decoder.currentSessionGeneration != generation { return }
                 if succeeded, self.focusMediaBinding != nil, !self.focusSawDecode,
                    self.focusDecoder == generation, self.decoder.currentSessionGeneration == generation {
                     self.focusSawDecode = true
@@ -1436,11 +1389,12 @@ public class NetworkManager: ObservableObject {
             rejectAdmission(reason)
             return nil
         case .success(let address):
-            guard let endpoint = RemoteSessionPolicy.endpoint(for: address, intent: intent) else {
-                rejectAdmission(.unresolvedService)
-                return nil
+            // Keep the browse interface so same-named services on two links dial their own link.
+            if case .discovered(_, let target) = intent, let link = target?.discoveryLink {
+                guard let host = link.dialHost(address.host) else { rejectAdmission(.unresolvedService); return nil }
+                return .hostPort(host: host, port: 27020)
             }
-            return endpoint
+            return .hostPort(host: RemoteHostAddress.networkHost(address.host), port: 27020)
         }
     }
 
@@ -1456,26 +1410,7 @@ public class NetworkManager: ObservableObject {
         }
     }
 
-    func chooseRemoteTarget(_ intent: RemoteIntent?, ifCurrent peer: DashboardPeer? = nil) {
-        networkQueue.async { [weak self] in
-            guard let self, Self.targetPickerEnabled, self.capabilities.family == .pad,
-                  self.role == .primary, self.focusTransport == nil, self.isForegroundActive,
-                  self.transportState == .idle || self.isDisconnectedOnQueue else { return }
-            if let peer, !self.matchesDashboardPeer(peer) { return }
-            let endpoint: NWEndpoint?
-            if let intent { endpoint = self.admittedEndpoint(intent) }
-            else { endpoint = self.loadWifiReconnectEndpoint() }
-            guard let endpoint, RemoteSessionPolicy.isRemoteControl(endpoint: endpoint),
-                  let pin = self.trustedHostFingerprintStore.load(endpoint: endpoint),
-                  self.trustedCredentialStore.load(fingerprint: pin) != nil else {
-                DispatchQueue.main.async { self.targetNotice = "Verify and pair this PC before choosing a screen." }
-                return
-            }
-            self.beginDialOnQueue(endpoint, intent: intent, targetPin: pin)
-        }
-    }
-
-    private func beginDialOnQueue(_ endpoint: NWEndpoint, intent: RemoteIntent?, targetPin: String? = nil) {
+    private func beginDialOnQueue(_ endpoint: NWEndpoint, intent: RemoteIntent?) {
         guard role.permits(endpoint), transportState == .idle || isDisconnectedOnQueue,
               self.pendingTrustedHostForget == nil,
               !self.wifiTargetHasPendingCleanup(endpoint) else { return }
@@ -1494,26 +1429,13 @@ public class NetworkManager: ObservableObject {
         case .resume?: kind = .persistedTarget
         default: kind = .manual
         }
-        self.connectOnQueue(to: endpoint, expectedFingerprint: targetPin ?? fingerprint, intent: intent,
-                            journalKind: kind, target: targetPin != nil)
+        self.connectOnQueue(to: endpoint, expectedFingerprint: fingerprint, intent: intent, journalKind: kind)
     }
 
     /// The last Wi-Fi PC (saved target, or the legacy typed host) can be reconnected to.
     public var hasReconnectTarget: Bool {
         capabilities.allowsCasting ? savedWifiReconnectTarget?.endpoint != nil : phoneResumeRecord != nil
     }
-
-    var dashboardSavedPeer: DashboardPeer? {
-        if capabilities.allowsCasting {
-            guard let endpoint = savedWifiReconnectTarget?.endpoint else { return nil }
-            return DashboardPeer(endpoint: endpoint, pin: trustedHostFingerprintStore.load(endpoint: endpoint))
-        }
-        guard let record = phoneResumeRecord, let host = record["host"], let pin = record["fingerprint"],
-              let endpoint = DashboardPeer.endpoint(host, port: Self.remoteControlPort) else { return nil }
-        return DashboardPeer(endpoint: endpoint, pin: pin)
-    }
-
-    var dashboardReconnectTarget: WifiReconnectTarget? { savedWifiReconnectTarget }
 
     private var savedWifiReconnectTarget: WifiReconnectTarget? {
         guard role == .primary else { return nil }
@@ -1529,22 +1451,11 @@ public class NetworkManager: ObservableObject {
     }
 
     /// One-tap Reconnect on the connect screen: the same endpoint automatic reconnects use.
-    public func reconnectLastPC() { reconnectSavedPeer(nil) }
-
-    func reconnectLastPC(ifCurrent peer: DashboardPeer) { reconnectSavedPeer(peer) }
-
-    private func matchesDashboardPeer(_ peer: DashboardPeer) -> Bool {
-        guard dashboardSavedPeer == peer else { return false }
-        let pinned = trustedHostFingerprintStore.load(endpoint: peer.endpoint)
-        return pinned == peer.pin || (!capabilities.allowsCasting && pinned == nil)
-    }
-
-    private func reconnectSavedPeer(_ peer: DashboardPeer?) {
+    public func reconnectLastPC() {
         networkQueue.async { [weak self] in
             guard let self else { return }
-            if let peer, !self.matchesDashboardPeer(peer) { return }
             if self.capabilities.allowsCasting { self.publishAutoReconnectAttempt(0) }
-            self.connectSavedWifiOnQueue(explicit: true)
+            self.connectSavedWifiOnQueue()
         }
     }
 
@@ -1553,9 +1464,8 @@ public class NetworkManager: ObservableObject {
     }
 
     private func connectOnQueue(to endpoint: NWEndpoint, expectedFingerprint: String? = nil, intent: RemoteIntent? = nil,
-                                journalKind: ConnectionJournal.EndpointKind = .persistedTarget, target: Bool = false) {
-        guard !target || capabilities.family == .pad else { return }
-        if intent != nil || !capabilities.allowsCasting {
+                                journalKind: ConnectionJournal.EndpointKind = .persistedTarget) {
+        if !capabilities.allowsCasting {
             guard admittedEndpoint(intent ?? .discovered(serviceType: nil, resolved: nil)) == endpoint else { return }
             DispatchQueue.main.async { self.admissionError = nil }
         }
@@ -1565,8 +1475,8 @@ public class NetworkManager: ObservableObject {
         guard !wifiTargetHasPendingCleanup(endpoint) else { return }
         let rollingBack = connectionSwitch.pending?.rollingBack == true
         guard !rollingBack || connectionSwitch.pending?.rollbackRoute == .wifi && endpoint == connectionSelectedEndpoint else { return }
+        reconnectEnabled = !connectionHandoffInProgress
         guard transportState == .idle || isDisconnectedOnQueue else { return }
-        reconnectEnabled = !connectionHandoffInProgress && !target
         committedConnectionRoute = .wifi
         pairedControlGeneration = nil; trustedProofGeneration = nil; connectionAdvertisement = 0
         usbIdentity = USBSessionIdentityProof(); usbReadinessPongWrittenGeneration = nil
@@ -1580,7 +1490,7 @@ public class NetworkManager: ObservableObject {
         _ = connectionGenerationClock.advance()
         resetAutoAcceptOnQueue()
         advanceReceivedRevisionOnQueue()
-        resetPointerSessionOnQueue()
+        resetDirectTouchSessionOnQueue()
         #if targetEnvironment(simulator)
         testingSimulatedWifiSession = false
         #endif
@@ -1595,11 +1505,7 @@ public class NetworkManager: ObservableObject {
         remoteInputConnection = isRemoteControl
         journal(.dial(endpoint, kind: journalKind))
         resetRemoteInputOnQueue()
-        if target {
-            beginTargetOnQueue(endpoint: endpoint)
-        } else {
-            remoteUdpRequested = isRemoteControl && RemoteUdpLane.preferred(in: streamSettingsDefaults)
-        }
+        remoteUdpRequested = isRemoteControl && RemoteUdpLane.preferred(in: streamSettingsDefaults)
 
         DispatchQueue.main.async {
             self.dialedTailnet = WifiReconnectTargetPolicy.isTailnet(endpoint)
@@ -1616,11 +1522,7 @@ public class NetworkManager: ObservableObject {
         reconnectWorkItem?.cancel()
         resetDisplaySession()
         #if targetEnvironment(simulator)
-        if let dialForTesting {
-            setState(.connecting)
-            dialForTesting(endpoint, expectedFingerprint)
-            return
-        }
+        if let dialForTesting { dialForTesting(endpoint, expectedFingerprint); return }
         #endif
         let parameters = buildTLSParameters(for: endpoint, expectedFingerprint: expectedFingerprint)
         let newConnection = makeWifiConnection(to: endpoint, using: parameters)
@@ -1634,10 +1536,6 @@ public class NetworkManager: ObservableObject {
         let generation = connectionGeneration
         let timeout = DispatchWorkItem { [weak self] in
             guard let self, self.connectionGeneration == generation, self.transportState == .connecting else { return }
-            if self.targetOnQueue != nil {
-                if self.wireAuthenticatedGeneration != generation { self.expireTarget(generation) }
-                return
-            }
             self.journal(.failure("setup_timeout", "tcp_tls_deadline"))
             if self.connectionHandoffInProgress {
                 if self.connectionSwitch.pending?.rollingBack == true { self.recoverConnectionControlOnQueue(.connectionLost) }
@@ -1645,29 +1543,12 @@ public class NetworkManager: ObservableObject {
                 return
             }
             print("[IPAD][TIMEOUT] stage=TCP/TLS timeout=8s")
-            self.cancelWifiSetup()
+            self.connection?.cancel()
             self.setState(.disconnected(reason: "Timed out connecting to Windows host."))
         }
         connectionTimeoutWorkItem = timeout
-        scheduleConnectionWork(after: 8, execute: timeout)
-        #if targetEnvironment(simulator)
-        if let socket = wifiSocketForTesting { socket.start(newConnection, expectedFingerprint); return }
-        #endif
+        networkQueue.asyncAfter(deadline: .now() + 8, execute: timeout)
         connection?.start(queue: networkQueue)
-    }
-
-    private func cancelWifiSetup() {
-        #if targetEnvironment(simulator)
-        if let socket = wifiSocketForTesting, let connection { socket.cancel(connection); return }
-        #endif
-        connection?.cancel()
-    }
-
-    private func scheduleConnectionWork(after delay: TimeInterval, execute work: DispatchWorkItem) {
-        #if targetEnvironment(simulator)
-        if let schedule = scheduleConnectionWorkForTesting { schedule(delay, work); return }
-        #endif
-        networkQueue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     /// Port of the remote control service (ScreenCastingRemoteHost) — same protocol, the PC's real screen.
@@ -1675,7 +1556,7 @@ public class NetworkManager: ObservableObject {
 
     /// Connect to the Windows host over TLS using host String IP & port.
     /// - Parameters:
-    ///   - host: Host IP or mDNS hostname (e.g. "192.168.1.10" or "my-pc.local")
+    ///   - host: Host IP or mDNS hostname (e.g. "192.168.1.10" or "LÂM-DESKTOP.local")
     ///   - port: TCP port the Windows NetworkManager listens on (default 27015)
     public func connect(to host: String, port: UInt16 = 27015) {
         guard capabilities.allowsCasting else {
@@ -1815,7 +1696,6 @@ public class NetworkManager: ObservableObject {
             defer { self.recordAppAudioLifecycleDiagnostic(event: "will_resign_active", phase: "applied", foregroundBefore: diagnosticForegroundBefore) }
             self.cancelActiveDirectTouchOnQueue()
             self.isForegroundActive = false
-            if self.targetOnQueue != nil { self.finishTarget(nil); return }
             self.refreshClipboardOnQueue(forceDisable: true)
             self.updateRemoteAudioSuspensionOnQueue()
             self.publishRemoteFileAccessOnQueue()
@@ -1846,9 +1726,7 @@ public class NetworkManager: ObservableObject {
             let diagnosticForegroundBefore = self.isForegroundActive
             self.recordAppAudioLifecycleDiagnostic(event: "did_enter_background", phase: "received", foregroundBefore: diagnosticForegroundBefore)
             defer { self.recordAppAudioLifecycleDiagnostic(event: "did_enter_background", phase: "applied", foregroundBefore: diagnosticForegroundBefore) }
-            self.cancelActiveDirectTouchOnQueue()
             self.isForegroundActive = false
-            if self.targetOnQueue != nil { self.finishTarget(nil); return }
             self.refreshClipboardOnQueue(forceDisable: true)
             self.updateRemoteAudioSuspensionOnQueue()
             self.backgroundRemoteFilesOnQueue()
@@ -2043,7 +1921,6 @@ public class NetworkManager: ObservableObject {
     ///   - y:        Vertical position in logical pixels (0–65535 for normalised use).
     ///   - pressure: Normalised pressure mapped to 0–255 byte range.
     public func sendTouchEvent(type: TouchEventType, x: UInt16, y: UInt16, pressure: UInt8) {
-        guard capabilities.family != .pad else { return }
         let requestedGeneration = connectionGenerationClock.current
         let requestedRevision = mirrorControl.gestureRevision
         let mayStart = mirrorControl.allowsLegacyVirtualInput
@@ -2180,14 +2057,15 @@ public class NetworkManager: ObservableObject {
         }
     }
 
-    /// Ctrl+Alt+Del, Lock or Restart on the PC (remote control sessions only). Restart must be confirmed by the user first.
+    /// Remote control only. Recheck the negotiated capability on the active transport before sending.
     public func sendRemoteCommand(_ command: RemoteHostCommand, confirmed: Bool = false) {
         guard isRemoteControlSession else { return }
         let requestedGeneration = connectionGenerationClock.current
         networkQueue.async { [weak self] in
             guard let self, requestedGeneration == self.connectionGeneration,
                   self.transportState == .streaming,
-                  self.committedTransportGeneration == requestedGeneration else { return }
+                  self.committedTransportGeneration == requestedGeneration,
+                  command.allowed(features: self.remoteFeatures.accepted, confirmed: confirmed) else { return }
             self.sendWireMessage(type: .remoteCommand, payload: command.encode(confirmed: confirmed), sequence: 0)
         }
     }
@@ -2217,234 +2095,11 @@ public class NetworkManager: ObservableObject {
         }
     }
 
-    // MARK: - Staged Remote selection (networkQueue)
-
-    private var targetsNegotiated: Bool {
-        targetOnQueue?.generation == connectionGeneration && remoteInputConnection &&
-            pairedControlGeneration == connectionGeneration && wireAuthenticatedGeneration == connectionGeneration &&
-            RemoteTargetProtocol.validFeatures(remoteFeatures.accepted)
-    }
-
-    private func beginTargetOnQueue(endpoint: NWEndpoint) {
-        guard capabilities.family == .pad else { return }
-        // Only the saved route can auto-resume. A picker attempt elsewhere must leave it alone.
-        if reconnectTargetBelongsTo(endpoint: endpoint, fingerprint: nil) {
-            streamSettingsDefaults.set(true, forKey: Self.savedRemoteRequiresSelection)
-        }
-        reconnectEnabled = false
-        reconnectWorkItem?.cancel()
-        RecentWifiResumeStore.clear(defaults: streamSettingsDefaults)
-        // Request compatible offers. TargetStart carries the explicit screen and mode.
-        remoteFeatures = RemoteFeatureNegotiation(requestedFeatures: RemoteTargetSession.requestedFeatures)
-        targetStartSent = false
-        targetReceiptSent = false
-        targetResetToken = nil
-        targetOnQueue = RemoteTargetSession(generation: connectionGeneration)
-        publishTarget()
-        armTargetTimeout(30)
-    }
-
-    private func armTargetTimeout(_ seconds: TimeInterval) {
-        targetTimeout?.cancel()
-        let generation = connectionGeneration
-        let work = DispatchWorkItem { [weak self] in self?.expireTarget(generation) }
-        targetTimeout = work
-        networkQueue.asyncAfter(deadline: .now() + seconds, execute: work)
-    }
-
-    private func expireTarget(_ generation: UInt64) {
-        guard let session = targetOnQueue, session.generation == generation else { return }
-        if session.stopping { finishTarget(RemoteTargetProtocol.Status.cleanupPending.guidance) }
-        else if session.status == nil { finishTarget("Target selection unavailable.") }
-        else { finishTarget(RemoteTargetProtocol.Status.timedOut.guidance) }
-    }
-
-    private func publishTarget() {
-        guard let session = targetOnQueue else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.connectionGenerationClock.current == session.generation else { return }
-            self.targetSession = session
-        }
-    }
-
-    private func clearTargetOnQueue(_ notice: String?) {
-        targetTimeout?.cancel()
-        targetTimeout = nil
-        targetOnQueue = nil
-        targetResetToken = nil
-        reconnectEnabled = false
-        DispatchQueue.main.async { [weak self] in
-            self?.targetSession = nil
-            self?.targetNotice = notice
-            self?.remoteInputReady = false
-            self?.remoteInputContext = nil
-            self?.remoteInputFeatures = 0
-            self?.cursorOwnershipState = nil
-        }
-    }
-
-    private func finishTarget(_ notice: String?) {
-        guard targetOnQueue != nil else { return }
-        clearTargetOnQueue(notice)
-        stopOnQueue()
-    }
-
-    private func sendTarget(_ packet: RemoteTargetProtocol.Packet) {
-        guard targetsNegotiated, let body = RemoteTargetProtocol.encode(packet) else {
-            finishTarget("Invalid screen selection.")
-            return
-        }
-        sendWireMessage(type: packet.type, payload: body, sequence: 0)
-    }
-
-    func startTarget(_ selection: RemoteTargetSession, target: UInt64, mode: RemoteTargetProtocol.Mode,
-                     access: RemoteTargetProtocol.Access) {
-        networkQueue.async { [weak self] in
-            guard let self, self.targetsNegotiated, self.isForegroundActive,
-                  self.connectionGeneration == selection.generation, self.targetOnQueue?.revision == selection.revision,
-                  self.targetOnQueue?.access == nil else { return }
-            guard let packet = self.targetOnQueue?.start(target: target, mode: mode, access: access,
-                now: ProcessInfo.processInfo.systemUptime) else {
-                self.finishTarget(RemoteTargetProtocol.Status.stale.guidance)
-                return
-            }
-            self.publishTarget()
-            self.armTargetTimeout(20)
-            self.sendTarget(packet)
-        }
-    }
-
-    func cancelTarget(_ generation: UInt64) {
-        networkQueue.async { [weak self] in
-            guard let self, self.targetOnQueue?.generation == generation else { return }
-            self.cancelTargetOnQueue()
-        }
-    }
-
-    private func cancelTargetOnQueue() {
-        guard targetOnQueue?.stopping == false else { return }
-        // Before Start reaches the writer, EOF releases the pending chooser without an unknown request ID.
-        guard targetStartSent, let packet = targetOnQueue?.cancel() else { finishTarget(nil); return }
-        fenceTargetOnQueue()
-        sendTarget(packet)
-    }
-
-    private func fenceTargetOnQueue() {
-        remoteFeatures.invalidateInput()
-        publishRemoteInputOnQueue()
-        publishTarget()
-        decoder.invalidate(waitForCompletion: false)
-        armTargetTimeout(5)
-    }
-
-    private func receiveTarget(_ packet: RemoteTargetProtocol.Packet) {
-        if case let .state(_, status, _, _, _, _, _, _, _, _) = packet {
-            guard targetStartSent || targetOnQueue?.stopping == true,
-                  status != .active || targetReceiptSent else {
-                finishTarget("Unexpected screen selection response.")
-                return
-            }
-        }
-        let previous = targetOnQueue?.status
-        let wasStopping = targetOnQueue?.stopping == true
-        guard targetOnQueue?.receive(packet, features: remoteFeatures.accepted,
-                                     now: ProcessInfo.processInfo.systemUptime) == true,
-              let session = targetOnQueue, let status = session.status else {
-            finishTarget("Unexpected screen selection response.")
-            return
-        }
-        guard previous != status || status == .available else { return }
-        switch status {
-        case .available:
-            armTargetTimeout(max(0, session.deadline - ProcessInfo.processInfo.systemUptime))
-        case .preparing: break
-        case .bound:
-            // No Cast capability exchange, warm video, settings, files or auxiliary transports.
-            committedTransportGeneration = connectionGeneration
-            committedRealtimeMode = RealtimeTransportMode.legacyTLS
-            committedTransportAudioAvailable = false
-            decoder.invalidate(waitForCompletion: false)
-            decoder.clearAdaptiveMedia()
-            beginOwnedDecoderSession(networkGeneration: connectionGeneration)
-            publishTarget()
-            setState(.streaming)
-            return
-        case .presenting: armTargetTimeout(5)
-        case .active:
-            remoteFeatures.acknowledgePresentation(session)
-            publishRemoteInputOnQueue(contextChanged: false)
-            if session.access == .view || remoteFeatures.inputReady || session.inputRevoked { targetTimeout?.cancel() }
-        case .retiring:
-            if !wasStopping { fenceTargetOnQueue() }
-            return
-        case .ended, .cancelled: finishTarget(nil); return
-        default: finishTarget(status.guidance); return
-        }
-        publishTarget()
-    }
-
-    func deliverTargetFrame(route: UInt64, sequence: UInt32, decoder: UInt64, size: CGSize,
-                            render: @escaping () -> Void) {
-        networkQueue.async { [weak self] in
-            guard let self, self.connectionGeneration == route, self.decoder.currentSessionGeneration == decoder,
-                  let session = self.targetOnQueue, session.showsPicture, self.isForegroundActive else { return }
-            guard session.matchesPicture(decoder: decoder, sequence: sequence, size: size) else {
-                self.finishTarget("The picture does not match the selected display.")
-                return
-            }
-            render()
-        }
-    }
-
-    func recordTargetPresentation(route: UInt64, sequence: UInt32, decoder: UInt64, size: CGSize) {
-        networkQueue.async { [weak self] in
-            guard let self, self.targetsNegotiated, self.connectionGeneration == route,
-                  self.decoder.currentSessionGeneration == decoder,
-                  let packet = self.targetOnQueue?.present(route: route, decoder: decoder, sequence: sequence,
-                                                           size: size, visible: self.isForegroundActive) else { return }
-            self.sendTarget(packet)
-        }
-    }
-
-    private func receiveTargetContext(_ header: WireHeader, payload: Data) {
-        guard let session = targetOnQueue, !session.stopping else { return }
-        guard header.flags == 0, let value = RemoteInputContextCommand.decode(payload) else {
-            finishTarget("Invalid control context."); return
-        }
-        if value.state == 0 {
-            guard value.desktop == 0 || value.desktop == 1 else {
-                finishTarget("The desktop changed. Connect again after unlocking the PC.")
-                return
-            }
-            if session.presented && session.access == .control {
-                guard remoteFeatures.inputReady || targetResetToken != nil || session.inputRevoked else {
-                    finishTarget("Control is unavailable. Choose View only to watch this screen.")
-                    return
-                }
-                targetOnQueue?.revokeInput()
-                if session.active { targetTimeout?.cancel() }
-                publishTarget()
-            }
-            remoteFeatures.invalidateInput()
-        } else {
-            guard targetReceiptSent, session.accepts(value), value.token != targetResetToken,
-                  remoteFeatures.context == nil,
-                  remoteFeatures.receiveContext(flags: header.flags, payload: payload) else {
-                finishTarget("Control is unavailable for this screen."); return
-            }
-            remoteFeatures.acknowledgePresentation(session)
-            if remoteFeatures.inputReady { targetTimeout?.cancel() }
-        }
-        targetResetToken = nil
-        publishRemoteInputOnQueue()
-    }
-
     private func beginRemoteFeaturesAfterAuthentication(generation: UInt64) {
         guard remoteInputConnection else { return }
         let pairingPending = activeTransportKind == .wifi &&
             (wifiAuthentication.stage == .paired || wifiAuthentication.stage == .trusted)
-        offerRemoteAVC = offerRemoteAVC && trustedProofGeneration == generation && targetOnQueue == nil
-        if remoteClipboardPreference && pairingPending && !offerRemoteAVC {
+        if remoteClipboardPreference && pairingPending {
             // The host sends AuthResult before PairingSuccess or TrustedAuthResult.
             // Keep enhanced input available if an older host omits that second message.
             networkQueue.asyncAfter(deadline: .now() + 2) { [weak self] in
@@ -2457,7 +2112,7 @@ public class NetworkManager: ObservableObject {
 
     private func beginRemoteFeaturesOnQueue(generation: UInt64) {
         guard generation == connectionGeneration, wireAuthenticatedGeneration == generation,
-              remoteInputConnection, remoteFeatures.begin(now: ProcessInfo.processInfo.systemUptime, offerAVC: offerRemoteAVC) else { return }
+              remoteInputConnection, remoteFeatures.begin(now: ProcessInfo.processInfo.systemUptime) else { return }
         _ = sendClientPing(force: true, purpose: .telemetry, remoteFeaturesProbe: true)
         scheduleRemoteFeaturesTimeout(generation: generation)
     }
@@ -2468,16 +2123,10 @@ public class NetworkManager: ObservableObject {
         networkQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.connectionGeneration == generation,
                   self.wireAuthenticatedGeneration == generation, self.remoteInputConnection else { return }
-            let pending = self.remoteFeatures.offeringAVC
             if self.remoteFeatures.expire(now: ProcessInfo.processInfo.systemUptime) {
                 _ = self.sendClientPing(force: true, purpose: .telemetry, remoteFeaturesProbe: true)
             }
-            if pending && !self.remoteFeatures.offeringAVC { self.resumeLegacyVideoOnQueue() }
             self.scheduleRemoteFeaturesTimeout(generation: generation)
-            if self.targetOnQueue != nil {
-                if self.remoteFeatures.negotiationSettled && !self.targetsNegotiated { self.expireTarget(generation) }
-                return
-            }
             if self.remoteFeatures.negotiationSettled, self.remoteSecureDesktopEnabled { self.beginAdaptiveProbeOnQueue() }
         }
     }
@@ -2485,19 +2134,19 @@ public class NetworkManager: ObservableObject {
     private func publishRemoteInputOnQueue(contextChanged: Bool = true) {
         publishRemoteFileAccessOnQueue()
         if remoteClipboardLease.nonce != nil { tickRemoteClipboard() }
-        let generation = connectionGeneration, context = remoteFeatures.context
-        if context == nil { remoteDirectLifetime = InputLifetime() }
-        let features = targetOnQueue == nil ? remoteFeatures.accepted : remoteFeatures.accepted & 0x1b
+        let generation = connectionGeneration, context = remoteFeatures.context, features = remoteFeatures.accepted
         let ready = remoteFeatures.inputReady
-        // Remote video already includes the Windows cursor. Only Cast sends ownership messages.
-        if remoteInputConnection { cursorOwnerOnQueue = features & 2 != 0 ? .hostActive : nil }
-        let remote = remoteInputConnection, owner = cursorOwnerOnQueue
         let revision = remoteFeatures.revision
         remoteMonitors.receiveContext(context, session: remoteMonitors.session)
         publishRemoteMonitorsOnQueue()
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.connectionGenerationClock.current == generation else { return }
-            if remote { self.cursorOwnershipState = owner }
+            guard let self else { return }
+            // Teardown may have advanced the clock before this reset reaches the main queue.
+            if self.shutdownFailureGeneration == generation && !RemoteFeatureNegotiation.supportsShutdown(features) {
+                self.shutdownFailureGeneration = nil
+                self.shutdownFailure = nil
+            }
+            guard self.connectionGenerationClock.current == generation else { return }
             self.remoteInputContext = context; self.remoteInputFeatures = features; self.remoteInputReady = ready
             if contextChanged { self.remoteInputRevision &+= 1 }
             if self.focusManaged {
@@ -2573,11 +2222,7 @@ public class NetworkManager: ObservableObject {
         remoteFileAccess = nil
         retireRemoteFileIOOnQueue()
         remoteFilePacing = RemoteFileMediaPacing()
-        offerRemoteAVC = false
-        remoteAVC = RemoteAVCStream()
-        activeVideoCodec = .hevc
         remoteFeatures = RemoteFeatureNegotiation(requestedFeatures: capabilities.remoteInputFeatureMask | RemoteFeatureNegotiation.remoteVideoStandby)
-        publishRemoteVideoPreference()
         standby = RemoteStandbyClient()
         publishStandbyOnQueue()
         remoteMonitors.begin(session: UUID(), acceptedFeatures: 0)
@@ -2622,66 +2267,6 @@ public class NetworkManager: ObservableObject {
         sendWireMessage(type: message.type, payload: payload, sequence: 0)
     }
 
-    private func beginPhoneReceiveDiagnostics(generation: UInt64) {
-        guard phoneRx?.generation == generation else { return }
-        let deadline = DispatchWorkItem { [weak self] in
-            self?.summarizePhoneReceive(generation: generation)
-        }
-        phoneRx?.deadline = deadline
-        scheduleConnectionWork(after: 5, execute: deadline)
-    }
-
-    private func summarizePhoneReceive(generation: UInt64) {
-        guard let rx = phoneRx, rx.generation == generation, generation == connectionGeneration,
-              committedTransportGeneration == generation, let deadline = rx.deadline else { return }
-        deadline.cancel()
-        phoneRx?.deadline = nil
-        guard !rx.sawOffer || !rx.sawVideo else { return }
-        phoneReceiveLine(.missing(offer: !rx.sawOffer, video: !rx.sawVideo), generation: generation)
-    }
-
-    private func phoneReceiveLine(_ receipt: ConnectionJournal.PhoneReceive, generation: UInt64) {
-        journal(.phoneReceive(receipt), generation: generation)
-        let line = "[REMOTE] \(receipt.name) generation=\(generation) \(receipt.details)"
-        #if targetEnvironment(simulator)
-        phoneRxDiagnosticForTesting?(line)
-        #endif
-        recordDiagnosticLine(line)
-    }
-
-    private func recordPhoneDesktop(from previous: RemoteSecureDesktopProtocol.Desktop,
-                                    context: RemoteInputContextCommand?, changed: Bool) {
-        guard let rx = phoneRx, rx.generation == connectionGeneration else { return }
-        if let context {
-            guard changed || rx.context?.state != context.state || rx.context?.desktop != context.desktop else { return }
-            phoneRx?.context = (context.state, context.desktop)
-        } else if !changed { return }
-        phoneReceiveLine(.desktop(secure: remoteSecureDesktop.supported, context: context?.state ?? rx.context?.state,
-            old: previous, new: remoteSecureDesktop.desktop, fromContext: context != nil,
-            covered: remoteSecureDesktop.covered, expectsIDR: remoteSecureDesktop.expectsIDR,
-            decoder: decoder.currentSessionGeneration), generation: rx.generation)
-    }
-
-    private func recordPhoneMediaRejection(_ message: WireMessage, generation: UInt64, reason: StaticString) {
-        switch message.header.type {
-        case .remoteUdpLane where message.payload.count == 128: recordPhoneOffer(reason, generation: generation)
-        case .video, .remoteTimedVideo: recordPhoneVideo(reason, generation: generation)
-        default: break
-        }
-    }
-
-    private func recordPhoneOffer(_ decision: StaticString, generation: UInt64) {
-        guard let rx = phoneRx, !rx.sawOffer, rx.generation == generation, generation == connectionGeneration else { return }
-        phoneRx?.sawOffer = true
-        phoneReceiveLine(.offer(decision), generation: generation)
-    }
-
-    private func recordPhoneVideo(_ decision: StaticString, generation: UInt64) {
-        guard let rx = phoneRx, !rx.sawVideo, rx.generation == generation, generation == connectionGeneration else { return }
-        phoneRx?.sawVideo = true
-        phoneReceiveLine(.video(decision), generation: generation)
-    }
-
     private func receiveRemoteSecureDesktopOnQueue(_ header: WireHeader, payload: Data) {
         guard remoteInputConnection, remoteSecureDesktop.supported,
               let message = RemoteSecureDesktopProtocol.decode(type: header.type, payload: payload, flags: header.flags) else {
@@ -2692,13 +2277,12 @@ public class NetworkManager: ObservableObject {
             publishRemoteSecureDesktopOnQueue()
             return
         }
-        let previous = remoteSecureDesktop.desktop
         let change = remoteSecureDesktop.receive(message, adaptiveOwner: qualitySession?.owner != nil,
                                                 timedVideo: remoteTimedVideoLatched)
         if change != .unchanged, case let .state(desktop, phase, _, _, reason, _, _, _) = message {
             recordDiagnosticLine("[REMOTE] secure.state desktop=\(desktop) phase=\(phase) reason=\(reason)")
         }
-        fenceRemoteSecureDesktopOnQueue(change, previous: previous)
+        fenceRemoteSecureDesktopOnQueue(change)
         if change != .reconnect, case let .state(_, .firstFrame, _, _, _, _, _, sequence) = message {
             let generation = connectionGeneration
             networkQueue.asyncAfter(deadline: .now() + 5) { [weak self] in
@@ -2709,13 +2293,8 @@ public class NetworkManager: ObservableObject {
         }
     }
 
-    private func fenceRemoteSecureDesktopOnQueue(_ change: RemoteSecureDesktopState.Change,
-                                                  previous: RemoteSecureDesktopProtocol.Desktop? = nil,
-                                                  context: RemoteInputContextCommand? = nil) {
+    private func fenceRemoteSecureDesktopOnQueue(_ change: RemoteSecureDesktopState.Change) {
         guard change != .unchanged else { return }
-        func recordFence() {
-            if let previous { recordPhoneDesktop(from: previous, context: context, changed: true) }
-        }
         remoteUdpLane?.retire(.desktop)
         resetRemoteTimedVideoOnQueue()
         updateRemoteAudioSuspensionOnQueue()
@@ -2731,125 +2310,15 @@ public class NetworkManager: ObservableObject {
         publishRemoteSecureDesktopOnQueue()
         publishRemoteInputOnQueue()
         if change == .reconnect {
-            recordFence()
             manualReconnectHealthy = false
             handleStreamError("Reconnecting after Windows desktop change.")
             return
         }
-        guard nextMirrorDecoder != UInt64.max else {
-            recordFence()
-            handleStreamError("Decoder identity exhausted."); return
-        }
+        guard nextMirrorDecoder != UInt64.max else { handleStreamError("Decoder identity exhausted."); return }
         nextMirrorDecoder += 1
         decoder.invalidate(waitForCompletion: false)
         decoder.clearAdaptiveMedia()
         decoder.beginSession(generation: nextMirrorDecoder)
-        recordFence()
-    }
-
-    private func publishRemoteVideoPreference() {
-        let generation = connectionGeneration
-        let host = capabilities.family == .pad && targetOnQueue == nil ? remoteAudioHostID : nil
-        let preference = host.map { ClientStreamSettingsStore.remoteVideo(hostID: $0, defaults: streamSettingsDefaults) }
-        let transport = remoteFeatures.selectedAVC ? (remoteAVC.presented ? "H.264 over TLS" : "Starting H.264") :
-            (remoteFeatures.offeringAVC ? "Checking compatibility" : "HEVC")
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.connectionGenerationClock.current == generation else { return }
-            self.remoteVideoPreference = preference
-            self.remoteVideoTransport = preference == nil ? nil : transport
-        }
-    }
-
-    // Resolve the pairing again on every edit. A stale row must not recreate a forgotten pin.
-    func savedRemoteVideo(for endpoint: NWEndpoint, setting preference: RemoteVideoPreference? = nil,
-                          completion: @escaping (RemoteVideoPreference?) -> Void) {
-        networkQueue.async { [weak self] in
-            guard let self, self.capabilities.family == .pad,
-                  self.transportState == .idle || self.isDisconnectedOnQueue,
-                  RemoteSessionPolicy.isRemoteControl(endpoint: endpoint),
-                  !self.wifiTargetHasPendingCleanup(endpoint),
-                  let fingerprint = self.trustedHostFingerprintStore.load(endpoint: endpoint),
-                  let id = self.trustedCredentialStore.load(fingerprint: fingerprint)?.hostID else {
-                DispatchQueue.main.async { completion(nil) }
-                return
-            }
-            if let preference {
-                ClientStreamSettingsStore.saveRemoteVideo(preference, hostID: id, defaults: self.streamSettingsDefaults)
-            }
-            let current = ClientStreamSettingsStore.remoteVideo(hostID: id, defaults: self.streamSettingsDefaults)
-            DispatchQueue.main.async { completion(current) }
-        }
-    }
-
-    func setRemoteVideoPreference(_ preference: RemoteVideoPreference) {
-        let generation = connectionGenerationClock.current
-        networkQueue.async { [weak self] in
-            guard let self, self.connectionGeneration == generation, self.capabilities.family == .pad,
-                  self.targetOnQueue == nil, self.activeTransportKind == .wifi, let id = self.remoteAudioHostID,
-                  let endpoint = self.connectionSelectedEndpoint, let fingerprint = self.verifiedHostFingerprint,
-                  self.trustedCredential?.fingerprint == fingerprint,
-                  ClientStreamSettingsStore.remoteVideo(hostID: id, defaults: self.streamSettingsDefaults) != preference else { return }
-            ClientStreamSettingsStore.saveRemoteVideo(preference, hostID: id, defaults: self.streamSettingsDefaults)
-            self.teardownCurrentSession()
-            self.setState(.disconnected(reason: "Reconnecting to change video mode"))
-            self.connectOnQueue(to: endpoint, expectedFingerprint: fingerprint)
-        }
-    }
-
-    private func resumeLegacyVideoOnQueue() {
-        remoteFeatures.lockLegacyVideo()
-        publishRemoteVideoPreference()
-        requestCurrentSettingsIfNeeded(generation: connectionGeneration)
-        beginAdaptiveProbeOnQueue()
-    }
-
-    private var awaitingRemoteAVCConfig: Bool {
-        remoteInputConnection && remoteFeatures.selectedAVC && remoteAVC.preferencesSent && remoteAVC.deadline != nil &&
-            targetOnQueue == nil && remoteAudioHostID != nil && activeTransportKind == .wifi
-    }
-
-    private func failRemoteAVCOnQueue() {
-        reconnectEnabled = false
-        handleStreamError("H.264 video unavailable on this PC. Choose Automatic video and reconnect.")
-    }
-
-    private func receiveRemoteAVCConfig(_ payload: Data, generation: UInt64) {
-        guard awaitingRemoteAVCConfig, let config = RemoteAVCConfiguration(payload),
-              remoteAVC.prepare(config, now: ProcessInfo.processInfo.systemUptime) else {
-            failRemoteAVCOnQueue()
-            return
-        }
-        let ready = decoder.configureH264(sps: config.sps, pps: config.pps)
-        guard let ack = remoteAVC.installed(serial: config.serial, generation: decoder.currentSessionGeneration,
-                                            ready: ready) else { failRemoteAVCOnQueue(); return }
-        if ready {
-            activeVideoCodec = .h264
-            if focusParked { parkRemoteAVCOnQueue(); decoder.invalidate() }
-        } else {
-            reconnectEnabled = false
-        }
-        sendWireMessage(type: .videoConfigAckV2, payload: ack, sequence: 0) { [weak self] error in
-            guard let self, self.connectionGeneration == generation else { return }
-            if !ready { self.failRemoteAVCOnQueue() }
-            else if error != nil { self.handleStreamError("Video configuration acknowledgement failed.") }
-        }
-    }
-
-    private func parkRemoteAVCOnQueue() {
-        guard remoteFeatures.selectedAVC else { return }
-        remoteAVC.park()
-        remoteFeatures.parkAVC()
-        publishRemoteInputOnQueue(contextChanged: false)
-    }
-
-    private func resumeRemoteAVCOnQueue() {
-        guard remoteFeatures.selectedAVC, let config = remoteAVC.configuration else { return }
-        guard decoder.configureH264(sps: config.sps, pps: config.pps),
-              remoteAVC.resume(serial: config.serial, generation: decoder.currentSessionGeneration) else {
-            failRemoteAVCOnQueue()
-            return
-        }
-        sendVideoFeedback(reportDecodeLoss: true)
     }
 
     private var remoteAudioHostID: Data? {
@@ -2896,7 +2365,7 @@ public class NetworkManager: ObservableObject {
     private func publishRemoteAudioOnQueue() {
         let preferred = remoteAudio.preferred
         let status: String?
-        if !remoteAudioFeaturesReceived || remoteAudioHostID == nil || remoteFeatures.selectedAVC {
+        if !remoteAudioFeaturesReceived || remoteAudioHostID == nil {
             status = nil
         } else if !preferred {
             status = remoteAudioRequested ? "" : "Turning audio on requires a reconnect."
@@ -2989,7 +2458,6 @@ public class NetworkManager: ObservableObject {
         let header = message.header
         guard mayReceiveRemoteAudio, let value = RemoteAudioProtocol.decode(type: header.type, payload: message.payload,
                                                                            flags: header.flags, sequence: header.sequence) else {
-            if header.type == .remoteTimedVideo { recordPhoneVideo("framing", generation: generation) }
             handleStreamError("Invalid remote audio framing.")
             return
         }
@@ -3018,21 +2486,17 @@ public class NetworkManager: ObservableObject {
             }
         case let .timedVideo(flags, frame, total, offset, captureUs, fragment):
             guard remoteTimedVideoLatched else {
-                recordPhoneVideo("negotiation", generation: generation)
                 handleStreamError("Timed video arrived before remote audio streaming.")
                 return
             }
-            if standby.dropsVideo || focusParked { recordPhoneVideo("standby", generation: generation); return }
-            if remoteUdpLane?.state == .active || remoteUdpLane?.state == .fallbackPending {
-                recordPhoneVideo("transport", generation: generation); return
-            }
+            if standby.dropsVideo || focusParked { return }
+            if remoteUdpLane?.state == .active || remoteUdpLane?.state == .fallbackPending { return }
             if offset == 0 && remoteTimedVideo.hasPartial { recoverRemoteTimedVideoOnQueue() }
             switch remoteTimedVideo.push(flags: flags, frame: frame, total: total, offset: offset,
                                          captureUs: captureUs, fragment: fragment, receivedAt: message.firstByteAt) {
             case .partial:
                 break
             case .recover:
-                recordPhoneVideo("reassembly", generation: generation)
                 recoverRemoteTimedVideoOnQueue()
             case .complete(let unit):
                 let header = WireHeader(type: .video, flags: UInt16(unit.flags), payloadLength: unit.bytes.count, sequence: unit.frame)
@@ -3467,7 +2931,7 @@ public class NetworkManager: ObservableObject {
         case .result(_, let applied, _, _):
             guard transfer.awaitingResult else { return }
             clearRemoteClipboardTransfer()
-            noticeRemoteClipboard(applied ? "Clipboard sent to PC." : "The PC couldn't apply this clipboard item.", grant: grant)
+            noticeRemoteClipboard(applied ? "Clipboard sent to PC." : "The PC couldn?t apply this clipboard item.", grant: grant)
         case .cancel:
             clearRemoteClipboardTransfer()
             noticeRemoteClipboard(nil, grant: grant)
@@ -3525,7 +2989,7 @@ public class NetworkManager: ObservableObject {
                               self.remoteClipboardTransfer?.offer.prefix == offer.prefix else { return }
                         self.clearRemoteClipboardTransfer()
                         self.sendRemoteClipboard(.result(offer.prefix, reason == .ok, reason, UInt64(truncatingIfNeeded: appliedRevision)))
-                        self.noticeRemoteClipboard(reason == .ok ? "Clipboard received from PC." : "This clipboard item couldn't be applied.", grant: grant)
+                        self.noticeRemoteClipboard(reason == .ok ? "Clipboard received from PC." : "This clipboard item couldn?t be applied.", grant: grant)
                     }
                 }
                 if let content {
@@ -3626,46 +3090,7 @@ public class NetworkManager: ObservableObject {
     }
 
     private func remoteInputPacketIsCurrent(_ data: Data) -> Bool {
-        guard data.count >= 16, let type = WireMessageType(rawValue: data[5]) else { return targetOnQueue == nil }
-        if let session = targetOnQueue {
-            guard data.loadLittleEndian(UInt32.self, at: 0) == WireProtocol.magic else { return false }
-            switch type {
-            case .targetHello, .trustedDeviceProof: return true
-            case .ping, .pong, .remoteFeaturesRequest: return pairedControlGeneration == connectionGeneration
-            case .targetStart:
-                guard targetsNegotiated, session.access != nil, !session.stopping, !targetStartSent else { return false }
-                targetStartSent = true
-                return true
-            case .targetCancel: return targetsNegotiated && session.stopping
-            case .targetPresented:
-                guard targetsNegotiated, session.presented, !session.stopping, !targetReceiptSent else { return false }
-                targetReceiptSent = true
-                return true
-            case .remoteInputReset: return targetsNegotiated
-            case .remotePointer, .remoteScanKey, .remoteDirectTouch, .remoteCommittedText:
-                guard session.active, !session.inputRevoked, remoteFeatures.inputReady else { return false }
-            default: return false
-            }
-        } else if (129...134).contains(type.rawValue) { return false }
-        if remoteFeatures.selectedAVC && type == .videoPreferencesV1 {
-            guard remoteAVC.deadline != nil, !remoteAVC.preferencesSent else { return false }
-            remoteAVC.preferencesSent = true
-            return true
-        }
-        if remoteFeatures.selectedAVC && type == .videoConfigAckV2 {
-            return remoteAVC.startACK(Data(data.dropFirst(WireProtocol.headerSize)))
-        }
-        if remoteFeatures.blocksLegacyMedia {
-            switch type {
-            case .remoteUdpLane, .remoteVideoStandby, .remoteAudioSet, .remoteSecureDesktopRequest,
-                 .remoteMonitorCatalogueRequest, .remoteMonitorSelectRequest, .settingsGet, .settingsUpdate,
-                 .qualityHello, .qualityPolicySet, .qualityFeedback, .qualityConfigurationAck,
-                 .keyboardInput, .pointerInput, .textCommit, .directTouchContact, .iPadPointerV2:
-                return false
-            case .remoteCommand where !remoteFeatures.inputReady: return false
-            default: break
-            }
-        }
+        guard data.count >= 16, let type = WireMessageType(rawValue: data[5]) else { return true }
         if type == .remoteUdpLane {
             return remoteUdpLane?.permitsWrite(Data(data.dropFirst(WireProtocol.headerSize))) == true
         }
@@ -3724,16 +3149,10 @@ public class NetworkManager: ObservableObject {
             return remoteFeatures.maySend(feature: 1, token: key.token)
         case .remotePointer:
             guard let pointer = RemotePointerCommand.decode(payload) else { return false }
-            if pointer.kind == 0 {
-                guard capabilities.family == .pad, remoteFeatures.context?.desktop == 1,
-                      targetOnQueue == nil || remoteFeatures.accepted & 8 != 0 else { return false }
-            }
             return remoteFeatures.maySend(feature: pointer.kind == 4 ? 0x12 : 2, token: pointer.token)
         case .remoteDirectTouch:
-            guard capabilities.family == .pad, let command = RemoteDirectTouchCommand.decode(payload),
-                  remoteFeatures.context?.desktop == 1,
-                  command.terminal || !displayRequestGate.isInputSuppressed else { return false }
-            return remoteFeatures.maySend(feature: 8, token: command.token)
+            guard let contact = RemoteDirectTouchCommand.decode(payload) else { return false }
+            return remoteFeatures.maySend(feature: 8, token: contact.token) && remoteFeatures.context?.desktop == 1
         case .remoteCommittedText:
             guard let text = RemoteCommittedTextCommand.decode(payload) else { return false }
             return remoteFeatures.maySend(feature: 1, token: text.token)
@@ -3771,7 +3190,6 @@ public class NetworkManager: ObservableObject {
         }
     }
     public func sendRemotePointer(_ command: RemotePointerCommand, expectedGeneration: UInt64) {
-        guard capabilities.family == .pad || command.kind != 0 else { return }
         networkQueue.async { [weak self] in
             guard let self, self.remoteInputConnection, self.connectionGeneration == expectedGeneration,
                   self.transportState == .streaming, self.committedTransportGeneration == expectedGeneration,
@@ -3786,10 +3204,7 @@ public class NetworkManager: ObservableObject {
             guard let self, self.remoteInputConnection, self.connectionGeneration == expectedGeneration,
                   self.wireAuthenticatedGeneration == expectedGeneration, self.remoteFeatures.accepted != 0,
                   self.remoteFeatures.context?.token == command.token, let payload = command.encode() else { return }
-            // A local pause retires the input token. Only the host can revoke control.
-            if self.targetOnQueue != nil { self.targetResetToken = command.token }
-            self.remoteFeatures.invalidateInput()
-            self.publishRemoteInputOnQueue()
+            self.remoteFeatures.invalidateInput(); self.publishRemoteInputOnQueue()
             self.sendWireMessage(type: .remoteInputReset, payload: payload, sequence: 0)
         }
     }
@@ -3801,31 +3216,14 @@ public class NetworkManager: ObservableObject {
         }
     }
 
-    private func resetPointerSessionOnQueue() {
+    private func resetDirectTouchSessionOnQueue() {
         legacyInputLifetime = InputLifetime()
-        activeDirectTouchCommand = nil
         remoteDirectLifetime = InputLifetime()
-        cursorOwnerOnQueue = nil
+        activeDirectTouchCommand = nil
         let generation = connectionGenerationClock.current
         DispatchQueue.main.async { [weak self] in
             guard let self, self.connectionGenerationClock.current == generation else { return }
             self.cursorOwnershipState = nil
-        }
-    }
-
-    func sendIPadPointerV2(_ command: IPadPointerV2Command, expectedGeneration: UInt64, revision: UInt64) {
-        guard capabilities.family == .pad || command.kind != 0 else { return }
-        networkQueue.async { [weak self] in
-            guard let self, self.connectionGeneration == expectedGeneration,
-                  self.wireAuthenticatedGeneration == expectedGeneration,
-                  self.committedTransportGeneration == expectedGeneration, self.transportState == .streaming,
-                  !self.remoteInputConnection, self.connectionAdvertisement & IPadPointerV2Command.capability != 0,
-                  let payload = command.encode(),
-                  command.terminal || !self.displayRequestGate.isInputSuppressed,
-                  self.legacyInputLifetime.accept(kind: .iPadPointerV2, payload: payload,
-                    generation: expectedGeneration, revision: 0,
-                    mayStart: revision == self.mirrorControl.gestureRevision && self.mirrorControl.allowsLegacyVirtualInput && !self.captureAvailability.inputBlocked) else { return }
-            self.sendWireMessage(type: .iPadPointerV2, payload: payload, sequence: 0)
         }
     }
 
@@ -3840,8 +3238,23 @@ public class NetworkManager: ObservableObject {
         sendWireMessage(type: .directTouchContact, payload: cancel.encode(), sequence: 0)
     }
 
+    func sendIPadPointerV2(_ command: IPadPointerV2Command, expectedGeneration: UInt64, revision: UInt64) {
+        networkQueue.async { [weak self] in
+            guard let self, self.connectionGeneration == expectedGeneration,
+                  self.wireAuthenticatedGeneration == expectedGeneration,
+                  self.committedTransportGeneration == expectedGeneration, self.transportState == .streaming,
+                  !self.remoteInputConnection, self.connectionAdvertisement & IPadPointerV2Command.capability != 0,
+                  let payload = command.encode(),
+                  command.terminal || !self.displayRequestGate.isInputSuppressed,
+                  self.legacyInputLifetime.accept(kind: .iPadPointerV2, payload: payload,
+                    generation: expectedGeneration, revision: 0,
+                    mayStart: revision == self.mirrorControl.gestureRevision && self.mirrorControl.allowsLegacyVirtualInput && !self.captureAvailability.inputBlocked) else { return }
+            self.sendWireMessage(type: .iPadPointerV2, payload: payload, sequence: 0)
+        }
+    }
+
     func sendRemoteDirectTouch(_ command: RemoteDirectTouchCommand, expectedGeneration: UInt64) {
-        guard capabilities.family == .pad else { return }
+        guard capabilities.allowsCasting else { return }
         networkQueue.async { [weak self] in
             guard let self, self.remoteInputConnection, self.connectionGeneration == expectedGeneration,
                   self.transportState == .streaming, self.committedTransportGeneration == expectedGeneration,
@@ -3856,12 +3269,12 @@ public class NetworkManager: ObservableObject {
     }
 
     public func sendDirectTouchContact(_ command: DirectTouchContactCommand) {
-        guard capabilities.family == .pad else { return }
+        guard capabilities.allowsCasting else { return }
         let requestedGeneration = connectionGenerationClock.current
         let requestedRevision = mirrorControl.gestureRevision
         let mayStart = mirrorControl.allowsLegacyVirtualInput
         networkQueue.async { [weak self] in
-            guard let self, !self.remoteInputConnection, requestedGeneration == self.connectionGeneration,
+            guard let self, requestedGeneration == self.connectionGeneration,
                   self.transportState == .streaming,
                   self.committedTransportGeneration == requestedGeneration,
                   command.contactID != 0,
@@ -3874,7 +3287,7 @@ public class NetworkManager: ObservableObject {
             }
             guard self.legacyInputLifetime.accept(kind: .directTouch, payload: command.encode(),
                 generation: requestedGeneration, revision: 0,
-                mayStart: mayStart && !self.captureAvailability.inputBlocked && requestedRevision == self.mirrorControl.gestureRevision && self.mirrorControl.allowsLegacyVirtualInput && !self.displayRequestGate.isInputSuppressed) else { return }
+                mayStart: mayStart && requestedRevision == self.mirrorControl.gestureRevision && self.mirrorControl.allowsLegacyVirtualInput && !self.displayRequestGate.isInputSuppressed) else { return }
             self.activeDirectTouchCommand = command.phase == .up || command.phase == .cancel ? nil : command
             self.sendWireMessage(type: .directTouchContact, payload: command.encode(), sequence: 0,
                 movement: command.phase == .update)
@@ -3895,7 +3308,7 @@ public class NetworkManager: ObservableObject {
                     inputSuppressed: self.displayRequestGate.isInputSuppressed) else {
                 return
             }
-            guard !self.remoteInputConnection || (self.capabilities.family == .phone && self.remoteFeatures.accepted & 2 == 0) else { return }
+            guard !self.remoteInputConnection || self.remoteFeatures.accepted & 2 == 0 else { return }
             guard self.legacyInputLifetime.accept(kind: .pointer, payload: command.encode(),
                 generation: requestedGeneration, revision: 0,
                 mayStart: mayStart && requestedRevision == self.mirrorControl.gestureRevision && self.mirrorControl.allowsLegacyVirtualInput && !self.displayRequestGate.isInputSuppressed) else { return }
@@ -4043,7 +3456,7 @@ public class NetworkManager: ObservableObject {
         reason: String
     ) -> DesiredSettingsSendResult {
         dispatchPrecondition(condition: .onQueue(networkQueue))
-        guard !remoteFeatures.blocksLegacyMedia, transportState == .streaming,
+        guard transportState == .streaming,
               wireAuthenticatedGeneration == connectionGeneration,
               committedTransportGeneration == connectionGeneration,
               !awaitingCastingSettingsIdentity, let desired = desiredSettingsForUpdate else {
@@ -4081,7 +3494,7 @@ public class NetworkManager: ObservableObject {
 
     private func requestCurrentSettingsIfNeeded(generation: UInt64) {
         dispatchPrecondition(condition: .onQueue(networkQueue))
-        guard !remoteFeatures.blocksLegacyMedia, generation == connectionGeneration,
+        guard generation == connectionGeneration,
               wireAuthenticatedGeneration == generation,
               committedTransportGeneration == generation,
               settingsSyncPolicy.shouldRequestSettings(
@@ -4098,47 +3511,23 @@ public class NetworkManager: ObservableObject {
             sequence: requestID)
     }
 
-    // A dashboard confirmation is offline and immutable. Never resolve it via the current session.
-    func forgetTrustedHost(_ request: DashboardForget) {
-        networkQueue.async { [weak self] in
-            guard let self, self.transportState == .idle || self.isDisconnectedOnQueue,
-                  self.pendingTrustedHostForget == nil,
-                  request.matches(saved: self.dashboardSavedPeer, pin: self.trustedHostFingerprintStore.load(endpoint:))
-            else { return }
-            if let pin = request.peer.pin {
-                self.removeLocalTrust(pin, endpoint: request.peer.endpoint, confirmed: false, closeSession: false,
-                                      confirmedSaved: request.saved)
-            } else {
-                if let saved = request.saved, saved.endpoint == request.peer.endpoint {
-                    self.clearSavedReconnectTarget()
-                }
-                DashboardCleanup(pin: nil, endpoints: [request.peer.endpoint], defaults: self.streamSettingsDefaults,
-                                 lookup: self.trustedHostFingerprintStore.load(endpoint:))
-                    .apply(defaults: self.streamSettingsDefaults)
-                self.publishTrustedHostForgetOutcome(.savedTargetRemoved)
-            }
-        }
-    }
-
-    public func forgetTrustedHost(host: String, port: UInt16) {
+    public func forgetTrustedHost(host: String, port: UInt16, expectedFingerprint: String? = nil) {
         guard let port = NWEndpoint.Port(rawValue: port) else { return }
-        forgetTrustedHost(endpoint: .hostPort(host: RemoteHostAddress.networkHost(host), port: port))
+        requestTrustedHostForget(endpoint: .hostPort(host: RemoteHostAddress.networkHost(host), port: port),
+                                 useCurrentSession: false, expectedFingerprint: expectedFingerprint)
     }
     public func forgetTrustedHost(endpoint requestedEndpoint: NWEndpoint? = nil) {
         requestTrustedHostForget(endpoint: requestedEndpoint, useCurrentSession: false)
     }
 
-    func forgetCurrentTrustedHost(expectedGeneration: UInt64? = nil) {
-        requestTrustedHostForget(endpoint: nil, useCurrentSession: true, expectedGeneration: expectedGeneration)
+    func forgetCurrentTrustedHost() {
+        requestTrustedHostForget(endpoint: nil, useCurrentSession: true)
     }
 
     private func requestTrustedHostForget(endpoint requestedEndpoint: NWEndpoint?, useCurrentSession: Bool,
-                                          expectedGeneration: UInt64? = nil) {
+                                          expectedFingerprint: String? = nil) {
         networkQueue.async { [weak self] in
             guard let self else { return }
-            if let expectedGeneration {
-                guard self.connectionGeneration == expectedGeneration, self.transportState == .streaming else { return }
-            }
             let incumbent = self.trustedCredential
             let endpoint: NWEndpoint?
             let currentFingerprint: String?
@@ -4152,12 +3541,17 @@ public class NetworkManager: ObservableObject {
                 currentFingerprint = nil
             }
             let fingerprint = currentFingerprint ?? endpoint.flatMap { self.trustedHostFingerprintStore.load(endpoint: $0) }
+            if let expectedFingerprint, fingerprint != expectedFingerprint {
+                self.publishTrustedHostForgetOutcome(.localFailed(pcConfirmed: false))
+                return
+            }
             guard let fingerprint else {
                 let removed = self.reconnectTargetBelongsTo(endpoint: endpoint, fingerprint: nil)
                 if removed { self.clearSavedReconnectTarget() }
                 self.publishTrustedHostForgetOutcome(removed ? .savedTargetRemoved : .noSavedPairing)
                 return
             }
+            RemoteWakeAttempts.shared.cancel(fingerprint)
 
             let generation = self.connectionGeneration
             guard self.transportState == .streaming, self.wireAuthenticatedGeneration == generation,
@@ -4185,37 +3579,9 @@ public class NetworkManager: ObservableObject {
 
     func retryTrustedHostCleanup() {
         networkQueue.async { [weak self] in
-            guard let self, self.transportState.canChooseHost || self.transportState == .streaming,
-                  let (fingerprint, pcConfirmed) = self.trustedHostCleanup.first else { return }
+            guard let self, let (fingerprint, pcConfirmed) = self.trustedHostCleanup.first else { return }
             self.removeLocalTrust(fingerprint, endpoint: nil, confirmed: pcConfirmed, closeSession: true)
         }
-    }
-
-    // Keep the original confirmation map readable across upgrades. Save its inventory first.
-    private func pendingCleanupTargets(for fingerprint: String, saved: DashboardPeer?) throws -> [WifiReconnectTarget] {
-        let key = Self.trustedHostCleanupKey + "." + fingerprint
-        if trustedHostCleanup[fingerprint] != nil, let data = streamSettingsDefaults.data(forKey: key) {
-            return try JSONDecoder().decode([WifiReconnectTarget].self, from: data)
-        }
-        var targets = try trustedHostFingerprintStore.cleanupTargets(for: fingerprint)
-        // Older endpoint records lack a target. Recover only aliases whose stored owner matches.
-        for entry in RecentRemoteHostStore.load(defaults: streamSettingsDefaults) {
-            let target = WifiReconnectTarget.hostPort(host: entry.host, port: entry.port)
-            guard !targets.contains(target), let endpoint = target.endpoint,
-                  try trustedHostFingerprintStore.cleanupOwner(endpoint: endpoint) == fingerprint else { continue }
-            targets.append(target)
-        }
-        if let saved, let target = WifiReconnectTargetPolicy.target(from: saved.endpoint), !targets.contains(target) {
-            targets.append(target)
-        }
-        streamSettingsDefaults.set(try JSONEncoder().encode(targets), forKey: key)
-        return targets
-    }
-
-    private func finishTrustedHostCleanup(_ fingerprint: String) {
-        trustedHostCleanup.removeValue(forKey: fingerprint)
-        saveTrustedHostCleanup()
-        streamSettingsDefaults.removeObject(forKey: Self.trustedHostCleanupKey + "." + fingerprint)
     }
 
     private func saveTrustedHostCleanup() {
@@ -4254,7 +3620,6 @@ public class NetworkManager: ObservableObject {
         guard role == .primary else { return }
         if !capabilities.allowsCasting { streamSettingsDefaults.removeObject(forKey: Self.phoneResumeKey) }
         WifiReconnectTargetStore.clear(defaults: streamSettingsDefaults)
-        streamSettingsDefaults.removeObject(forKey: Self.savedRemoteRequiresSelection)
         streamSettingsDefaults.removeObject(forKey: Self.lastKnownHostKey)
         RecentWifiResumeStore.clear(defaults: streamSettingsDefaults)
         reconnectEnabled = false
@@ -4264,45 +3629,18 @@ public class NetworkManager: ObservableObject {
         publishAutoReconnectAttempt(0)
     }
 
-    private func removeLocalTrust(_ fingerprint: String, endpoint: NWEndpoint?, confirmed: Bool, closeSession: Bool,
-                                  confirmedSaved: DashboardPeer? = nil) {
+    private func removeLocalTrust(_ fingerprint: String, endpoint: NWEndpoint?, confirmed: Bool, closeSession: Bool) {
         let ownsSelectedEndpoint = expectedWifiReconnectFingerprint == fingerprint ||
             connectionSelectedEndpoint.flatMap { trustedHostFingerprintStore.load(endpoint: $0) } == fingerprint
         let ownsSession = ownsTrustedHostSession(fingerprint) ||
             (ownsSelectedEndpoint && activeTransportKind == .wifi && connection != nil)
-        let ownsSavedTarget = confirmedSaved != nil || reconnectTargetBelongsTo(endpoint: endpoint, fingerprint: fingerprint)
+        let ownsSavedTarget = reconnectTargetBelongsTo(endpoint: endpoint, fingerprint: fingerprint)
         let wasPending = trustedHostCleanup[fingerprint] != nil
         let pcConfirmed = confirmed || trustedHostCleanup[fingerprint] == true
-        let cleanup: DashboardCleanup
-        do {
-            let targets = try pendingCleanupTargets(for: fingerprint, saved: confirmedSaved)
-            // Read both ports before deletion. A read failure cannot be treated as an unowned alias.
-            var owners: [NWEndpoint: String] = [:]
-            for host in Set(targets.compactMap(\.host)) {
-                for port in [UInt16(27015), Self.remoteControlPort] {
-                    guard let endpoint = DashboardPeer.endpoint(host, port: port) else { continue }
-                    owners[endpoint] = try trustedHostFingerprintStore.cleanupOwner(endpoint: endpoint)
-                }
-            }
-            let aliases = targets.compactMap(\.endpoint).filter { endpoint in
-                guard let owner = owners[endpoint] else { return true }
-                return owner == fingerprint
-            }
-            cleanup = DashboardCleanup(pin: fingerprint, endpoints: aliases, defaults: streamSettingsDefaults,
-                                       lookup: { owners[$0] })
-        } catch {
-            trustedHostCleanup[fingerprint] = pcConfirmed
-            saveTrustedHostCleanup()
-            if closeSession && ownsSession { closeForgottenSession() }
-            publishTrustedHostForgetOutcome(.cleanupIncomplete(pcConfirmed: pcConfirmed))
-            return
-        }
         // Record which pairing to block and retry before invalidating its lookup keys.
         trustedHostCleanup[fingerprint] = pcConfirmed
         saveTrustedHostCleanup()
-        if let credential = trustedCredentialStore.load(fingerprint: fingerprint) {
-            ClientStreamSettingsStore.saveRemoteVideo(nil, hostID: credential.hostID, defaults: streamSettingsDefaults)
-        }
+        RemoteWakeAttempts.shared.cancel(fingerprint)
         let credentialRemoved = trustedCredentialStore.delete(fingerprint: fingerprint)
         var outcome: TrustedHostForgetOutcome
         if credentialRemoved {
@@ -4315,9 +3653,9 @@ public class NetworkManager: ObservableObject {
             }
             if trustedCredential?.fingerprint == fingerprint { trustedCredential = nil }
             if connectionSelectedCredential?.fingerprint == fingerprint { connectionSelectedCredential = nil }
-            if trustedHostFingerprintStore.delete(fingerprint: fingerprint),
-               cleanup.apply(defaults: streamSettingsDefaults) {
-                finishTrustedHostCleanup(fingerprint)
+            if trustedHostFingerprintStore.delete(fingerprint: fingerprint) {
+                trustedHostCleanup.removeValue(forKey: fingerprint)
+                saveTrustedHostCleanup()
                 outcome = pcConfirmed ? .both : .localOnly
                 if let remainingConfirmation = trustedHostCleanup.values.first {
                     outcome = .cleanupIncomplete(pcConfirmed: remainingConfirmation)
@@ -4328,21 +3666,20 @@ public class NetworkManager: ObservableObject {
         } else if wasPending {
             outcome = .cleanupIncomplete(pcConfirmed: pcConfirmed)
         } else {
-            finishTrustedHostCleanup(fingerprint)
+            trustedHostCleanup.removeValue(forKey: fingerprint)
+            saveTrustedHostCleanup()
             outcome = .localFailed(pcConfirmed: pcConfirmed)
         }
-        if closeSession && ownsSession { closeForgottenSession() }
-        publishTrustedHostForgetOutcome(outcome)
-    }
-
-    private func closeForgottenSession() {
-        if activeTransportKind == .usb, let connection {
-            teardownUsbSession(connection: connection, generation: connectionGeneration, reason: "pairing_removed")
-        } else {
-            journal(.disconnect("pairing_removed"))
-            teardownCurrentSession()
-            setState(.idle)
+        if closeSession && ownsSession {
+            if activeTransportKind == .usb, let connection {
+                teardownUsbSession(connection: connection, generation: connectionGeneration, reason: "pairing_removed")
+            } else {
+                journal(.disconnect("pairing_removed"))
+                teardownCurrentSession()
+                setState(.idle)
+            }
         }
+        publishTrustedHostForgetOutcome(outcome)
     }
 
     private func finishPendingTrustedHostForget(generation: UInt64, confirmed: Bool, closeSession: Bool = true) {
@@ -4364,7 +3701,6 @@ public class NetworkManager: ObservableObject {
     }
 
     private func stopOnQueue() {
-        if targetOnQueue != nil { cancelTargetOnQueue(); return }
         recordRemoteDisconnect("local_stop")
         if let pending = connectionSwitch.pending { logSwitch(.userStop, route: pending.request.target, reason: .localOperation) }
         finishPendingTrustedHostForget(generation: connectionGeneration, confirmed: false, closeSession: false)
@@ -4399,7 +3735,7 @@ public class NetworkManager: ObservableObject {
         publishStandbyOnQueue()
         resetAutoAcceptOnQueue()
         advanceReceivedRevisionOnQueue()
-        resetPointerSessionOnQueue()
+        resetDirectTouchSessionOnQueue()
         listenerGeneration &+= 1
         decoder.invalidate()
         self.castingAudio?.reset()
@@ -4667,7 +4003,7 @@ public class NetworkManager: ObservableObject {
         _ = connectionGenerationClock.advance()
         resetAutoAcceptOnQueue()
         advanceReceivedRevisionOnQueue()
-        resetPointerSessionOnQueue()
+        resetDirectTouchSessionOnQueue()
         clientSettingsState.resetHostGeneration()
         settingsReconciliationGate.reset()
         usbScdpConnection = candidate
@@ -4846,18 +4182,21 @@ public class NetworkManager: ObservableObject {
         sec_protocol_options_set_min_tls_protocol_version(
             tlsOptions.securityProtocolOptions, .TLSv12)
 
-        // Substitute only leaf extraction in simulator tests. Generation and pin checks stay shared.
-        let verifyFingerprint: (() -> String?, (Bool) -> Void) -> Void =
-            { [weak self] leafFingerprint, completionHandler in
+        sec_protocol_options_set_verify_block(
+            tlsOptions.securityProtocolOptions,
+            { [weak self] _, securityTrust, completionHandler in
                 guard let self, self.connectionGeneration == verificationGeneration else {
                     completionHandler(false)
                     return
                 }
-                guard let fingerprint = leafFingerprint() else {
+                let trust = sec_trust_copy_ref(securityTrust).takeRetainedValue()
+                guard let certificate = SecTrustGetCertificateAtIndex(trust, 0) else {
                     self.journal(.failure("tls", "missing_certificate"))
                     completionHandler(false)
                     return
                 }
+
+                let fingerprint = Self.certificateFingerprint(certificate)
                 if self.trustedHostCleanup[fingerprint] != nil {
                     self.journal(.failure("pin", "forget_pending"))
                     completionHandler(false)
@@ -4900,7 +4239,6 @@ public class NetworkManager: ObservableObject {
                     if !self.connectionHandoffInProgress { print("[IPAD][TLS_VERIFY] identity=known accepted=true") }
                     completionHandler(true)
                 case .requiresFirstPairingConfirmation:
-                    if self.targetOnQueue != nil { completionHandler(false); return }
                     self.hostIdentityConfirmationRequired = true
                     self.hostIdentityConfirmed = false
                     if !self.connectionHandoffInProgress { print("[IPAD][TLS_VERIFY] identity=unknown awaiting_confirmation") }
@@ -4912,23 +4250,6 @@ public class NetworkManager: ObservableObject {
                     if !self.connectionHandoffInProgress { print("[IPAD][TLS_VERIFY] identity=mismatch accepted=false") }
                     completionHandler(false)
                 }
-            }
-        #if targetEnvironment(simulator)
-        if wifiSocketForTesting != nil {
-            verifyWifiFingerprintForTesting = { fingerprint, complete in
-                verifyFingerprint({ fingerprint }, complete)
-            }
-        }
-        #endif
-
-        sec_protocol_options_set_verify_block(
-            tlsOptions.securityProtocolOptions,
-            { _, securityTrust, completionHandler in
-                verifyFingerprint({
-                    let trust = sec_trust_copy_ref(securityTrust).takeRetainedValue()
-                    guard let certificate = SecTrustGetCertificateAtIndex(trust, 0) else { return nil }
-                    return Self.certificateFingerprint(certificate)
-                }, completionHandler)
             },
             networkQueue
         )
@@ -5039,7 +4360,6 @@ public class NetworkManager: ObservableObject {
             case .preparing:
                 print("[IPAD][NW_STATE] preparing")
             case .waiting(let error):
-                if self.targetOnQueue != nil { self.finishTarget("Connection lost. Choose a screen again."); return }
                 if self.connectionHandoffInProgress {
                     if self.handleConnectionRetirementOnQueue(connection: connection, generation: generation, source: .waiting) { return }
                     if self.connectionSwitch.pending?.request.target == .wifi,
@@ -5178,8 +4498,7 @@ public class NetworkManager: ObservableObject {
         }
         guard data.count >= WireProtocol.headerSize,
               data.loadLittleEndian(UInt32.self, at: 0) == WireProtocol.magic else { return true }
-        if data[5] == WireMessageType.clientHello.rawValue || data[5] == WireMessageType.targetHello.rawValue {
-            guard (data[5] == WireMessageType.targetHello.rawValue) == (targetOnQueue != nil) else { return false }
+        if data[5] == WireMessageType.clientHello.rawValue {
             return hostIdentityConfirmed && !hostIdentityConfirmationRequired && wifiAuthentication.sentHello()
         }
         if data[5] == WireMessageType.trustedDeviceProof.rawValue {
@@ -5204,28 +4523,7 @@ public class NetworkManager: ObservableObject {
             journal(.failure("auth", "credential_mismatch"))
             recoverConnectionControlOnQueue(.identityUnavailable); return
         }
-        if targetOnQueue != nil {
-            guard let stored, stored.fingerprint == fingerprint, stored.secret.count == 32,
-                  let body = WireProtocol.clientHello(deviceID: stored.deviceID, sessionID: stored.sessionID, name: "iPad"),
-                  let payload = RemoteTargetProtocol.encode(.hello(body)) else {
-                finishTarget("Verify and pair this PC before choosing a screen.")
-                return
-            }
-            trustedCredential = stored
-            sendWireMessage(type: .targetHello, payload: payload, sequence: 0)
-            return
-        }
         trustedCredential = stored
-        if remoteInputConnection, capabilities.family == .pad, activeTransportKind == .wifi,
-           let stored, stored.fingerprint == fingerprint {
-            let preference = ClientStreamSettingsStore.remoteVideo(hostID: stored.hostID, defaults: streamSettingsDefaults)
-            offerRemoteAVC = preference.offersAVC {
-                #if targetEnvironment(simulator)
-                if let probe = remoteAVCProbeForTesting { return probe() }
-                #endif
-                return DecoderManager.canDecodeRemoteAVC()
-            }
-        }
         let deviceID = stored?.deviceID ?? trustedDeviceID
         let sessionID = stored?.sessionID ?? Data(repeating: 0, count: 16)
         guard let payload = WireProtocol.clientHello(deviceID: deviceID, sessionID: sessionID, name: UIDevice.current.name) else {
@@ -5267,8 +4565,7 @@ public class NetworkManager: ObservableObject {
         return endpoint
     }
 
-    private func connectSavedWifiOnQueue(explicit: Bool = false) {
-        guard targetOnQueue == nil else { return }
+    private func connectSavedWifiOnQueue() {
         var knownRoutes = Set<NWEndpoint>()
         func journalKind(_ endpoint: NWEndpoint, saved: NWEndpoint) -> ConnectionJournal.EndpointKind {
             if endpoint == saved { return .persistedTarget }
@@ -5288,13 +4585,7 @@ public class NetworkManager: ObservableObject {
                 journal(.skipped(pendingTrustedHostForget == nil ? "no_target" : "forget_pending"))
                 return
             }
-            let candidates = reconnectEndpoints(saved: saved, fingerprint: context.fingerprint) { knownRoutes = Set($0) }
-            var seen = Set<NWEndpoint>()
-            for endpoint in [saved] + candidates where seen.insert(endpoint).inserted {
-                #if targetEnvironment(simulator)
-                // A duplicate hidden by the tried set is invisible at the socket boundary.
-                phoneResumeCandidateForTesting?(endpoint)
-                #endif
+            for endpoint in reconnectEndpoints(saved: saved, fingerprint: context.fingerprint, journalKnown: { knownRoutes = Set($0) }) {
                 guard let target = WifiReconnectTargetPolicy.target(from: endpoint), let name = target.host,
                       target.port == Self.remoteControlPort, admittedEndpoint(resume(name)) == endpoint,
                       !triedWifiReconnectTargets.contains(target) else { continue }
@@ -5302,9 +4593,7 @@ public class NetworkManager: ObservableObject {
                 connectOnQueue(to: endpoint, expectedFingerprint: context.fingerprint, intent: resume(name), journalKind: journalKind(endpoint, saved: saved))
                 return
             }
-            // The first dial of a new cycle must also count as tried.
             triedWifiReconnectTargets.removeAll()
-            if let target = WifiReconnectTargetPolicy.target(from: saved) { triedWifiReconnectTargets.insert(target) }
             connectOnQueue(to: saved, expectedFingerprint: context.fingerprint, intent: resume(host))
             return
         }
@@ -5312,12 +4601,6 @@ public class NetworkManager: ObservableObject {
               pendingTrustedHostForget == nil, let saved = loadWifiReconnectEndpoint(),
               !wifiTargetHasPendingCleanup(saved) else {
             journal(.skipped(pendingTrustedHostForget == nil ? "no_target" : "forget_pending"))
-            return
-        }
-        if Self.targetPickerEnabled, !explicit, role == .primary, capabilities.family == .pad,
-           RemoteSessionPolicy.isRemoteControl(endpoint: saved),
-           streamSettingsDefaults.bool(forKey: Self.savedRemoteRequiresSelection) {
-            reconnectEnabled = false
             return
         }
         let fingerprint = trustedHostFingerprintStore.load(endpoint: saved)
@@ -5483,7 +4766,7 @@ public class NetworkManager: ObservableObject {
             self.connectSavedWifiOnQueue()
         }
         reconnectWorkItem = work
-        scheduleConnectionWork(after: delay, execute: work)
+        networkQueue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func answerTrustedChallenge(_ payload: Data, generation: UInt64) {
@@ -5495,7 +4778,6 @@ public class NetworkManager: ObservableObject {
               credential.hostID == payload.subdata(in: 32..<48),
               credential.secret.count == 32 else {
             journal(.failure("auth", "credential_mismatch"))
-            if targetOnQueue != nil { finishTarget("Verify pairing on the PC."); return }
             if connectionHandoffInProgress { failConnectionControlOnQueue(.identityUnavailable); return }
             setState(.authFailed(reason: "Trusted Host credential is missing or does not match."))
             return
@@ -5534,6 +4816,7 @@ public class NetworkManager: ObservableObject {
         guard credential.deviceID == (trustedCredential?.deviceID ?? trustedDeviceID) else {
             handleStreamError("Pairing credential does not match this device."); return
         }
+        let previousPin = trustedHostFingerprintStore.load(endpoint: endpoint)
         let isNewPairing = trustedCredential?.hostID != credential.hostID
         var credentialSaved: Bool?
         let pinsSaved = trustedHostFingerprintStore.save(fingerprint, endpoint: endpoint, hostID: credential.hostID) {
@@ -5551,12 +4834,7 @@ public class NetworkManager: ObservableObject {
                 : "Unable to save the trusted Host identity in Keychain.")
             return
         }
-        if isNewPairing, remoteInputConnection {
-            if let previousID = trustedCredential?.hostID {
-                ClientStreamSettingsStore.saveRemoteVideo(nil, hostID: previousID, defaults: streamSettingsDefaults)
-            }
-            ClientStreamSettingsStore.saveRemoteVideo(nil, hostID: credential.hostID, defaults: streamSettingsDefaults)
-        }
+        RemoteWakeAttempts.shared.resetTrust(previous: previousPin, current: fingerprint)
         trustedCredential = credential
         if isNewPairing {
             ClientStreamSettingsStore.initializeCastingBitrateForNewPairing(hostID: credential.hostID,
@@ -6066,8 +5344,7 @@ public class NetworkManager: ObservableObject {
         }
         var flags: UInt16 = 0
         if remoteFeaturesProbe {
-            let clipboardProbe = targetOnQueue == nil && (wantsRemoteClipboard ||
-                (remoteFeatures.offeringAVC && remoteClipboardPreference && trustedProofGeneration == connectionGeneration))
+            let clipboardProbe = wantsRemoteClipboard
             remoteFeatures.recordProbe(payload, clipboard: clipboardProbe)
             flags = clipboardProbe ? Clipboard.marker : RemoteFeatureNegotiation.supportedFlag
         }
@@ -6965,7 +6242,6 @@ public class NetworkManager: ObservableObject {
         case .failure(.oversizedPayload):
             handleStreamError("Wire payload exceeds the 8 MiB limit.")
         case .discardedFixedControl(let header):
-            if targetOnQueue != nil { finishTarget("Invalid target response."); return }
             if usbControlTLSAwaitingProof { failSecureUsbOnQueue(); return }
             if remoteSecureDesktop.expectsIDR {
                 handleStreamError("Missing secure desktop first picture."); return
@@ -6986,54 +6262,15 @@ public class NetworkManager: ObservableObject {
     }
 
     private func handleWireMessage(_ message: WireMessage, generation: UInt64) {
-        guard generation == connectionGeneration,
-              capabilities.allowsCasting || !message.header.type.requiresCastingClient else { return }
+        guard capabilities.allowsCasting || !message.header.type.requiresCastingClient else { return }
         let header = message.header
         let payload = message.payload
-        if remoteFeatures.selectedAVC {
-            switch header.type {
-            case .audio, .settingsState, .settingsApplied, .settingsRejected,
-                 .remoteTimedVideo, .remoteUdpLane, .remoteVideoStandby, .remoteSecureDesktopState,
-                 .remoteSasAvailability, .remoteAudioState, .remoteAudioPacket,
-                 .qualityHello, .qualityCapabilities, .qualityPolicySet, .qualityState, .qualityFeedback,
-                 .qualityConfiguration, .qualityConfigurationAck:
-                recordPhoneMediaRejection(message, generation: generation, reason: "negotiation")
-                handleStreamError("Unexpected media or settings during video playback.")
-                return
-            default: break
-            }
-        }
         if header.type == .protocolError, header.flags == 0, remoteInputConnection,
            wireAuthenticatedGeneration == generation, payload == Data("EndedByHost".utf8) {
             finishHostEndedSession()
             return
         }
-        if let session = targetOnQueue {
-            guard session.generation == generation, remoteInputConnection, activeTransportKind == .wifi,
-                  isForegroundActive else { finishTarget(nil); return }
-            if pairedControlGeneration != generation {
-                guard header.type == .trustedDeviceChallenge || header.type == .authResult || header.type == .trustedAuthResult,
-                      header.type == .trustedDeviceChallenge || payload.first == 1 else {
-                    finishTarget("Target selection unavailable. Check trusted pairing and access on the PC.")
-                    return
-                }
-            } else if !targetsNegotiated {
-                guard header.type == .pong || header.type == .remoteFeaturesResult else {
-                    finishTarget("Target selection unavailable."); return
-                }
-            } else {
-                guard !session.awaitingIDR || header.type == .video || header.type == .targetState ||
-                      header.type == .ping || header.type == .pong else {
-                    finishTarget("Missing first picture."); return
-                }
-                switch header.type {
-                case .targetOffer, .targetState, .video, .remoteInputContext, .ping, .pong: break
-                default: finishTarget("Unexpected target traffic."); return
-                }
-            }
-        }
         if remoteSecureDesktop.expectsIDR, header.type != .video, header.type != .wakeInfo {
-            recordPhoneMediaRejection(message, generation: generation, reason: "desktop")
             handleStreamError("Missing secure desktop first picture."); return
         }
 
@@ -7080,7 +6317,6 @@ public class NetworkManager: ObservableObject {
                 return
             }
             guard header.type == .authResult, !payload.isEmpty else {
-                recordPhoneMediaRejection(message, generation: generation, reason: "generation")
                 handleStreamError("Expected a framed authentication response.", setupFailure: .failure("auth", "expected_auth_result"))
                 return
             }
@@ -7098,14 +6334,9 @@ public class NetworkManager: ObservableObject {
                 reconnectWorkItem = nil
                 print("[IPAD][AUTO_RECONNECT_SUCCESS] generation=\(generation)")
                 wireAuthenticatedGeneration = generation
-                if targetOnQueue != nil {
-                    guard trustedProofGeneration == generation else { finishTarget("Verify pairing on the PC."); return }
-                    return
-                }
                 if capabilities.allowsCasting, role == .primary, hostIdentityConfirmed, verifiedHostFingerprint != nil,
                    let endpoint = connectionSelectedEndpoint, let target = WifiReconnectTargetPolicy.target(from: endpoint) {
                     WifiReconnectTargetStore.save(target, defaults: streamSettingsDefaults)
-                    streamSettingsDefaults.removeObject(forKey: Self.savedRemoteRequiresSelection)
                     streamSettingsDefaults.set(target.host, forKey: Self.lastKnownHostKey)
                 }
                 if !capabilities.allowsCasting, remoteInputConnection, hostIdentityConfirmed,
@@ -7173,10 +6404,7 @@ public class NetworkManager: ObservableObject {
             guard header.flags == 0 else { handleStreamError("Unexpected pairing flags."); return }
             if connectionHandoffInProgress { recoverConnectionControlOnQueue(.identityUnavailable); return }
             storePairingCredential(payload)
-            if pairedControlGeneration == generation {
-                publishRemoteVideoPreference()
-                beginRemoteFeaturesOnQueue(generation: generation)
-            }
+            if pairedControlGeneration == generation { beginRemoteFeaturesOnQueue(generation: generation) }
 
         case .trustedAuthResult:
             guard !payload.isEmpty, payload[0] != 0 else {
@@ -7195,11 +6423,6 @@ public class NetworkManager: ObservableObject {
                         hostID: credential.hostID, select: false)
                 }
                 pairedControlGeneration = generation
-                publishRemoteVideoPreference()
-                if targetOnQueue != nil {
-                    beginRemoteFeaturesOnQueue(generation: generation)
-                    return
-                }
                 refreshAdaptiveQualityPreferenceOnQueue()
                 negotiateConnectionControlOnQueue()
                 beginRemoteFeaturesOnQueue(generation: generation)
@@ -7301,11 +6524,10 @@ public class NetworkManager: ObservableObject {
             return
 
         case .cursorOwnership:
-            guard !remoteInputConnection, generation == connectionGeneration,
+            guard generation == connectionGeneration,
                   committedTransportGeneration == generation,
                   transportState == .streaming,
                   let command = CursorOwnershipCommand.decode(payload) else { return }
-            cursorOwnerOnQueue = command.state
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.connectionGenerationClock.current == generation else { return }
                 self.cursorOwnershipState = command.state
@@ -7443,58 +6665,14 @@ public class NetworkManager: ObservableObject {
         case .remoteDirectTouch, .iPadPointerV2, .directTouchContact, .pointerInput, .keyboardInput, .textCommit:
             return
 
-        case .videoConfigV2, .videoFailureV1:
-            guard awaitingRemoteAVCConfig, header.flags == 0 else {
-                handleStreamError("Unexpected video control."); return
-            }
-            if header.type == .videoFailureV1 {
-                guard RemoteAVCConfiguration.validFailure(payload) else {
-                    handleStreamError("Invalid video failure."); return
-                }
-                failRemoteAVCOnQueue()
-            } else {
-                receiveRemoteAVCConfig(payload, generation: generation)
-            }
         case .video:
-            if remoteFeatures.offeringAVC { resumeLegacyVideoOnQueue() }
-            if remoteFeatures.selectedAVC {
-                guard activeVideoCodec == .h264, remoteUdpLane == nil, !remoteSecureDesktop.restrictsFeatures,
-                      committedTransportGeneration == generation else {
-                    recordPhoneVideo("transport", generation: generation)
-                    handleStreamError("Unexpected video unit."); return
-                }
-                switch remoteAVC.admit(payload, flags: header.flags, generation: decoder.currentSessionGeneration,
-                                        parked: focusParked) {
-                case .reject:
-                    recordPhoneVideo("invalid", generation: generation)
-                    handleStreamError("Invalid video unit."); return
-                case .drop:
-                    recordPhoneVideo(focusParked ? "standby" : "codec", generation: generation); return
-                case .decode: break
-                }
-            }
-            if targetOnQueue != nil {
-                guard targetOnQueue?.stopping == false else { return }
-                let first = targetOnQueue?.awaitingIDR == true
-                guard committedTransportGeneration == generation,
-                      targetOnQueue?.admitPicture(sequence: header.sequence, decoder: decoder.currentSessionGeneration,
-                        parameterSetIDR: first && RemoteFeatureNegotiation.isTargetIDR(payload,
-                            isIDR: header.flags & WireProtocol.videoFlagIDR != 0,
-                            lengthPrefixed: header.flags & WireProtocol.videoFlagLengthPrefixed != 0)) == true else {
-                    finishTarget("Unexpected target picture."); return
-                }
-            }
             guard !remoteTimedVideoLatched else {
-                recordPhoneVideo("transport", generation: generation)
                 handleStreamError("Plain video arrived after timed video started.")
                 return
             }
             receiveWireVideoOnQueue(message, generation: generation)
 
         case .videoConfiguration:
-            guard !remoteFeatures.blocksLegacyMedia else {
-                handleStreamError("Unexpected legacy video configuration."); return
-            }
             guard committedTransportGeneration == generation,
                   let configuration = VideoConfigurationV1.decode(payload),
                   configuration.generation == generation else {
@@ -7546,7 +6724,6 @@ public class NetworkManager: ObservableObject {
             }
             if remoteInputConnection, generation == connectionGeneration, wireAuthenticatedGeneration == generation,
                let clipboardProbe = remoteFeatures.consumeProbeReply(payload) {
-                let pending = remoteFeatures.offeringAVC
                 let audioPreferred = remoteAudioHostID.map {
                     ClientStreamSettingsStore.loadRemoteAudio(hostID: $0, defaults: streamSettingsDefaults)
                 } ?? false
@@ -7557,14 +6734,10 @@ public class NetworkManager: ObservableObject {
                                                      requestRemoteAudio: audioPreferred,
                                                      requestWake: pairedControlGeneration == generation,
                                                      requestClipboard: clipboardProbe && wantsRemoteClipboard,
-                                                     requestRealtimeVideo: remoteUdpRequested && activeTransportKind == .wifi) {
-                    remoteAudioRequested = audioPreferred && !pending
+                                                     requestRealtimeVideo: remoteUdpRequested && activeTransportKind == .wifi,
+                                                     requestShutdown: pairedControlGeneration == generation) {
+                    remoteAudioRequested = audioPreferred
                     sendWireMessage(type: .remoteFeaturesRequest, payload: request, sequence: 0)
-                } else if targetOnQueue != nil {
-                    finishTarget("Target selection unavailable.")
-                    return
-                } else if pending {
-                    resumeLegacyVideoOnQueue()
                 } else if remoteSecureDesktopEnabled {
                     beginAdaptiveProbeOnQueue()
                 }
@@ -7851,33 +7024,9 @@ public class NetworkManager: ObservableObject {
         case .clipboardHello, .clipboardControl, .castingClipboardHello:
             handleStreamError("Invalid remote clipboard direction.")
         case .remoteFeaturesResult:
-            let pending = remoteFeatures.offeringAVC
             guard remoteInputConnection, remoteFeatures.result(flags: header.flags, payload: payload) else {
                 handleStreamError("Invalid remote feature result."); return
             }
-            if targetOnQueue != nil {
-                guard targetsNegotiated else { finishTarget("Target selection unavailable."); return }
-                publishRemoteInputOnQueue()
-                return
-            }
-            if remoteFeatures.selectedAVC {
-                guard pending, targetOnQueue == nil, remoteAudioHostID != nil, activeTransportKind == .wifi,
-                      committedTransportGeneration == generation, committedRealtimeMode == RealtimeTransportMode.legacyTLS,
-                      remoteUdpLane == nil, !remoteTimedVideoLatched, !remoteSecureDesktop.restrictsFeatures,
-                      qualitySession == nil else {
-                    handleStreamError("Unexpected video selection."); return
-                }
-                remoteUdpRequested = false
-                remoteAVC.deadline = ProcessInfo.processInfo.systemUptime + 9
-                sendWireMessage(type: .videoPreferencesV1, payload: RemoteAVCConfiguration.preferences, sequence: 0)
-                networkQueue.asyncAfter(deadline: .now() + 9) { [weak self] in
-                    guard let self, self.connectionGeneration == generation, self.remoteAVC.deadline != nil else { return }
-                    self.handleStreamError("Video configuration timed out.")
-                }
-            } else if pending {
-                resumeLegacyVideoOnQueue()
-            }
-            publishRemoteVideoPreference()
             publishStandbyOnQueue()
             if focusParked { requestVideoStandbyOnQueue(park: true, generation: generation) }
             beginRemoteClipboard()
@@ -7906,19 +7055,6 @@ public class NetworkManager: ObservableObject {
         case .wakeRequest, .wakeReply:
             return
         case .remoteInputContext:
-            if targetOnQueue != nil {
-                receiveTargetContext(header, payload: payload)
-                return
-            }
-            if remoteFeatures.selectedAVC {
-                guard header.flags == 0, let context = RemoteInputContextCommand.decode(payload),
-                      remoteAVC.bind(context) else {
-                    remoteFeatures.invalidateInput()
-                    publishRemoteInputOnQueue()
-                    handleStreamError("Reconnecting after Windows desktop change.")
-                    return
-                }
-            }
             let previousVideoEpoch = remoteFeatures.videoDesktopEpoch
             let previousDesktopEpoch = remoteFeatures.context?.desktopEpoch
             guard remoteInputConnection, remoteFeatures.receiveContext(flags: header.flags, payload: payload) else {
@@ -7934,20 +7070,14 @@ public class NetworkManager: ObservableObject {
                remoteFileAccess?.desktopRequiresRevocation(context) == true {
                 revokeRemoteFilesOnQueue()
             }
-            let previous = remoteSecureDesktop.desktop
-            let receivedContext = remoteFeatures.context
             if remoteSecureDesktop.supported, let context = remoteFeatures.context,
                let desktop = RemoteSecureDesktopProtocol.Desktop(rawValue: context.desktop) {
                 let change = remoteSecureDesktop.observeDesktop(desktop, adaptiveOwner: qualitySession?.owner != nil,
                                                                timedVideo: remoteTimedVideoLatched)
-                if change != .unchanged {
-                    fenceRemoteSecureDesktopOnQueue(change, previous: previous, context: context)
-                    return
-                }
+                if change != .unchanged { fenceRemoteSecureDesktopOnQueue(change); return }
                 if !remoteSecureDesktop.allowsScanAndPointer { remoteFeatures.invalidateInput() }
                 else if remoteSecureDesktop.hasPresentedBarrier { remoteFeatures.keyframeArrived() }
             }
-            recordPhoneDesktop(from: previous, context: receivedContext, changed: false)
             publishRemoteInputOnQueue()
         case .remoteMonitorCatalogue:
             guard remoteInputConnection, remoteMonitors.enabled, remoteFeatures.accepted & 7 == 7,
@@ -7970,20 +7100,25 @@ public class NetworkManager: ObservableObject {
             handleStreamError("Unexpected client-direction remote monitor command.")
         case .remoteFeaturesRequest, .remoteScanKey, .remotePointer, .remoteInputReset, .remoteCommittedText:
             handleStreamError("Unexpected client-direction remote input.")
-        case .remoteCommandResult, .sessionInfo:
-            return   // remote host replies; the toolbar does not show them yet
+        case .remoteCommandResult:
+            guard header.flags == 0, RemoteFeatureNegotiation.supportsShutdown(remoteFeatures.accepted),
+                  let message = RemoteHostCommand.shutdownFeedback(payload) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.connectionGenerationClock.current == generation else { return }
+                self.shutdownFailureGeneration = generation
+                self.shutdownFailure = message
+            }
+        case .sessionInfo:
+            return
         case .remoteUdpLane:
             receiveRemoteUdpControlOnQueue(payload, flags: header.flags, generation: generation)
         case .remoteCommand, .sessionInfoRequest:
             handleStreamError("Unexpected client-direction remote command.")
         case .targetOffer, .targetState:
-            guard targetsNegotiated,
-                  let packet = RemoteTargetProtocol.decode(header.type, payload, fromClient: false, flags: header.flags)
-            else { handleStreamError("Unexpected target message."); return }
-            receiveTarget(packet)
+            return   // the parser admits these only once target intent is negotiated; the chooser is not wired yet
         case .targetHello, .targetStart, .targetCancel, .targetPresented:
             handleStreamError("Unexpected client-direction target message.")
-        case .videoPreferencesV1, .videoConfigAckV2, .clientCapabilities, .transportReady, .usbLaneBind,
+        case .clientCapabilities, .transportReady, .usbLaneBind,
              .usbLaneBindResult, .videoConfigurationAck,
              .displayConfigurationRequest, .clientHello,
              .pairingRequired, .trustedDeviceChallenge,
@@ -8011,15 +7146,7 @@ public class NetworkManager: ObservableObject {
     private func receiveRemoteUdpControlOnQueue(_ payload: Data, flags: UInt16, generation: UInt64) {
         guard flags == 0, generation == connectionGeneration, wireAuthenticatedGeneration == generation,
               remoteUdpRequested, remoteInputConnection, activeTransportKind == .wifi,
-              remoteFeatures.accepted & RemoteFeatureNegotiation.realtimeVideo != 0 else {
-            if payload.count == 128 {
-                if flags != 0 { recordPhoneOffer("flags", generation: generation) }
-                else if generation != connectionGeneration || wireAuthenticatedGeneration != generation {
-                    recordPhoneOffer("generation", generation: generation)
-                } else { recordPhoneOffer("negotiation", generation: generation) }
-            }
-            return
-        }
+              remoteFeatures.accepted & RemoteFeatureNegotiation.realtimeVideo != 0 else { return }
         guard payload.count == 128 else {
             if let lane = remoteUdpLane {
                 lane.control(payload, mayRetry: isForegroundActive && remoteUdpAuthorized && remoteUdpAttempts.mayRetry(after: lane))
@@ -8027,29 +7154,9 @@ public class NetworkManager: ObservableObject {
             }
             return
         }
-        guard isForegroundActive, remoteUdpAuthorized else {
-            // Explain the first failing predicate without granting a lane or spending an attempt.
-            let reason: StaticString
-            if !isForegroundActive { reason = "foreground" }
-            else if remoteFeatures.videoDesktopEpoch == nil { reason = "context" }
-            else if remoteSecureDesktop.restrictsFeatures { reason = "desktop" }
-            else if (remoteTimedVideoLatched && !remoteUdpTimedNegotiated) || remoteUdpAVCGeneration == connectionGeneration {
-                reason = "negotiation"
-            } else if committedTransportGeneration != connectionGeneration { reason = "generation" }
-            else if committedRealtimeMode != RealtimeTransportMode.legacyTLS { reason = "transport" }
-            else { reason = "standby" }
-            recordPhoneOffer(reason, generation: generation)
-            return
-        }
-        guard let offer = RemoteUdpProtocol.Offer(payload) else {
-            recordPhoneOffer("invalid", generation: generation); return
-        }
-        guard offer.contextToken != 0, offer.contextToken == remoteFeatures.context?.token else {
-            recordPhoneOffer("context", generation: generation); return
-        }
-        guard let port = NWEndpoint.Port(rawValue: offer.hostPort) else {
-            recordPhoneOffer("route", generation: generation); return
-        }
+        guard isForegroundActive, remoteUdpAuthorized, let offer = RemoteUdpProtocol.Offer(payload),
+              offer.contextToken != 0, offer.contextToken == remoteFeatures.context?.token,
+              let port = NWEndpoint.Port(rawValue: offer.hostPort) else { return }
         let path = connection?.currentPath
         var remote = path?.remoteEndpoint
         var socket: RemoteUdpTransport = RemoteUdpSocket(callbacks: networkQueue)
@@ -8057,15 +7164,12 @@ public class NetworkManager: ObservableObject {
         if let override = remoteUdpPeerForTesting { remote = override }
         if let override = remoteUdpSocketForTesting { socket = override }
         #endif
-        guard case let .hostPort(host, _)? = remote else { recordPhoneOffer("route", generation: generation); return }
+        guard case let .hostPort(host, _)? = remote else { return }
         switch host {
         case .ipv4, .ipv6: break
-        default: recordPhoneOffer("route", generation: generation); return
+        default: return
         }
-        guard remoteUdpAttempts.admit(payload, offer: offer, previous: remoteUdpLane) else {
-            recordPhoneOffer("budget", generation: generation); return
-        }
-        recordPhoneOffer("admitted", generation: generation)
+        guard remoteUdpAttempts.admit(payload, offer: offer, previous: remoteUdpLane) else { return }
         let videoEpoch = remoteFeatures.videoDesktopEpoch
         let acceptedFeatures = remoteFeatures.accepted
         let authorized = { [weak self] in
@@ -8176,12 +7280,10 @@ public class NetworkManager: ObservableObject {
     }
 
     private func receiveWireVideoOnQueue(_ message: WireMessage, generation: UInt64, timedCaptureUs: UInt64? = nil) {
-        guard committedTransportGeneration == generation else { recordPhoneVideo("generation", generation: generation); return }
+        guard committedTransportGeneration == generation else { return }
         if remoteInputConnection {
             if let lane = remoteUdpLane {
-                guard lane.admitTCP(message.payload, flags: message.header.flags, codec: activeVideoCodec) else {
-                    recordPhoneVideo("transport", generation: generation); return
-                }
+                guard lane.admitTCP(message.payload, flags: message.header.flags, codec: activeVideoCodec) else { return }
                 if lane.state == .tcpLocked { monitorRemoteUdpOnQueue(lane, generation: generation) }
             }
             remoteUdpLastSequence = message.header.sequence
@@ -8194,20 +7296,16 @@ public class NetworkManager: ObservableObject {
         if committedRealtimeMode == RealtimeTransportMode.wifiRTP {
             // A legacy payload cannot authorize its own transition. The
             // exact host commit must arrive first on authenticated TLS.
-            recordPhoneVideo("transport", generation: generation)
             return
         }
         let isIDR = header.flags & WireProtocol.videoFlagIDR != 0
         let lengthPrefixed = header.flags & WireProtocol.videoFlagLengthPrefixed != 0
         if timedCaptureUs != nil && remoteTimedVideoNeedsIDR {
-            guard isIDR, RemoteSecureDesktopState.hasIDR(payload, lengthPrefixed: lengthPrefixed) else {
-                recordPhoneVideo("needsIDR", generation: generation); return
-            }
+            guard isIDR, RemoteSecureDesktopState.hasIDR(payload, lengthPrefixed: lengthPrefixed) else { return }
             remoteTimedVideoNeedsIDR = false
         }
         if standby.phase != .idle || focusParked {
             if (standby.dropsVideo || focusParked) && remoteSecureDesktop.expectsIDR {
-                recordPhoneVideo("standby", generation: generation)
                 // Drain an in-flight DS7 atomic pair without installing or presenting it.
                 let verified = isIDR && RemoteSecureDesktopState.hasIDR(payload, lengthPrefixed: lengthPrefixed)
                 if case .invalid = remoteSecureDesktop.admit(sequence: header.sequence, isIDR: verified,
@@ -8216,10 +7314,10 @@ public class NetworkManager: ObservableObject {
                 }
                 return
             }
-            guard !focusParked else { recordPhoneVideo("standby", generation: generation); return }
+            guard !focusParked else { return }
             let fresh = !standby.dropsVideo && RemoteStandbyClient.isResumePicture(payload, isIDR: isIDR,
                                                                                    lengthPrefixed: lengthPrefixed)
-            guard standby.admitVideo(parameterSetIDR: fresh) else { recordPhoneVideo("standby", generation: generation); return }
+            guard standby.admitVideo(parameterSetIDR: fresh) else { return }
             publishStandbyOnQueue()
         }
         if isIDR, remoteInputConnection, capabilities.family == .phone { phoneIDRArrivedOnQueue() }
@@ -8238,13 +7336,9 @@ public class NetworkManager: ObservableObject {
                 RemoteSecureDesktopState.hasIDR(payload, lengthPrefixed: lengthPrefixed))
             switch remoteSecureDesktop.admit(sequence: header.sequence, isIDR: verifiedIDR, decoder: decoderGeneration) {
             case .invalid:
-                recordPhoneVideo("invalidIDR", generation: generation)
                 handleStreamError("Invalid secure desktop first picture."); return
-            case .drop:
-                recordPhoneVideo(remoteSecureDesktop.covered ? "covered" : "needsIDR", generation: generation)
-                return
+            case .drop: return
             case .barrier:
-                recordPhoneVideo("barrierIDR", generation: generation)
                 decoder.authorizeCaptureOutput(sequence: header.sequence, generation: decoderGeneration)
                 decoder.processInputData(payload, sequence: header.sequence, isIDR: true,
                                          isLengthPrefixed: lengthPrefixed, receivedAt: receivedAt,
@@ -8264,29 +7358,23 @@ public class NetworkManager: ObservableObject {
         let qualityReceivedAt = adaptiveNow()
         if qualitySession?.usesOrderedVideo == true, qualitySession?.current != nil {
             if castingAdaptiveRoute?.usesOrderedVideo == true, captureAvailability.wireSuspended {
-                recordPhoneVideo("suspended", generation: generation)
                 qualityWindow.drop(3)
                 return
             }
             guard admitOrderedAdaptiveVideoOnQueue(payload, sequence: header.sequence, isIDR: isIDR,
-                                                  lengthPrefixed: lengthPrefixed) else {
-                recordPhoneVideo("adaptive", generation: generation); return
-            }
+                                                  lengthPrefixed: lengthPrefixed) else { return }
         }
         guard adaptiveIncomingOnQueue(payload, sequence: header.sequence, isIDR: isIDR,
-            receivedAt: qualityReceivedAt, receiveUs: AdaptiveMediaWindow.us(receivedAt-message.firstByteAt)) else {
-            recordPhoneVideo("adaptive", generation: generation); return
-        }
+            receivedAt: qualityReceivedAt, receiveUs: AdaptiveMediaWindow.us(receivedAt-message.firstByteAt)) else { return }
         captureAvailability.noteFrameReceived(sequence: header.sequence)
         if consumeConnectionVideoOnQueue(payload, sequence: header.sequence,
             isIDR: header.flags & WireProtocol.videoFlagIDR != 0,
             lengthPrefixed: header.flags & WireProtocol.videoFlagLengthPrefixed != 0,
-            receivedAt: receivedAt, domain: .scst) { recordPhoneVideo("handoff", generation: generation); return }
+            receivedAt: receivedAt, domain: .scst) { return }
         if !captureTargetOwnsPresentation {
-            guard mirrorControl.permitsVideoSequence(header.sequence) else { recordPhoneVideo("sequence", generation: generation); return }
+            guard mirrorControl.permitsVideoSequence(header.sequence) else { return }
         }
-        recordPhoneVideo("admitted", generation: generation)
-        if remoteInputConnection, !remoteFeatures.selectedAVC, header.flags & WireProtocol.videoFlagIDR != 0, !remoteFeatures.inputReady {
+        if remoteInputConnection, header.flags & WireProtocol.videoFlagIDR != 0, !remoteFeatures.inputReady {
             remoteFeatures.keyframeArrived()
             publishRemoteInputOnQueue(contextChanged: false)
         }
@@ -8309,10 +7397,6 @@ public class NetworkManager: ObservableObject {
             receivedAt: receivedAt) { return }
         guard admitCaptureContinuationOnQueue(sequence: header.sequence, decoder: decoder.currentSessionGeneration,
             isIDR: header.flags & WireProtocol.videoFlagIDR != 0) else { return }
-        if remoteFeatures.selectedAVC {
-            remoteFeatures.noteAVCSubmission(sequence: header.sequence, decoder: decoder.currentSessionGeneration,
-                                             restart: isIDR)
-        }
         if let timedCaptureUs {
             remoteVideoTiming.record(sequence: header.sequence, generation: decoder.currentSessionGeneration,
                                      captureUs: timedCaptureUs, receivedAt: receivedAt)
@@ -8881,7 +7965,6 @@ public class NetworkManager: ObservableObject {
               committedTransportGeneration != generation else { return }
         committedTransportGeneration = generation
         journal(.connected)
-        beginPhoneReceiveDiagnostics(generation: generation)
         committedRealtimeMode = mode
         if !adaptiveQualityTransport { reconnectAttempt = 0 }
         refreshAdaptiveQualityPreferenceOnQueue()
@@ -9153,10 +8236,6 @@ public class NetworkManager: ObservableObject {
     private func handleStreamError(_ reason: String, setupFailure: ConnectionJournal.Event? = .failure("tcp", "setup_protocol_error")) {
         dispatchPrecondition(condition: .onQueue(networkQueue))
         if let setupFailure { journalSetupFailure(setupFailure) }
-        if targetOnQueue != nil {
-            finishTarget("Target selection unavailable. Check access and the connection.")
-            return
-        }
         if usbControlTLSAwaitingProof { failSecureUsbOnQueue(); return }
         if connectionHandoffInProgress || connectionSwitch.pending != nil {
             if recoverConnectionControlOnQueue(.connectionLost) { return }
@@ -9235,7 +8314,6 @@ public class NetworkManager: ObservableObject {
     }
 
     private func teardownCurrentSession() {
-        if targetOnQueue != nil { clearTargetOnQueue("Target selection unavailable. Check the connection and try again.") }
         wifiAuthentication = WifiAuthenticationState()
         dispatchPrecondition(condition: .onQueue(networkQueue))
         resetUsbControlTLSOnQueue()
@@ -9267,7 +8345,7 @@ public class NetworkManager: ObservableObject {
         publishStandbyOnQueue()
         resetAutoAcceptOnQueue()
         advanceReceivedRevisionOnQueue()
-        resetPointerSessionOnQueue()
+        resetDirectTouchSessionOnQueue()
         wireReceiveActiveGeneration = nil
         wireReceiveOutstanding = nil
         transferReceiveSuffix = nil
@@ -9500,39 +8578,21 @@ public class NetworkManager: ObservableObject {
         remoteAudioPlayback.setClockForTesting(clock)
     }
 
-    func trackpadRequestForTesting(afterReset: Bool) -> Data? {
-        networkQueue.sync {
-            if afterReset { resetRemoteInputOnQueue() }
-            var probe = remoteFeatures
-            guard probe.begin(now: 0) else { return nil }
-            return probe.pong(flags: RemoteFeatureNegotiation.supportedFlag, now: 0)
-        }
-    }
-    var phoneRxDiagnosticForTesting: ((String) -> Void)?
-    var phoneDesktopForTesting: RemoteSecureDesktopState { networkQueue.sync { remoteSecureDesktop } }
-    func expirePhoneRxForTesting(generation: UInt64) {
-        networkQueue.sync { summarizePhoneReceive(generation: generation) }
-    }
-
-    var remoteInputReadyForTesting: Bool { networkQueue.sync { remoteFeatures.inputReady } }
-
     func beginRemoteMonitorForTesting(acceptedFeatures: UInt64, requestRemoteFiles: Bool = false, requestUDP: Bool = false,
-                                      requestRemoteAudio: Bool = false, offerAVC: Bool = false,
-                                      requestSecureDesktop: Bool = false) {
+                                      requestRemoteAudio: Bool = false) {
         networkQueue.sync {
             remoteInputConnection = true
             resetRemoteInputOnQueue()
-            let now = ProcessInfo.processInfo.systemUptime
-            _ = remoteFeatures.begin(now: now, offerAVC: offerAVC)
+            _ = remoteFeatures.begin(now: 0)
             remoteUdpRequested = requestUDP && RemoteUdpLane.preferred(in: streamSettingsDefaults)
-            if requestRemoteAudio || offerAVC {
+            if requestRemoteAudio {
                 pairedControlGeneration = connectionGeneration
                 trustedCredential = TrustedHostCredential(fingerprint: "", hostID: Data(count: 16), deviceID: Data(),
                                                           secret: Data(), sessionID: Data())
             }
-            _ = remoteFeatures.pong(flags: 0x4000, now: now, requestRemoteFiles: requestRemoteFiles,
-                                    requestSecureDesktop: requestSecureDesktop, requestRemoteAudio: requestRemoteAudio,
-                                    requestRealtimeVideo: remoteUdpRequested)
+            _ = remoteFeatures.pong(flags: 0x4000, now: 1, requestRemoteFiles: requestRemoteFiles,
+                                    requestRemoteAudio: requestRemoteAudio, requestRealtimeVideo: remoteUdpRequested,
+                                    requestShutdown: RemoteFeatureNegotiation.supportsShutdown(acceptedFeatures))
             let payload = RemoteFeaturesMessage(features: acceptedFeatures).encode()
             handleWireMessage(WireMessage(header: WireHeader(type: .remoteFeaturesResult, flags: 0,
                 payloadLength: payload.count, sequence: 0), payload: payload, firstByteAt: 0), generation: connectionGeneration)
@@ -9821,7 +8881,7 @@ public class NetworkManager: ObservableObject {
             let generation = connectionGenerationClock.advance()
             resetAutoAcceptOnQueue()
             advanceReceivedRevisionOnQueue()
-            resetPointerSessionOnQueue()
+            resetDirectTouchSessionOnQueue()
             // Match production Wi-Fi setup: each connection has its own settings revisions and retry budget.
             clientSettingsState.resetHostGeneration()
             settingsReconciliationGate.reset()
@@ -9842,7 +8902,6 @@ public class NetworkManager: ObservableObject {
             lastClientPingSentAt = .greatestFiniteMagnitude
             // Match connect(to:): session role is selected locally, not by feature-result packets.
             remoteInputConnection = remote
-            beginPhoneReceiveDiagnostics(generation: generation)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.connectionGenerationClock.current == generation else { return }
                 self.isRemoteControlSession = remote
@@ -10821,7 +9880,7 @@ public class NetworkManager: ObservableObject {
             self.wifiRollbackAttempt = 0
             self.connectionSwitch.deferRequestSend()
             self.connectionSelectedCredential = self.trustedCredential
-            self.resetPointerSessionOnQueue()
+            self.resetDirectTouchSessionOnQueue()
             self.publishConnectionControlOnQueue()
             self.startConnectionStatusTimerOnQueue()
             let generation = self.connectionGeneration, operation = self.connectionOperation
@@ -11378,14 +10437,10 @@ public class NetworkManager: ObservableObject {
     }
     func configureAuthenticationForTesting(confirmed: Bool, fingerprint: String, endpoint: NWEndpoint,
                                            credentials: any TrustedHostCredentialBacking,
-                                           pins: any TrustedHostCredentialBacking, target: Bool = false) {
+                                           pins: any TrustedHostCredentialBacking) {
         networkQueue.sync {
             trustedCredentialStore = TrustedHostCredentialStore(backing: credentials)
             trustedHostFingerprintStore = TrustedHostFingerprintStore(backing: pins)
-            if target {
-                wireParser.reset(generation: connectionGeneration)
-                beginTargetOnQueue(endpoint: endpoint)
-            }
             connectionSelectedEndpoint = endpoint
             wireAuthenticatedGeneration = nil; committedTransportGeneration = nil
             verifiedHostFingerprint = fingerprint; verifiedHostIdentityCode = "fixture"
@@ -11393,15 +10448,6 @@ public class NetworkManager: ObservableObject {
             wifiAuthentication.begin(confirmed: confirmed)
             setState(confirmed ? .connecting : .awaitingHostIdentity)
             if confirmed { sendTrustedClientHello(generation: connectionGeneration) }
-        }
-    }
-    func expireTargetForTesting(_ generation: UInt64) { networkQueue.sync { expireTarget(generation) } }
-    func receiveTargetWireForTesting(type: WireMessageType, payload: Data, generation: UInt64) {
-        networkQueue.sync {
-            let bytes = wirePacket(type: type, payload: payload, sequence: 0, flags: 0)
-            wireParser.consume(bytes, generation: generation) { [weak self] event in
-                self?.handleWireParserEvent(event, generation: generation)
-            }
         }
     }
     var authenticationDeviceIDForTesting: Data { trustedDeviceID }
@@ -11757,7 +10803,6 @@ public class NetworkManager: ObservableObject {
         }
     }
     public func sendMirrorInput(ticket: MirrorInputTicket, kind: MirrorInputKind, payload: Data) {
-        guard capabilities.family == .pad, IPadTrackpadPolicy.permitsMirror(kind, payload: payload) else { return }
         networkQueue.async { [weak self] in
             guard let self, ticket.session == self.connectionGeneration,
                   self.wireAuthenticatedGeneration == ticket.session,
@@ -11783,18 +10828,6 @@ public class NetworkManager: ObservableObject {
         let presentedAt = CACurrentMediaTime()
         networkQueue.async { [weak self] in
             guard let self, self.focusMediaBinding == focus, self.decoder.currentSessionGeneration == generation else { return }
-            if self.remoteFeatures.selectedAVC, self.isForegroundActive, !self.focusParked,
-               !self.remoteSecureDesktop.restrictsFeatures,
-               let config = self.remoteAVC.configuration, let sourceSize,
-               sourceSize == CGSize(width: CGFloat(config.width), height: CGFloat(config.height)),
-               self.remoteFeatures.presentAVC(sequence: sequence, decoder: generation) {
-                if !self.remoteAVC.presented {
-                    self.remoteAVC.recordPresentation()
-                    self.recordDiagnosticLine("[REMOTE_VIDEO] codec=h264 encoder=software_mft transport=tls")
-                    self.publishRemoteVideoPreference()
-                }
-                self.publishRemoteInputOnQueue(contextChanged: false)
-            }
             if let watch = self.usbRotationRecovery, presentedAt >= watch.ack,
                let sourceSize, sourceSize.matchesPresentation(width: watch.display.width, height: watch.display.height) {
                 self.usbRotationRecovery = nil
@@ -11844,7 +10877,7 @@ public class NetworkManager: ObservableObject {
     }
     private var adaptiveQualityTransport: Bool {
         if remoteInputConnection {
-            return !remoteFeatures.blocksLegacyMedia && activeTransportKind == .wifi && committedRealtimeMode == RealtimeTransportMode.legacyTLS
+            return activeTransportKind == .wifi && committedRealtimeMode == RealtimeTransportMode.legacyTLS
         }
         return castingAdaptiveRoute != nil
     }
@@ -11989,7 +11022,6 @@ public class NetworkManager: ObservableObject {
         }
     }
     private func beginAdaptiveProbeOnQueue() {
-        guard !remoteFeatures.blocksLegacyMedia else { return }
         if remoteInputConnection && remoteSecureDesktopEnabled {
             // Learn the desktop lane before creating a DS2 owner on a DS7 reconnect.
             guard remoteFeatures.negotiationSettled, !remoteSecureDesktop.restrictsFeatures,
@@ -12522,7 +11554,7 @@ struct RemoteSessionInputConfiguration: Equatable {
 
 @MainActor final class RemoteSessionInputState: ObservableObject {
     @Published var keyboard = RemoteKeyboardState(token: 0)
-    @Published private(set) var mouseMode: RemoteMouseMode = .trackpad
+    @Published private(set) var mouseMode: RemoteMouseMode = .auto
     @Published private(set) var configuration: RemoteSessionInputConfiguration?
     @Published private(set) var waitingForContext = false
     var sendKey: (RemoteScanKeyCommand, UInt64) -> Void = { _, _ in }
@@ -12537,7 +11569,7 @@ struct RemoteSessionInputConfiguration: Equatable {
     private var hardwareUsages: Set<Int> = []
     private var suppressedUsages: Set<Int> = []
     private var videoRect = CGRect.zero
-    private var mouse = RemoteMouseInput(context: nil, videoRect: .zero, generation: 0, mode: .trackpad, inputReady: false)
+    private var mouse = RemoteMouseInput(context: nil, videoRect: .zero, generation: 0, inputReady: false)
 
     var usesScanKeyboard: Bool { configuration?.remote == true && (configuration!.features & 1) != 0 }
     var usesEnhancedPointer: Bool { configuration?.remote == true && (configuration!.features & 2) != 0 }
@@ -12601,9 +11633,9 @@ struct RemoteSessionInputConfiguration: Equatable {
         }
         if changedConnection {
             blockedToken = nil
-            mouseMode = .trackpad
+            mouseMode = .auto
             mouse = RemoteMouseInput(context: nil, videoRect: videoRect,
-                generation: value.generation, mode: .trackpad, inputReady: false)
+                generation: value.generation, mode: .auto, inputReady: false)
         }
         configuration = value
         waitingForContext = blockedToken != nil && (value.context == nil || value.context?.token == 0 || blockedToken == value.context?.token)
@@ -12670,7 +11702,7 @@ struct RemoteSessionInputConfiguration: Equatable {
     func pointer(token: UInt64, generation: UInt64,
                  _ operation: (inout RemoteMouseInput) -> [RemotePointerCommand]) {
         guard pointerEnabled, self.token == token, self.generation == generation else { return }
-        operation(&mouse).filter { $0.kind != 0 || allowsAbsoluteMouse }.forEach { sendPointer($0, generation) }
+        operation(&mouse).forEach { sendPointer($0, generation) }
     }
 
     func middleClick() {
@@ -12678,13 +11710,8 @@ struct RemoteSessionInputConfiguration: Equatable {
         pointer(token: t, generation: g) { $0.middleClick(token: t, generation: g) }
     }
 
-    private var allowsAbsoluteMouse: Bool {
-        boundNetwork?.capabilities.family != .phone && configuration?.context?.desktop == 1 &&
-            ((configuration?.features ?? 0) & 8) != 0
-    }
-
     func changeMouseMode(_ mode: RemoteMouseMode) {
-        guard pointerEnabled, mode != mouseMode, mode == .trackpad || allowsAbsoluteMouse else { return }
+        guard pointerEnabled, mode != mouseMode else { return }
         suspend(reason: 3)
         mouseMode = mode
         mouse = RemoteMouseInput(context: nil, videoRect: videoRect,
@@ -12721,7 +11748,7 @@ struct RemoteSessionInputConfiguration: Equatable {
 }
 
 extension ClientDeviceCapabilities {
-    var remoteInputFeatureMask: UInt64 { family == .pad ? 0x1f : 0x17 }
+    var remoteInputFeatureMask: UInt64 { allowsCasting ? 0x1f : 0x17 } // Bit 3 requests direct touch.
 }
 
 private extension WireMessageType {

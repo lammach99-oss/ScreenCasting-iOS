@@ -1,57 +1,6 @@
 import UIKit
 import GameController
 
-enum IPadTrackpadPolicy {
-    static func reason(relative: Bool, cursor: CursorOwnershipState?) -> String? {
-        guard relative else { return "View only. This PC does not support relative pointer movement." }
-        guard cursor == .hostActive else { return "View only. Waiting for a visible PC cursor." }
-        return nil
-    }
-
-    // Recheck at the serialized writer. Ownership can change after enqueue.
-    static func permitsWrite(_ data: Data, enabled: Bool) -> Bool {
-        if data.count == TouchWireProtocol.packetSize,
-           data.loadLittleEndian(UInt16.self, at: 0) == TouchWireProtocol.magic { return false }
-        guard data.count >= WireProtocol.headerSize, let type = WireMessageType(rawValue: data[5]) else { return true }
-        switch type {
-        case .remoteDirectTouch:
-            guard let contact = RemoteDirectTouchCommand.decode(Data(data.dropFirst(WireProtocol.headerSize))) else { return false }
-            return enabled || contact.terminal
-        case .remotePointer:
-            guard let command = RemotePointerCommand.decode(Data(data.dropFirst(WireProtocol.headerSize))) else { return false }
-            return enabled || (command.kind == 2 && command.a == 1)
-        case .remoteScanKey:
-            return enabled || RemoteScanKeyCommand.decode(Data(data.dropFirst(WireProtocol.headerSize)))?.action == 1
-        case .remoteCommittedText: return enabled
-        case .mirrorInput:
-            guard let envelope = try? MirrorControlCodec.decodeInput(Data(data.dropFirst(WireProtocol.headerSize))),
-                  permitsMirror(envelope.kind, payload: envelope.payload) else { return false }
-            return enabled || MirrorClientControl.isRelease(kind: envelope.kind, payload: envelope.payload)
-        case .directTouchContact, .pointerInput, .iPadPointerV2, .keyboardInput, .textCommit:
-            guard let kind = MirrorInputKind(rawValue: type.rawValue) else { return false }
-            let payload = Data(data.dropFirst(WireProtocol.headerSize))
-            return permitsMirror(kind, payload: payload) && (enabled || MirrorClientControl.isRelease(kind: kind, payload: payload))
-        default: return true
-        }
-    }
-
-    static func permitsMirror(_ kind: MirrorInputKind, payload: Data) -> Bool {
-        switch kind {
-        case .pencil: return false
-        case .directTouch, .pointer: return MirrorControlCodec.validate(kind: kind, payload: payload)
-        case .iPadPointerV2: return IPadPointerV2Command.decode(payload) != nil
-        case .keyboard, .text: return true
-        }
-    }
-}
-
-extension NetworkManager {
-    var trackpadBlockReason: String? {
-        guard capabilities.family == .pad, isRemoteControlSession else { return nil }
-        return IPadTrackpadPolicy.reason(relative: remoteInputFeatures & 2 != 0, cursor: cursorOwnershipState)
-    }
-}
-
 extension IPadInputSession {
     func routeSoftwareText(_ text: String, commit: (String) -> Void, rejected: () -> Void) {
         guard canType else { return }
@@ -71,8 +20,7 @@ extension IPadInputSession {
 
     /// Snapshot every routing authority when installing the sink. A terminal is never
     /// rebound to the next source, Mirror ticket, remote token, epoch, or generation.
-    func bind(_ network: NetworkManager, active: Bool,
-              legacyKeyboardInput: ((KeyboardInputCommand) -> Void)? = nil) {
+    func bind(_ network: NetworkManager, active: Bool) {
         engine.physicalKeyIsDown = { usage in
             GCKeyboard.coalesced?.keyboardInput?.button(forKeyCode: GCKeyCode(rawValue: Int(usage)))?.isPressed
         }
@@ -81,41 +29,34 @@ extension IPadInputSession {
         let revision = network.mirrorInputRevision
         let ticket = network.mirrorTicketAtRegistration
         let remote = network.isRemoteControlSession
-        setRemoteMode(remote)
         let context = network.remoteInputContext
         let features = network.remoteInputFeatures
         let pointerV2 = network.iPadPointerV2Supported && network.iPadPointerV2Generation == generation
         let legacy = network.permitsLegacyVirtualInput
-        let blocked = network.trackpadBlockReason
-        let available = blocked == nil && active && network.acceptsFocusInput(focusTicket) && !network.captureInputBlocked
+        let available = active && network.acceptsFocusInput(focusTicket) && !network.captureInputBlocked
         let ready = context?.state == 1 && network.remoteInputReady
         let point = available && (remote ? (features & 2 == 0 ? legacy : ready) : ticket != nil || legacy)
         let type = available && (remote ? (features & 1 == 0 ? legacy : ready) : ticket != nil || legacy)
-        let direct = network.capabilities.family == .pad && (remote
-            ? features & 8 != 0 && ready && context?.desktop == 1
-            : ticket != nil || legacy)
+        let direct = remote ? features & 8 != 0 && ready && context?.desktop == 1 : ticket != nil || legacy
         let zoom = remote ? features & 0x12 == 0x12 && ready : pointerV2
-        trackpadAvailable = blocked == nil
+        trackpadAvailable = remote || pointerV2
         if remote, let context { sourceSize = CGSize(width: CGFloat(context.width),height: CGFloat(context.height)) }
         else if let geometry = network.mirrorControlState?.geometry { sourceSize = CGSize(width: CGFloat(geometry.width),height: CGFloat(geometry.height)) }
         else { sourceSize = network.adaptiveDesktopSize }
-        if let size = sourceSize, size.width > 0, size.height > 0 { engine.pencilExtent = size }
         let scope = focusTicket.map { "\($0.ordinal.rawValue):\($0.epoch):" } ?? ""
         let identity = scope + "\(generation):\(revision):\(remote):\(network.remoteInputRevision):\(context?.token ?? 0):\(context?.desktopEpoch ?? 0):\(features):\(pointerV2)"
         let route = IPadInputRoute(generation: generation,revision: revision,remote: remote,
             features: features,context: context,ticket: ticket,pointerV2: pointerV2)
-        engine.precisePencilAvailable = remote
-            ? features & 2 != 0 && ready && context?.desktop == 1 && (network.targetSession == nil || direct)
-            : network.capabilities.family == .pad && (pointerV2 || ticket != nil || legacy)
+        engine.precisePencilAvailable = remote ? features & 2 != 0 && ready : pointerV2
         onPhonePointerEvent = { [weak network] in network?.recordPhonePointerEvent() }
         configure(identity: identity, point: point, type: type, direct: direct, zoom: zoom,
-                  reason: blocked ?? (!available ? "Input is temporarily unavailable" : nil),
+                  reason: !available ? "Input is temporarily unavailable" : (!remote && !pointerV2 ? "Trackpad and enhanced pointer actions require an updated PC host" : nil),
                   batchPhoneInput: remote && network.capabilities.family == .phone) { [weak self, weak network] event in
             guard let self, let network, network.acceptsFocusInput(focusTicket), network.remoteKeyboardGeneration == generation else { return }
             guard let packet = route.encode(event) else {
-                if (!remote && !pointerV2) || (network.capabilities.family == .phone && remote && features & 2 == 0) {
+                if (remote && features & 2 == 0) || (!remote && !pointerV2) {
                     switch event {
-                    case let .pointer(kind,button,a,b) where kind != 0 || !remote: self.sendLegacyPointer(network,ticket: ticket,kind: kind,button: button,a: a,b: b)
+                    case let .pointer(kind,button,a,b): self.sendLegacyPointer(network,ticket: ticket,kind: kind,button: button,a: a,b: b)
                     case let .button(button,action,_): self.sendLegacyPointer(network,ticket: ticket,kind: 2,button: button,a: Int32(action),b: 0)
                     default: break
                     }
@@ -128,18 +69,16 @@ extension IPadInputSession {
             switch packet.type {
             case .remoteDirectTouch:
                 if let c = RemoteDirectTouchCommand.decode(packet.payload) { network.sendRemoteDirectTouch(c,expectedGeneration: generation) }
-            case .directTouchContact:
-                if legacy, let c = DirectTouchContactCommand.decode(packet.payload) { network.sendDirectTouchContact(c) }
             case .remotePointer:
                 if let c = RemotePointerCommand.decode(packet.payload) { network.sendRemotePointer(c,expectedGeneration: generation) }
             case .remoteScanKey:
                 if let c = RemoteScanKeyCommand.decode(packet.payload) { network.sendRemoteScanKey(c,expectedGeneration: generation) }
+            case .directTouchContact:
+                if legacy, let c = DirectTouchContactCommand.decode(packet.payload) { network.sendDirectTouchContact(c) }
             case .iPadPointerV2:
                 if legacy, let c = IPadPointerV2Command.decode(packet.payload) { network.sendIPadPointerV2(c,expectedGeneration: generation,revision: revision) }
             case .keyboardInput:
-                guard legacy, let command = KeyboardInputCommand.decode(packet.payload) else { return }
-                if !remote, let legacyKeyboardInput { legacyKeyboardInput(command) }
-                else { network.sendKeyboardInput(command) }
+                if legacy, let c = KeyboardInputCommand.decode(packet.payload) { network.sendKeyboardInput(c) }
             default: break
             }
         }
@@ -148,13 +87,13 @@ extension IPadInputSession {
     }
     private static func coordinate(_ p: CGFloat) -> UInt16 { UInt16((min(1,max(0,p))*65535).rounded()) }
     private func sendLegacyPointer(_ network: NetworkManager, ticket: MirrorInputTicket?, kind: UInt8, button: UInt8, a: Int32, b: Int32) {
-        guard kind != 0 || network.capabilities.family == .pad && !network.isRemoteControlSession else { return }
+        guard network.isRemoteControlSession || kind != 1 else { return }
         func send(_ command: PointerInputCommand) {
             if let ticket { network.sendMirrorInput(ticket: ticket,kind: .pointer,payload: command.encode()) }
             else { network.sendPointerInput(command) }
         }
         if kind == 0 {
-            accessibleLegacyPoint = CGPoint(x: CGFloat(a)/65535, y: CGFloat(b)/65535)
+            accessibleLegacyPoint = CGPoint(x: CGFloat(a)/65535,y: CGFloat(b)/65535)
         } else if kind == 1 {
             accessibleLegacyPoint.x = min(1,max(0,accessibleLegacyPoint.x+CGFloat(a)/1200))
             accessibleLegacyPoint.y = min(1,max(0,accessibleLegacyPoint.y+CGFloat(b)/800))
@@ -176,7 +115,6 @@ extension IPadInputSession {
 /// Immutable packet seam shared by production and compatibility tests. Mirror
 /// packets carry inner kinds only; the caller MUST use the captured ticket's 53 envelope.
 struct IPadInputRoute {
-    private static func coordinate(_ p: CGFloat) -> UInt16 { UInt16((min(1,max(0,p))*65535).rounded()) }
     struct Packet { let type: WireMessageType; let payload: Data }
     let generation: UInt64, revision: UInt64
     let remote: Bool
@@ -227,4 +165,5 @@ struct IPadInputRoute {
             return packet(.keyboardInput,KeyboardInputCommand(action: action == 1 ? .keyUp : .keyDown,virtualKey: vk).encode())
         }
     }
+    private static func coordinate(_ p: CGFloat) -> UInt16 { UInt16((min(1,max(0,p))*65535).rounded()) }
 }

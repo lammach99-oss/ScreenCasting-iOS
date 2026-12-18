@@ -164,35 +164,6 @@ struct TrustedHostFingerprintStore {
         key(endpoint).flatMap { storedRecord(for: $0)?.fingerprint }
     }
 
-    private enum CleanupError: Error { case unreadable }
-
-    // Cleanup outlives the identity key. These raw records must never authorize a dial or pairing.
-    private func cleanupRecord(_ key: String) throws -> Record? {
-        switch backing.read(fingerprint: key) {
-        case .missing: return nil
-        case .failed: throw CleanupError.unreadable
-        case .found(let bytes):
-            let record = try JSONDecoder().decode(Record.self, from: bytes)
-            guard record.hostID.count == 16, !record.fingerprint.isEmpty else { throw CleanupError.unreadable }
-            return record
-        }
-    }
-
-    func cleanupOwner(endpoint: NWEndpoint) throws -> String? {
-        guard let key = key(endpoint) else { throw CleanupError.unreadable }
-        return try cleanupRecord(key)?.fingerprint
-    }
-
-    func cleanupTargets(for fingerprint: String) throws -> [WifiReconnectTarget] {
-        guard let keys = endpointKeys(fingerprint) else { throw CleanupError.unreadable }
-        return try keys.compactMap { item in
-            guard let record = try cleanupRecord(item), record.fingerprint == fingerprint,
-                  let target = record.target else { return nil }
-            guard let endpoint = target.endpoint, key(endpoint) == item else { throw CleanupError.unreadable }
-            return target
-        }
-    }
-
     func targets(for fingerprint: String) -> [WifiReconnectTarget] {
         (endpointKeys(fingerprint) ?? []).reversed().compactMap { key in
             guard let record = record(for: key), record.fingerprint == fingerprint else { return nil }
@@ -541,25 +512,7 @@ struct ClientStreamSettingsPreference: Equatable {
     }
 }
 
-enum RemoteVideoPreference: String {
-    case automatic = "auto"
-    case compatibility = "avc-v1"
-
-    func offersAVC(probe: () -> Bool) -> Bool {
-        self == .compatibility && probe()
-    }
-}
-
 enum ClientStreamSettingsStore {
-    static func remoteVideo(hostID: Data, defaults: UserDefaults = .standard) -> RemoteVideoPreference {
-        let key = hostSettingKey("VideoCodec", hostID: hostID, remote: true)
-        return defaults.string(forKey: key).flatMap(RemoteVideoPreference.init(rawValue:)) ?? .automatic
-    }
-
-    static func saveRemoteVideo(_ value: RemoteVideoPreference?, hostID: Data, defaults: UserDefaults = .standard) {
-        defaults.set(value?.rawValue, forKey: hostSettingKey("VideoCodec", hostID: hostID, remote: true))
-    }
-
     private static let bitrateKey =
         "ScreenCasting.client.desiredBitrateMbps.v1"
     private static let migratedCastingBitrateKey =

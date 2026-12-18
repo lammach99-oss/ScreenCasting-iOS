@@ -694,44 +694,6 @@ final class IPadInputV2Tests: XCTestCase {
             XCTAssertEqual(messages,1,v.name)
         }
     }
-    @MainActor func testPadAndPhoneInputDefaultsAndNegotiation() throws {
-        for family in [ClientDeviceCapabilities.Family.pad, .phone] {
-            let pad = family == .pad
-            let defaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
-            let capabilities = ClientDeviceCapabilities(family: family)
-            let session = IPadInputSession(defaults: defaults, automaticallyTicks: false, phone: !pad)
-            XCTAssertEqual(session.touchMode, pad ? .direct : .trackpad)
-            session.setRemoteMode(true)
-            XCTAssertEqual(session.touchMode, .trackpad)
-            session.selectTouchMode(.direct)
-            session.setRemoteMode(false)
-            session.selectTouchMode(.trackpad)
-            session.setRemoteMode(true)
-            XCTAssertEqual(session.touchMode, pad ? .direct : .trackpad)
-            var events = [IPadInputEvent]()
-            session.configure(identity: "one", point: true, type: true, direct: true,
-                              zoom: true, reason: nil) { events.append($0) }
-            session.engine.begin(id: 1, pencil: false, point: .zero, normalized: .zero)
-            session.engine.end(id: 1, point: .zero, normalized: .zero, cancelled: false)
-            XCTAssertEqual(events.contains { if case .touch = $0 { return true }; return false }, pad)
-            XCTAssertEqual(session.canDirect, pad)
-            var negotiation = RemoteFeatureNegotiation(requestedFeatures: capabilities.remoteInputFeatureMask)
-            XCTAssertTrue(negotiation.begin(now: 0))
-            _ = negotiation.pong(flags: 0x4000, now: 0)
-            XCTAssertEqual(negotiation.result(flags: 0, payload: RemoteFeaturesMessage(features: 0x1f).encode()), pad)
-            XCTAssertEqual(negotiation.accepted & 8, pad ? 8 : 0)
-            #if targetEnvironment(simulator)
-            let network = NetworkManager(userDefaults: defaults, capabilities: capabilities)
-            defer { network.stopForTesting() }
-            for reset in [false, true] {
-                let data = try XCTUnwrap(network.trackpadRequestForTesting(afterReset: reset))
-                let mask = try XCTUnwrap(RemoteFeaturesMessage.decode(data)).features
-                XCTAssertEqual(mask & 0x1f, pad ? 0x1f : 0x17)
-            }
-            #endif
-        }
-    }
-
     func testNegotiationIntersectionAndNoSpeculativeNewMessage() {
         var n = RemoteFeatureNegotiation(requestedFeatures: 0x1f)
         XCTAssertTrue(n.begin(now: 0)); XCTAssertNil(n.pong(flags: 0,now: 0))
@@ -940,41 +902,6 @@ extension IPadInputEngineTests {
         var out: [IPadInputEvent] = []; e.emit = { out.append($0) }
         e.tapKey(0xe3); XCTAssertEqual(out,[.key(0x100,0),.key(0x100,1)])
     }
-    func testRelativeNudgesContinuePastSyntheticEdge() {
-        let session = IPadInputSession(clock: { 0 }, automaticallyTicks: false)
-        var events: [IPadInputEvent] = []
-        session.configure(identity: "relative", point: true, type: false, direct: false,
-                          zoom: false, reason: nil) { events.append($0) }
-        for _ in 0..<24 {
-            events.removeAll()
-            session.moveAccessibleTarget(.right, coarse: true)
-            XCTAssertEqual(events, [.pointer(1, 0, 60, 0)])
-        }
-        session.releaseAll()
-    }
-
-    func testSerializationAllowsPadAbsoluteAndReleasesWhenBlocked() throws {
-        let absolute = try XCTUnwrap(IPadPointerV2Command(kind: 0, button: 0, a: 10, b: 20).encode())
-        let relative = try XCTUnwrap(IPadPointerV2Command(kind: 1, button: 0, a: 10, b: 20).encode())
-        let up = try XCTUnwrap(IPadPointerV2Command(kind: 2, button: 1, a: 1, b: 0, transaction: 1).encode())
-        XCTAssertFalse(IPadTrackpadPolicy.permitsMirror(.pencil, payload: Data(count: 8)))
-        XCTAssertFalse(IPadTrackpadPolicy.permitsMirror(.directTouch, payload: Data()))
-        let pointer = PointerInputCommand(action: .leftDown, x: 3, y: 4).encode()
-        XCTAssertTrue(IPadTrackpadPolicy.permitsMirror(.pointer, payload: pointer))
-        XCTAssertFalse(IPadTrackpadPolicy.permitsMirror(.pointer, payload: Data()))
-        XCTAssertTrue(IPadTrackpadPolicy.permitsMirror(.iPadPointerV2, payload: absolute))
-        XCTAssertTrue(IPadTrackpadPolicy.permitsMirror(.iPadPointerV2, payload: relative))
-        func packet(_ payload: Data) -> Data {
-            var header = Data(count: WireProtocol.headerSize)
-            header[5] = WireMessageType.iPadPointerV2.rawValue
-            return header + payload
-        }
-        XCTAssertTrue(IPadTrackpadPolicy.permitsWrite(packet(absolute), enabled: true))
-        XCTAssertFalse(IPadTrackpadPolicy.permitsWrite(packet(relative), enabled: false))
-        XCTAssertTrue(IPadTrackpadPolicy.permitsWrite(packet(relative), enabled: true))
-        XCTAssertTrue(IPadTrackpadPolicy.permitsWrite(packet(up), enabled: false))
-    }
-
     func testActualRoutesRetireTheirEncodedContactAndGateOldHosts() throws {
         let context = RemoteInputContextCommand(state: 1,desktop: 1,token: 7,desktopEpoch: 8,left: 0,top: 0,width: 1920,height: 1080)
         let token = MirrorToken(low: 3,high: 4)

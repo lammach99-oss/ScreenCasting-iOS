@@ -449,36 +449,6 @@ final class ConnectionJournal {
         "[REMOTE_UDP] packets=\(packets) lost=\(lost) late=\(late) reordered=\(reordered) idr_requests=\(idrRequests)"
     }
     enum EndpointKind: String { case persistedTarget = "persisted_target", bonjour, recent, known, manual }
-    enum PhoneReceive {
-        case desktop(secure: Bool, context: UInt8?, old: RemoteSecureDesktopProtocol.Desktop,
-                     new: RemoteSecureDesktopProtocol.Desktop, fromContext: Bool, covered: Bool,
-                     expectsIDR: Bool, decoder: UInt64)
-        case offer(StaticString)
-        case video(StaticString)
-        case missing(offer: Bool, video: Bool)
-
-        var name: StaticString {
-            switch self {
-            case .desktop: return "desktop.rx"
-            case .offer: return "offer.rx"
-            case .video: return "video.rx"
-            case .missing: return "rx.missing"
-            }
-        }
-
-        var details: String {
-            switch self {
-            case let .desktop(secure, context, old, new, fromContext, covered, expectsIDR, decoder):
-                let status = context == nil ? "none" : (context == 1 ? "ready" : "paused")
-                let origin = fromContext ? "context" : "state"
-                return "secure_desktop=\(secure) context=\(status) old=\(old) new=\(new) origin=\(origin)" +
-                    " covered=\(covered) expects_idr=\(expectsIDR) decoder=\(decoder)"
-            case .offer(let decision), .video(let decision): return "decision=\(decision)"
-            case let .missing(offer, video): return "offer=\(offer) video=\(video)"
-            }
-        }
-    }
-
     enum Event {
         case connected
         case disconnect(String)
@@ -489,7 +459,6 @@ final class ConnectionJournal {
         case networkError(NWError)
         case appState(StaticString)
         case udpLane(RemoteUdpLane.JournalState, RemoteUdpLane.Reason)
-        case phoneReceive(PhoneReceive)
 
         static func dial(_ endpoint: NWEndpoint, kind: EndpointKind) -> Event {
             if case .service = endpoint { return .begin(.bonjour, tailnet: false) }
@@ -551,7 +520,6 @@ final class ConnectionJournal {
                 @unknown default: return "connect_failed stage=tcp detail=unknown"
                 }
             case .udpLane(let state, let reason): return "udp_lane state=\(state.rawValue) reason=\(reason.rawValue)"
-            case .phoneReceive(let receipt): return "remote_rx event=\(receipt.name) \(receipt.details)"
             case .appState(let state): return "app_state state=\(state)"
             }
         }
