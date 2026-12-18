@@ -9,13 +9,62 @@ import dnssd
 struct InternetWake: Codable, Equatable, CustomStringConvertible, CustomDebugStringConvertible {
     let host: String
     let port: UInt16
+    let mac: Data?
     var description: String { "[redacted]" }
     var debugDescription: String { description }
 
-    init?(host: String, port: Int) {
+    init?(host: String, port: Int, mac: Data? = nil) {
         guard Self.validHost(host), let value = UInt16(exactly: port), value > 0 else { return nil }
+        if let mac, !Self.validMAC(mac) { return nil }
         self.host = host
         self.port = value
+        self.mac = mac
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        let host = try fields.decode(String.self, forKey: .host)
+        let port = try fields.decode(UInt16.self, forKey: .port)
+        let mac = try fields.decodeIfPresent(Data.self, forKey: .mac)
+        guard let settings = InternetWake(host: host, port: Int(port), mac: mac) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
+                                                    debugDescription: "Invalid Wake over internet setting."))
+        }
+        self = settings
+    }
+
+    static func validMAC(_ bytes: Data) -> Bool {
+        guard bytes.count == 6, let first = bytes.first, first & 1 == 0 else { return false }
+        return bytes.contains { $0 != 0 }
+    }
+
+    static func parseMAC(_ input: String) -> Data? {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let digits: String
+        switch text.utf8.count {
+        case 12:
+            digits = text
+        case 17:
+            let separator: Character = text.contains(":") ? ":" : "-"
+            let groups = text.split(separator: separator, omittingEmptySubsequences: false)
+            guard groups.count == 6, groups.allSatisfy({ $0.count == 2 }) else { return nil }
+            digits = groups.joined(separator: "")
+        default:
+            return nil
+        }
+        guard digits.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+        var bytes = Data()
+        var remaining = digits[...]
+        while !remaining.isEmpty {
+            guard let byte = UInt8(remaining.prefix(2), radix: 16) else { return nil }
+            bytes.append(byte)
+            remaining = remaining.dropFirst(2)
+        }
+        return validMAC(bytes) ? bytes : nil
+    }
+
+    static func formatMAC(_ mac: Data) -> String {
+        mac.map { String(format: "%02X", $0) }.joined(separator: ":")
     }
 
     static func validHost(_ host: String) -> Bool {
@@ -100,7 +149,7 @@ struct RemoteWakeInfo: Equatable {
     static func decode(_ payload: Data) -> Self? {
         let data = Data(payload)
         guard data.count == size, data[0] == 1, (1...2).contains(data[1]), data[2] <= 3,
-              (1...30).contains(data[3]), data[4] & 1 == 0, data[4..<10].contains(where: { $0 != 0 }),
+              (1...30).contains(data[3]), InternetWake.validMAC(data[4..<10]),
               data[14] <= 1, data[14] == 1 || data[15..<31].allSatisfy({ $0 == 0 }) else { return nil }
         let broadcast = data[10..<14].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
         let hostMask = UInt32.max >> data[3]
@@ -109,17 +158,29 @@ struct RemoteWakeInfo: Equatable {
                     lanID: data[14] == 1 ? data.subdata(in: 15..<31) : nil,
                     adapter: data[1], readiness: data[2], prefix: data[3])
     }
+}
 
-    var packet: Data {
-        var bytes = Data(repeating: 255, count: 6)
-        for _ in 0..<16 { bytes.append(mac) }
-        return bytes
+// A manual MAC can replace the adapter address, but only WakeInfo can identify a LAN.
+struct RemoteWakePlan {
+    let mac: Data
+    let lanID: Data?
+    let internet: InternetWake?
+
+    init?(learned: RemoteWakeInfo?, internet: InternetWake?) {
+        guard let mac = internet?.mac ?? learned?.mac else { return nil }
+        self.mac = mac
+        lanID = learned?.lanID
+        self.internet = internet
     }
 
-    static func relayIndex(for target: Self, excluding fingerprint: String,
-                           candidates: [(fingerprint: String, online: Bool, info: Self?)]) -> Int? {
-        guard let lanID = target.lanID else { return nil }
-        return candidates.firstIndex { $0.online && $0.fingerprint != fingerprint && $0.info?.lanID == lanID }
+    var relayRequest: Data? {
+        lanID.map { Data([1]) + mac + $0 }
+    }
+
+    func relayIndex(excluding fingerprint: String,
+                    candidates: [(fingerprint: String, online: Bool, lanID: Data?)]) -> Int? {
+        guard let lanID else { return nil }
+        return candidates.firstIndex { $0.online && $0.fingerprint != fingerprint && $0.lanID == lanID }
     }
 }
 
@@ -197,11 +258,14 @@ struct RemoteWakeStore {
         return RemoteWakeInfo.decode(record.payload)
     }
 
+    func plan(for credential: TrustedHostCredential) -> RemoteWakePlan? {
+        RemoteWakePlan(learned: load(for: credential), internet: internet(for: credential.fingerprint))
+    }
+
     // Separate fingerprint-bound setting survives WakeInfo refreshes and a new session ID.
     func internet(for fingerprint: String) -> InternetWake? {
-        guard let bytes = defaults.data(forKey: key(fingerprint) + ".internet"),
-              let settings = try? JSONDecoder().decode(InternetWake.self, from: bytes) else { return nil }
-        return InternetWake(host: settings.host, port: Int(settings.port))
+        guard let bytes = defaults.data(forKey: key(fingerprint) + ".internet") else { return nil }
+        return try? JSONDecoder().decode(InternetWake.self, from: bytes)
     }
 
     func setInternet(_ value: InternetWake?, for fingerprint: String) {
@@ -236,7 +300,7 @@ enum RemoteWakeResult: UInt8 {
 struct RemoteWakeTarget {
     let endpoint: NWEndpoint
     let credential: TrustedHostCredential
-    let info: RemoteWakeInfo?
+    let plan: RemoteWakePlan
 
     static func pin(for address: RemoteHostAddress, port: UInt16) -> String? {
         guard let port = NWEndpoint.Port(rawValue: port) else { return nil }
@@ -259,12 +323,10 @@ struct RemoteWakeTarget {
         let endpoint = NWEndpoint.hostPort(host: RemoteHostAddress.networkHost(address.host), port: port)
         guard let pin = TrustedHostFingerprintStore().load(endpoint: endpoint),
               let credential = TrustedHostCredentialStore().load(fingerprint: pin) else { return nil }
-        let store = RemoteWakeStore()
-        let info = store.load(for: credential)
-        guard info != nil || store.internet(for: pin) != nil else { return nil }
+        guard let plan = RemoteWakeStore().plan(for: credential) else { return nil }
         self.endpoint = endpoint
         self.credential = credential
-        self.info = info
+        self.plan = plan
     }
 }
 
@@ -279,16 +341,20 @@ enum RemoteWakeClient {
         return (await internet(), true)
     }
 
-    static func internet(_ info: RemoteWakeInfo, settings: InternetWake,
+    typealias SendPacket = (Data, IPv4Address, UInt16) async -> Bool
+
+    static func internet(mac: Data, settings: InternetWake,
                          isCurrent: @escaping @Sendable () -> Bool = { true },
                          resolve: (String) async -> IPv4Address? = WakeAddressLookup.resolve,
-                         sendPacket: ((Data, IPv4Address, UInt16) async -> Bool)? = nil) async -> RemoteWakeResult {
+                         sendPacket: SendPacket? = nil) async -> RemoteWakeResult {
+        guard InternetWake.validMAC(mac) else { return .unsupported }
         let address: IPv4Address?
         if let literal = IPv4Address(settings.host) { address = literal }
         else { address = await resolve(settings.host) }
         guard let address, InternetWake.isUnicast(address) else { return .cannotResolve }
         guard !Task.isCancelled, isCurrent(), let destination = NWEndpoint.Port(rawValue: settings.port) else { return .unsupported }
-        let packet = info.packet
+        var packet = Data(repeating: 255, count: 6)
+        for _ in 0..<16 { packet.append(mac) }
         let connection: NWConnection?
         if sendPacket == nil {
             connection = await withCheckedContinuation { continuation in
@@ -316,9 +382,9 @@ enum RemoteWakeClient {
         return sent ? .sent : .unsupported
     }
 
-    static func request(_ info: RemoteWakeInfo, via relay: RemoteWakeTarget,
+    static func request(_ plan: RemoteWakePlan, via relay: RemoteWakeTarget,
                         isCurrent: @escaping @Sendable () -> Bool = { true }) async -> RemoteWakeResult {
-        guard let lanID = info.lanID, !Task.isCancelled, isCurrent() else { return .unsupported }
+        guard let payload = plan.relayRequest, !Task.isCancelled, isCurrent() else { return .unsupported }
         let credential = relay.credential
         let connection: NWConnection = await withCheckedContinuation { continuation in
             queue.async {
@@ -350,7 +416,7 @@ enum RemoteWakeClient {
                   await accepted(.authResult, sequence: 1, on: connection),
                   await accepted(.trustedAuthResult, sequence: 2, on: connection),
                   !Task.isCancelled,
-                  await send(frame(.wakeRequest, Data([1]) + info.mac + lanID, 2), on: connection, isCurrent: isCurrent),
+                  await send(frame(.wakeRequest, payload, 2), on: connection, isCurrent: isCurrent),
                   let reply = await receive(.wakeReply, size: 2, sequence: 3, on: connection), reply[0] == 1
             else { return .unsupported }
             guard (1...4).contains(reply[1]) else { return .unsupported }
@@ -447,52 +513,143 @@ enum RemoteWakeClient {
     }
 }
 
+struct InternetWakeDraft {
+    var host: String
+    var mac: String {
+        didSet { isPrefilled = false }
+    }
+    var port: String
+    private(set) var isPrefilled: Bool
+    private let hasLearnedMAC: Bool
+
+    init(current: InternetWake?, learnedMAC: Data?) {
+        host = current?.host ?? ""
+        mac = (current?.mac ?? learnedMAC).map(InternetWake.formatMAC) ?? ""
+        port = current.map { String($0.port) } ?? ""
+        hasLearnedMAC = learnedMAC != nil
+        isPrefilled = current?.mac == nil && learnedMAC != nil
+    }
+
+    var validMAC: Bool {
+        (hasLearnedMAC && mac.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            || InternetWake.parseMAC(mac) != nil
+    }
+
+    var portNumber: Int? {
+        guard port.utf8.allSatisfy({ (48...57).contains($0) }),
+              let number = Int(port), (1...65535).contains(number) else { return nil }
+        return number
+    }
+
+    var settings: InternetWake? {
+        guard validMAC, let portNumber else { return nil }
+        // Keep following WakeInfo unless the user supplied an override.
+        return InternetWake(host: host, port: portNumber, mac: isPrefilled ? nil : InternetWake.parseMAC(mac))
+    }
+}
+
 struct InternetWakeSheet: View {
+    private enum Field: Hashable {
+        case host, mac, port
+    }
+
     let fingerprint: String
     private let canRemove: Bool
     @Environment(\.dismiss) private var dismiss
-    @State private var host: String
-    @State private var port: String
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var draft: InternetWakeDraft
     @State private var validating = false
+    @FocusState private var focusedField: Field?
 
     init(fingerprint: String) {
         self.fingerprint = fingerprint
-        let current = RemoteWakeStore().internet(for: fingerprint)
+        let store = RemoteWakeStore()
+        let current = store.internet(for: fingerprint)
+        let learned = TrustedHostCredentialStore().load(fingerprint: fingerprint).flatMap { store.load(for: $0) }
         canRemove = current != nil
-        _host = State(initialValue: current?.host ?? "")
-        _port = State(initialValue: current.map { String($0.port) } ?? "")
+        _draft = State(initialValue: InternetWakeDraft(current: current, learnedMAC: learned?.mac))
     }
 
-    private var settings: InternetWake? {
-        guard port.utf8.allSatisfy({ (48...57).contains($0) }), let number = Int(port) else { return nil }
-        return InternetWake(host: host, port: number)
+    private var stacksFields: Bool {
+        dynamicTypeSize >= .xxLarge
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    Text("Address")
-                    TextField("name.example.net or public IPv4", text: $host)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        .keyboardType(.URL).accessibilityLabel("Address")
-                    if validating && !InternetWake.validHost(host) {
-                        Text("Enter a DNS name or IPv4 address without a scheme, port or path.").foregroundStyle(.red)
+                    fieldRow(
+                        "Address",
+                        target: .host,
+                        error: validating && !InternetWake.validHost(draft.host)
+                            ? "Enter a DNS name or IPv4 address without a scheme, port or path."
+                            : nil
+                    ) {
+                        TextField("name.example.net or public IPv4", text: $draft.host)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.asciiCapable)
+                            .submitLabel(.next)
+                            .focused($focusedField, equals: .host)
+                            .onSubmit { focusedField = .mac }
+                            .accessibilityLabel("Address")
                     }
-                    LabeledContent("UDP port") {
-                        TextField("UDP port", text: $port).keyboardType(.numberPad)
-                            .multilineTextAlignment(.trailing).accessibilityLabel("UDP port")
+
+                    fieldRow(
+                        "MAC address",
+                        target: .mac,
+                        caption: draft.isPrefilled ? "Filled in from this PC." : nil,
+                        error: validating && !draft.validMAC
+                            ? "Enter a MAC like 00:11:22:33:44:55."
+                            : nil
+                    ) {
+                        TextField("00:11:22:33:44:55", text: $draft.mac)
+                            .monospaced()
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.asciiCapable)
+                            .submitLabel(.next)
+                            .focused($focusedField, equals: .mac)
+                            .onSubmit { focusedField = .port }
+                            .accessibilityLabel("MAC address")
                     }
-                    if validating && InternetWake.validHost(host) && settings == nil {
-                        Text("Enter a UDP port from 1 to 65535.").foregroundStyle(.red)
+
+                    fieldRow(
+                        "UDP port",
+                        target: .port,
+                        error: validating && draft.portNumber == nil
+                            ? "Enter a UDP port from 1 to 65535."
+                            : nil
+                    ) {
+                        TextField("UDP port", text: $draft.port)
+                            .monospacedDigit()
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.numberPad)
+                            .focused($focusedField, equals: .port)
+                            .accessibilityLabel("UDP port")
                     }
                 } footer: {
-                    Text("Your router must forward this UDP port to port 9 on this PC.")
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("On the PC: Settings > Network & internet > Ethernet > Physical address (MAC).")
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("Your router must forward this UDP port to port 9 on this PC.")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
-                Button("Remove", role: .destructive) {
-                    RemoteWakeStore().setInternet(nil, for: fingerprint)
-                    dismiss()
-                }.disabled(!canRemove)
+
+                Section {
+                    Button(role: .destructive) {
+                        RemoteWakeStore().setInternet(nil, for: fingerprint)
+                        dismiss()
+                    } label: {
+                        Text("Remove")
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    }
+                    .disabled(!canRemove)
+                }
             }
             .navigationTitle("Wake over internet")
             .navigationBarTitleDisplayMode(.inline)
@@ -500,7 +657,7 @@ struct InternetWakeSheet: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        guard let settings else { validating = true; return }
+                        guard let settings = draft.settings else { validating = true; return }
                         RemoteWakeStore().setInternet(settings, for: fingerprint)
                         dismiss()
                     }
@@ -508,5 +665,55 @@ struct InternetWakeSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    private func fieldRow<Content: View>(
+        _ title: String,
+        target: Field,
+        caption: String? = nil,
+        error: String? = nil,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if stacksFields {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title)
+                        .onTapGesture { focusedField = target }
+                    content()
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                }
+            } else {
+                LabeledContent {
+                    content()
+                        .foregroundStyle(.primary)
+                        .multilineTextAlignment(.trailing)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .trailing)
+                } label: {
+                    Text(title)
+                        .layoutPriority(1)
+                        .onTapGesture { focusedField = target }
+                }
+            }
+
+            if let caption {
+                Text(caption)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let error {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.circle")
+                        .accessibilityHidden(true)
+                    Text(error)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .font(.caption)
+                .foregroundStyle(.red)
+            }
+        }
     }
 }

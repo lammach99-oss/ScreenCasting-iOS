@@ -57,9 +57,14 @@ import UIKit
     }
 
     func hint(hasMAC: Bool, pin: String? = nil, port: UInt16 = NetworkManager.remoteControlPort) -> String? {
-        let setup = pin == nil && port == DashboardTab.secondDisplay.port
-            ? "Pair this PC, or use its Whole PC card, to enable Wake."
-            : "Connect once in Whole PC mode on your home network to enable Wake."
+        let setup: String
+        if pin != nil {
+            setup = "Set up Wake over internet with this PC's address and MAC to enable Wake."
+        } else if port == DashboardTab.secondDisplay.port {
+            setup = "Pair this PC, or use its Whole PC card, to enable Wake."
+        } else {
+            setup = "Connect once in Whole PC mode on your home network to enable Wake."
+        }
         switch state {
         case .failed(.noMac): return setup
         case .failed(.noRoute): return "Turn on a paired PC on the home network or set up Wake over internet."
@@ -191,9 +196,9 @@ import UIKit
 }
 
 extension PowerCardModel {
-    static func wakeInfo(pin: String?) -> RemoteWakeInfo? {
+    static func wakeInfo(pin: String?) -> RemoteWakePlan? {
         guard let pin, let credential = TrustedHostCredentialStore().load(fingerprint: pin) else { return nil }
-        return RemoteWakeStore().load(for: credential)
+        return RemoteWakeStore().plan(for: credential)
     }
 
     func wake(pin: String, address: RemoteHostAddress, port: UInt16,
@@ -205,25 +210,33 @@ extension PowerCardModel {
             state = .failed(reason: .noMac)
             return
         }
-        let relays = candidates.compactMap { candidate -> RemoteWakeTarget? in
+        let relays: [RemoteWakeTarget] = target.lanID == nil ? [] : candidates.compactMap { candidate -> RemoteWakeTarget? in
             guard candidate != address, connected.contains(candidate) || relayPresence.isRemoteOnline(candidate) else { return nil }
             return RemoteWakeTarget(candidate)
         }
-        let index = RemoteWakeInfo.relayIndex(for: target, excluding: pin,
-                                              candidates: relays.map { ($0.credential.fingerprint, true, $0.info) })
+        let delivery = Self.delivery(for: target, pin: pin, relays: relays)
+        start(pin: pin, hasMAC: true, relay: delivery.relay, internet: delivery.internet, followUp: (monitor, address))
+    }
+
+    static func delivery(for target: RemoteWakePlan, pin: String, relays: [RemoteWakeTarget],
+                         currentSettings: @escaping @Sendable (String) -> InternetWake? = { RemoteWakeStore().internet(for: $0) },
+                         sendPacket: RemoteWakeClient.SendPacket? = nil) -> (relay: Relay?, internet: Internet?) {
+        let index = target.relayIndex(excluding: pin,
+                                      candidates: relays.map { ($0.credential.fingerprint, true, $0.plan.lanID) })
         let relay: Relay? = index.map { index -> Relay in
             { current in await RemoteWakeClient.request(target, via: relays[index], isCurrent: current) }
         }
-        let internet: Internet? = RemoteWakeStore().internet(for: pin).map { settings -> Internet in
+        let internet: Internet? = target.internet.map { settings -> Internet in
             { id in
                 let valid: @Sendable () -> Bool = {
-                    RemoteWakeAttempts.shared.owns(pin, id: id) && RemoteWakeStore().internet(for: pin) == settings
+                    RemoteWakeAttempts.shared.owns(pin, id: id) && currentSettings(pin) == settings
                 }
                 guard valid() else { return .unsupported }
-                return await RemoteWakeClient.internet(target, settings: settings, isCurrent: valid)
+                return await RemoteWakeClient.internet(mac: target.mac, settings: settings, isCurrent: valid,
+                                                       sendPacket: sendPacket)
             }
         }
-        start(pin: pin, hasMAC: true, relay: relay, internet: internet, followUp: (monitor, address))
+        return (relay, internet)
     }
 }
 

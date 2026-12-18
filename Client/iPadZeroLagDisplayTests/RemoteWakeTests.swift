@@ -3,6 +3,72 @@ import Network
 @testable import iPadCasting
 
 final class RemoteWakeTests: XCTestCase {
+    func testMACFormatsAndUnicastValidation() {
+        let expected = Data([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF])
+        for input in ["AA:BB:CC:DD:EE:FF", "aa-bB-cc-DD-ee-ff", " \tAaBbCcDdEeFf\n"] {
+            XCTAssertEqual(InternetWake.parseMAC(input), expected)
+        }
+        XCTAssertEqual(InternetWake.formatMAC(expected), "AA:BB:CC:DD:EE:FF")
+        XCTAssertEqual(InternetWake.parseMAC("00:11:22:33:44:55"), Data([0, 17, 34, 51, 68, 85]))
+        for input in ["", "00:00:00:00:00:00", "FF-FF-FF-FF-FF-FF", "010000000001", "33:33:00:00:00:01",
+                      "AABBCCDDEEF", "AABBCCDDEEFF00", "AA:BB-CC:DD:EE:FF", "AA::BB:CC:DD:EE:FF",
+                      "AA:BB:CC:DD:EE:F", "AA BB CC DD EE FF", "AABB.CCDD.EEFF", "AA:BB:CC:DD:EE:GG",
+                      "AA:BB:CC:DD:EE:+1", "AA:BB:CC:DD:EE:ＦＦ", "AA:BB:CC:DD:EE:FF:"] {
+            XCTAssertNil(InternetWake.parseMAC(input))
+        }
+    }
+
+    func testLegacyInternetWakeAndRedactedMACRoundTrip() throws {
+        let legacy = Data(#"{"host":"pc.example.net","port":53009}"#.utf8)
+        let decoded = try JSONDecoder().decode(InternetWake.self, from: legacy)
+        XCTAssertNil(decoded.mac)
+        XCTAssertEqual(decoded, InternetWake(host: "pc.example.net", port: 53009))
+        let settings = try XCTUnwrap(InternetWake(host: decoded.host, port: 9, mac: Data([0, 17, 34, 51, 68, 85])))
+        XCTAssertEqual(try JSONDecoder().decode(InternetWake.self, from: JSONEncoder().encode(settings)), settings)
+        XCTAssertEqual(String(describing: settings), "[redacted]")
+        XCTAssertEqual(String(reflecting: settings), "[redacted]")
+        let invalid = Data(#"{"host":"pc.example.net","port":9,"mac":"AAAAAAAA"}"#.utf8)
+        XCTAssertThrowsError(try JSONDecoder().decode(InternetWake.self, from: invalid))
+    }
+
+    func testDraftPrefillTracksLearnedMACUntilOverridden() throws {
+        let learned = Data([0, 17, 34, 51, 68, 85])
+        let legacy = try XCTUnwrap(InternetWake(host: "pc.example.net", port: 53009))
+        var draft = InternetWakeDraft(current: legacy, learnedMAC: learned)
+        XCTAssertEqual(draft.mac, "00:11:22:33:44:55")
+        XCTAssertTrue(draft.isPrefilled)
+        XCTAssertEqual(draft.settings, legacy, "Saving an untouched prefill should follow future WakeInfo updates.")
+        draft.mac = "aa-bb-cc-dd-ee-ff"
+        XCTAssertFalse(draft.isPrefilled)
+        let saved = try XCTUnwrap(draft.settings)
+        XCTAssertEqual(saved.mac, Data([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]))
+        var reopened = InternetWakeDraft(current: saved, learnedMAC: learned)
+        XCTAssertEqual(reopened.mac, "AA:BB:CC:DD:EE:FF")
+        XCTAssertFalse(reopened.isPrefilled)
+        reopened.mac = "invalid"
+        XCTAssertNil(reopened.settings)
+        reopened.mac = ""
+        XCTAssertEqual(reopened.settings, legacy)
+    }
+
+    func testDraftWithoutLearnedMACRequiresAllThreeFields() {
+        var draft = InternetWakeDraft(current: nil, learnedMAC: nil)
+        XCTAssertFalse(draft.isPrefilled)
+        XCTAssertEqual(draft.mac, "")
+        draft.host = "pc.example.net"
+        draft.port = "9"
+        XCTAssertNil(draft.settings)
+        draft.mac = " 001122334455 "
+        XCTAssertEqual(draft.settings?.mac, Data([0, 17, 34, 51, 68, 85]))
+        for port in ["", "+9", "0", "65536"] {
+            draft.port = port
+            XCTAssertNil(draft.settings)
+        }
+        draft.port = "53009"
+        draft.host = "https://pc.example.net"
+        XCTAssertNil(draft.settings)
+    }
+
     func testInternetWakeValidation() throws {
         let settings = try XCTUnwrap(InternetWake(host: "wake.example.invalid", port: 53009))
         XCTAssertFalse(String(describing: settings).contains(settings.host))
@@ -16,6 +82,24 @@ final class RemoteWakeTests: XCTestCase {
         for port in [0, 65536] { XCTAssertNil(InternetWake(host: settings.host, port: port)) }
     }
 
+    func testWakePlanRequiresAMACAndPrefersTheTypedMACForBothRoutes() throws {
+        let legacy = try XCTUnwrap(InternetWake(host: "pc.example.net", port: 9))
+        XCTAssertNil(RemoteWakePlan(learned: nil, internet: nil))
+        XCTAssertNil(RemoteWakePlan(learned: nil, internet: legacy))
+
+        let learned = RemoteWakeInfo(mac: Data([2, 0, 0, 0, 0, 1]), broadcast: Data([192, 0, 2, 255]),
+                                     lanID: Data(repeating: 1, count: 16), adapter: 2, readiness: 0, prefix: 24)
+        XCTAssertEqual(RemoteWakePlan(learned: learned, internet: nil)?.mac, learned.mac)
+        XCTAssertEqual(RemoteWakePlan(learned: learned, internet: legacy)?.mac, learned.mac)
+        let typed = Data([0, 17, 34, 51, 68, 85])
+        let settings = try XCTUnwrap(InternetWake(host: legacy.host, port: 9, mac: typed))
+        let plan = try XCTUnwrap(RemoteWakePlan(learned: learned, internet: settings))
+        XCTAssertEqual(plan.mac, typed)
+        XCTAssertEqual(plan.lanID, learned.lanID)
+        XCTAssertEqual(plan.relayRequest, Data([1, 0, 17, 34, 51, 68, 85]) + Data(repeating: 1, count: 16))
+        XCTAssertEqual(plan.internet, settings)
+    }
+
     func testInternetWakePacketAndDelivery() async throws {
         let settings = try XCTUnwrap(InternetWake(host: "wake.example.invalid", port: 53009))
         let ip = try XCTUnwrap(IPv4Address("203.0.113.9"))
@@ -24,13 +108,12 @@ final class RemoteWakeTests: XCTestCase {
                                   adapter: 2, readiness: 0, prefix: 24)
         var expected = Data(repeating: 255, count: 6)
         for _ in 0..<16 { expected.append(mac) }
-        XCTAssertEqual(info.packet.count, 102)
-        XCTAssertEqual(info.packet, expected)
         var count = 0
-        let result = await RemoteWakeClient.internet(info, settings: settings, resolve: { host in
+        let result = await RemoteWakeClient.internet(mac: info.mac, settings: settings, resolve: { host in
             XCTAssertEqual(host, settings.host)
             return ip
         }, sendPacket: { packet, address, port in
+            XCTAssertEqual(packet.count, 102)
             XCTAssertEqual(packet, expected)
             XCTAssertEqual(address.rawValue, ip.rawValue)
             XCTAssertEqual(port, 53009)
@@ -39,7 +122,7 @@ final class RemoteWakeTests: XCTestCase {
         })
         XCTAssertEqual(result, .sent)
         XCTAssertEqual(count, 5)
-        let failure = await RemoteWakeClient.internet(info, settings: settings, resolve: { _ in nil },
+        let failure = await RemoteWakeClient.internet(mac: info.mac, settings: settings, resolve: { _ in nil },
             sendPacket: { _, _, _ in XCTFail("unexpected send"); return false })
         XCTAssertEqual(failure, .cannotResolve)
     }
@@ -49,18 +132,19 @@ final class RemoteWakeTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let store = RemoteWakeStore(defaults: defaults)
-        let settings = try XCTUnwrap(InternetWake(host: "wake.example.invalid", port: 53009))
+        let mac = Data([0, 17, 34, 51, 68, 85])
+        let settings = try XCTUnwrap(InternetWake(host: "wake.example.invalid", port: 53009, mac: mac))
+        let edited = try XCTUnwrap(InternetWake(host: settings.host, port: 53009, mac: Data([2, 0, 0, 0, 0, 2])))
         let ip = try XCTUnwrap(IPv4Address("203.0.113.9"))
-        let info = RemoteWakeInfo(mac: Data([2, 0, 0, 0, 0, 2]), broadcast: Data([203, 0, 113, 255]),
-                                  lanID: nil, adapter: 2, readiness: 0, prefix: 24)
-        for allowed in [0, 1] {
+        let changes: [(Int, InternetWake?)] = [(0, nil), (0, edited), (1, nil)]
+        for (allowed, replacement) in changes {
             store.setInternet(settings, for: suite)
             var sends = 0
-            let result = await RemoteWakeClient.internet(info, settings: settings, isCurrent: {
+            let result = await RemoteWakeClient.internet(mac: mac, settings: settings, isCurrent: {
                 guard let saved = UserDefaults(suiteName: suite) else { return false }
                 return RemoteWakeStore(defaults: saved).internet(for: suite) == settings
             }, resolve: { _ in
-                if allowed == 0 { store.setInternet(nil, for: suite) }
+                if allowed == 0 { store.setInternet(replacement, for: suite) }
                 return ip
             }, sendPacket: { _, _, _ in
                 sends += 1
@@ -166,11 +250,13 @@ final class RemoteWakeTests: XCTestCase {
             [1, 1, 0, 27, 2, 0, 0, 0, 0, 1, 192, 0, 2, 63, 1] + Array(UInt8(1)...UInt8(16)))))
         let anotherLan = try XCTUnwrap(RemoteWakeInfo.decode(Data(
             [1, 1, 0, 27, 2, 0, 0, 0, 0, 2, 192, 0, 2, 63, 1] + Array(repeating: 9, count: 16))))
-        XCTAssertEqual(RemoteWakeInfo.relayIndex(for: target, excluding: "target", candidates: [
-            ("offline", false, target), ("wrong-lan", true, anotherLan), ("target", true, target), ("relay", true, target)
+        let plan = try XCTUnwrap(RemoteWakePlan(learned: target, internet: nil))
+        XCTAssertEqual(plan.relayIndex(excluding: "target", candidates: [
+            ("offline", false, target.lanID), ("wrong-lan", true, anotherLan.lanID),
+            ("target", true, target.lanID), ("relay", true, target.lanID)
         ]), 3)
-        XCTAssertNil(RemoteWakeInfo.relayIndex(for: target, excluding: "target", candidates: [
-            ("offline", false, target), ("wrong-lan", true, anotherLan), ("target", true, target)
+        XCTAssertNil(plan.relayIndex(excluding: "target", candidates: [
+            ("offline", false, target.lanID), ("wrong-lan", true, anotherLan.lanID), ("target", true, target.lanID)
         ]))
     }
 
@@ -188,7 +274,8 @@ final class RemoteWakeTests: XCTestCase {
         defaults.set(try JSONEncoder().encode(legacy), forKey: "ScreenCasting.remote.wake.v1." + credential.fingerprint)
         XCTAssertEqual(store.load(for: credential), info)
         XCTAssertNil(store.internet(for: credential.fingerprint))
-        let settings = try XCTUnwrap(InternetWake(host: "wake.example.invalid", port: 53009))
+        let settings = try XCTUnwrap(InternetWake(host: "wake.example.invalid", port: 53009,
+                                                  mac: Data([0, 17, 34, 51, 68, 85])))
         store.setInternet(settings, for: credential.fingerprint)
         store.save(bytes, for: credential)
         XCTAssertEqual(RemoteWakeStore(defaults: defaults).internet(for: credential.fingerprint), settings)
@@ -197,10 +284,14 @@ final class RemoteWakeTests: XCTestCase {
         var renewed = credential
         renewed.sessionID = Data(repeating: 5, count: 16)
         XCTAssertNil(store.load(for: renewed))
+        XCTAssertEqual(store.plan(for: renewed)?.mac, settings.mac)
+        XCTAssertNil(store.plan(for: renewed)?.lanID)
         store.save(Data([1] + Array(repeating: 0, count: 30)), for: credential)
         XCTAssertNil(store.load(for: credential))
         XCTAssertEqual(store.internet(for: credential.fingerprint), settings)
+        XCTAssertEqual(store.plan(for: credential)?.mac, settings.mac)
         store.setInternet(nil, for: credential.fingerprint)
+        XCTAssertNil(store.plan(for: credential))
         XCTAssertNil(store.internet(for: credential.fingerprint))
         store.setInternet(settings, for: credential.fingerprint)
         store.forget(credential.fingerprint)

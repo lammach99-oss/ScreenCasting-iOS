@@ -25,12 +25,13 @@ final class PowerCardTests: XCTestCase {
         let model = PowerCardModel()
         model.update(.offline)
         let pair = "Pair this PC, or use its Whole PC card, to enable Wake."
-        let setup = "Connect once in Whole PC mode on your home network to enable Wake."
+        let setup = "Set up Wake over internet with this PC's address and MAC to enable Wake."
         XCTAssertEqual(model.hint(hasMAC: false, pin: nil, port: 27015), pair)
         XCTAssertEqual(model.summary(name: "Office", hasMAC: false, pin: nil, port: 27015),
                        "Office, offline. " + pair)
         XCTAssertEqual(model.hint(hasMAC: false, pin: "paired", port: 27015), setup)
-        XCTAssertEqual(model.hint(hasMAC: false, pin: nil, port: 27020), setup)
+        XCTAssertEqual(model.hint(hasMAC: false, pin: "paired", port: 27020), setup)
+        XCTAssertEqual(model.summary(name: "Office", hasMAC: false, pin: "paired"), "Office, offline. " + setup)
         XCTAssertNil(model.hint(hasMAC: true, pin: "paired", port: 27015))
     }
 
@@ -276,6 +277,40 @@ final class PowerCardTests: XCTestCase {
         XCTAssertEqual(time, 13)
         XCTAssertEqual(model.state, .online(justWoke: true))
         XCTAssertEqual(model.primary, .connect)
+    }
+
+    @MainActor func testTypedMACOnlySkipsRelayAndSendsFiveMagicPackets() async throws {
+        let settings = try XCTUnwrap(InternetWake(host: "192.0.2.10", port: 53009, mac: Data([0, 17, 34, 51, 68, 85])))
+        let pin = UUID().uuidString
+        let plan = try XCTUnwrap(RemoteWakePlan(learned: nil, internet: settings))
+        XCTAssertNil(plan.relayRequest)
+        XCTAssertNil(plan.relayIndex(excluding: pin, candidates: [("relay", true, Data(repeating: 1, count: 16))]))
+        let model = PowerCardModel()
+        model.update(.offline)
+        var packets: [Data] = []
+        let delivery = PowerCardModel.delivery(for: plan, pin: pin, relays: [],
+                                               currentSettings: { $0 == pin ? settings : nil },
+                                               sendPacket: { packet, address, port in
+            XCTAssertEqual(address.rawValue, Data([192, 0, 2, 10]))
+            XCTAssertEqual(port, 53009)
+            packets.append(packet)
+            return true
+        })
+        XCTAssertNil(delivery.relay)
+        let internet = try XCTUnwrap(delivery.internet)
+        await model.start(pin: pin, hasMAC: true, relay: delivery.relay, internet: { id in
+            XCTAssertEqual(model.state, .waking(step: .internet, attempt: 1))
+            return await internet(id)
+        }, probe: { true }).value
+        XCTAssertEqual(model.state, .online(justWoke: true))
+        XCTAssertEqual(packets.count, 5)
+        for packet in packets {
+            XCTAssertEqual(packet.count, 102)
+            XCTAssertEqual(packet.prefix(6), Data(repeating: 0xFF, count: 6))
+            for offset in stride(from: 6, to: packet.count, by: 6) {
+                XCTAssertEqual(packet.dropFirst(offset).prefix(6), Data([0, 17, 34, 51, 68, 85]))
+            }
+        }
     }
 
     @MainActor func testTimeoutCapsFinalIntervalAt120Seconds() async {
