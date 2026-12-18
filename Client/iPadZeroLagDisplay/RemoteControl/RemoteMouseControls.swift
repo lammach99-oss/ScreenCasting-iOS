@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Presentation only. The session owns mode changes and all input retirement.
 struct RemoteTouchPresentation {
@@ -10,8 +11,11 @@ struct RemoteTouchPresentation {
     func enabled(_ choice: IPadTouchMode) -> Bool {
         canPoint && (choice != .direct || canDirect)
     }
-    var helper: String { "Direct sends Windows touch. Trackpad moves the PC mouse pointer." }
-    static let directUnavailable = "Direct touch is unavailable on this desktop. Select Trackpad to control it."
+    var helper: String {
+        mode == .direct && canDirect ? "Direct sends Windows touch." : "Trackpad moves the PC mouse pointer."
+    }
+    static let updateRequired = "Direct touch needs an updated ScreenCasting on the PC."
+    static let directUnavailable = "Direct touch is unavailable on this desktop. Using Trackpad instead."
 }
 
 @MainActor struct RemoteMouseControls: View {
@@ -22,13 +26,23 @@ struct RemoteTouchPresentation {
     }
 
     var body: some View {
-        SessionSegmentLayout {
-            if presentation.enabled(.direct) {
+        VStack(alignment: .leading, spacing: 6) {
+            SessionSegmentLayout {
                 modeButton(.direct, title: "Direct")
+                modeButton(.trackpad, title: "Trackpad")
             }
-            modeButton(.trackpad, title: "Trackpad")
+            Text(presentation.helper)
+                .font(.footnote).foregroundStyle(Color(uiColor: SessionInk.secondary))
+                .fixedSize(horizontal: false, vertical: true)
+            if !inputSession.canDirect {
+                Text(inputSession.directUnavailableReason ?? RemoteTouchPresentation.updateRequired)
+                    .font(.footnote).foregroundStyle(Color(uiColor: SessionInk.warning))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
-        .foregroundStyle(Color(uiColor: SessionInk.text))
+        .onChange(of: inputSession.touchMode) { _, _ in
+            UIAccessibility.post(notification: .announcement, argument: presentation.helper)
+        }
     }
 
     private func modeButton(_ choice: IPadTouchMode, title: String) -> some View {
@@ -43,9 +57,8 @@ struct RemoteTouchPresentation {
         .buttonStyle(.plain)
         .disabled(!enabled)
         .accessibilityLabel(title)
-        .accessibilityValue(!enabled ? "Unavailable" : (selected ? "Selected" : "Not selected"))
-        .accessibilityHint(choice == .direct && !inputSession.canDirect
-                           ? (inputSession.unavailableReason ?? RemoteTouchPresentation.directUnavailable) : presentation.helper)
+        .accessibilityValue(enabled ? "" : "Unavailable")
+        .accessibilityHint(enabled ? "" : inputSession.directUnavailableReason ?? RemoteTouchPresentation.updateRequired)
         .accessibilityIdentifier("session.touch.\(choice.rawValue)")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -57,18 +70,20 @@ struct RemoteTouchPresentation {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
+        let dragging = inputSession.dragState != .idle
+        let dragEnabled = dragging || inputSession.canDrag
         SessionActionLayout(accessibility: typeSize.isAccessibilitySize) {
             clickButton("Click", button: .left)
             clickButton("Right click", button: .right)
             clickButton("Middle click", button: .middle)
             Button {
-                if inputSession.dragState != .idle { inputSession.releaseDrag() }
-                else if inputSession.canPoint { inputSession.beginDrag() }
+                if dragging { inputSession.releaseDrag() }
+                else { inputSession.beginDrag() }
             } label: {
-                SessionInputControlLabel(title: inputSession.dragState == .idle ? "Drag" : "Release drag")
+                SessionInputControlLabel(title: dragging ? "Release drag" : "Drag", selected: dragging)
             }
             .buttonStyle(.plain)
-            .disabled(!inputSession.canPoint && inputSession.dragState == .idle)
+            .disabled(!dragEnabled).opacity(dragEnabled ? 1 : 0.45)
             .accessibilityLabel(inputSession.dragState == .idle ? "Drag" : "Release drag")
             .accessibilityValue(dragValue)
             .accessibilityHint("Direct holds a Windows touch contact. Trackpad holds the left mouse button.")

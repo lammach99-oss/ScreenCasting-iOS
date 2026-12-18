@@ -230,6 +230,8 @@ struct RemoteFeatureNegotiation {
         guard phase == .pong else { return nil }
         guard now < deadline, flags & Self.supportedFlag != 0 else { lockLegacyVideo(); phase = .legacy; return nil }
         if staged {
+            // Older target hosts reject bit 3 before intersecting their capabilities.
+            if flags & RemoteTargetProtocol.stagedTouchPong == 0 { requestedFeatures &= ~UInt64(8) }
             phase = .result
             return RemoteFeaturesMessage(features: requestedFeatures).encode()
         }

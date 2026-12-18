@@ -1,6 +1,7 @@
 import Foundation
 
 enum RemoteTargetProtocol {
+    static let stagedTouchPong: UInt16 = 0x0001
     static let targetIntentV1: UInt64 = 1 << 23
     static let remoteExtendV1: UInt64 = 1 << 24
 

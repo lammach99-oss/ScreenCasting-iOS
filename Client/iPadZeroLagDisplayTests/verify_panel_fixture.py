@@ -43,7 +43,12 @@ class PanelFixtureChecks(unittest.TestCase):
         test = text.split('func testPencilHelpMatchesTouchAndPointerCapabilities()', 1)[1]
         self.assertNotIn('contains("relative mouse")', test)
         self.assertNotIn('contains("touch contact")', test)
-        self.assertIn('always points absolutely', test)
+        self.assertIn('points absolutely in both modes', test)
+        self.assertIn('target that allows Direct touch', test)
+        guide = (ROOT / 'iPadZeroLagDisplay/GestureHelp.swift').read_text(encoding='utf-8')
+        self.assertIn('pencilStatus(available: owner.inputSession.canPencil)', guide)
+        self.assertIn('heading(for: owner.currentMode)', guide)
+        self.assertNotIn('Anchored Ctrl-wheel', guide)
 
 if __name__ == '__main__':
     unittest.main()

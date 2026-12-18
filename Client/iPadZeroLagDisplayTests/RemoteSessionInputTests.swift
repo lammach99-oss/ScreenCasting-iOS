@@ -70,7 +70,7 @@ final class RemoteSessionInputTests: XCTestCase {
         XCTAssertTrue(session.receive(state(.active), features: 0x1800013, now: 4))
         var f = RemoteFeatureNegotiation.targetSession()
         XCTAssertTrue(f.begin(now: 0))
-        _ = f.pong(flags: 0x4000, now: 1)
+        _ = f.pong(flags: 0x4001, now: 1)
         XCTAssertTrue(f.result(flags: 0, payload: RemoteFeaturesMessage(features: 0x180000b).encode()))
         XCTAssertTrue(f.receiveContext(flags: 0, payload: try XCTUnwrap(context().encode())))
         f.keyframeArrived()

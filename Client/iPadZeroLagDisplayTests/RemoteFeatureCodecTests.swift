@@ -21,10 +21,21 @@ final class RemoteFeatureCodecTests: XCTestCase {
         }
     }
 
+    func testChooserRequiresPositiveStagedTouchPong() throws {
+        for flags: UInt16 in [0x4000, 0x4800, 0x4001] {
+            var f = RemoteFeatureNegotiation(requestedFeatures: RemoteTargetSession.requestedFeatures)
+            XCTAssertTrue(f.begin(now: 0))
+            let request = try XCTUnwrap(f.pong(flags: flags, now: 1))
+            XCTAssertEqual(RemoteFeaturesMessage.decode(request)?.features, flags == 0x4001 ? 0x0180000b : 0x01800003)
+            XCTAssertEqual(f.result(flags: 0, payload: RemoteFeaturesMessage(features: 0x0080000b).encode()),
+                           flags == 0x4001)
+        }
+    }
+
     func testPhysicalTargetSessionRequestsOnlyIntentAndInput() throws {
         var features = RemoteFeatureNegotiation.physicalTargetSession()
         XCTAssertTrue(features.begin(now: 0))
-        let request = try XCTUnwrap(features.pong(flags: 0x4000, now: 1))
+        let request = try XCTUnwrap(features.pong(flags: 0x4001, now: 1))
         XCTAssertEqual(RemoteFeaturesMessage.decode(request)?.features, RemoteTargetProtocol.targetIntentV1 | 0x0b)
         XCTAssertFalse(features.result(flags: 0, payload: RemoteFeaturesMessage(
             features: RemoteTargetSession.requestedFeatures).encode()))
@@ -35,7 +46,7 @@ final class RemoteFeatureCodecTests: XCTestCase {
         for result: UInt64 in [0x17, 0x1000002, 0x800010, 0x800006, 0x800002, 0x180001b] {
             var f = RemoteFeatureNegotiation.targetSession()
             XCTAssertTrue(f.begin(now: 0))
-            let request = try XCTUnwrap(f.pong(flags: 0x4000, now: 1, requestRemoteFiles: true,
+            let request = try XCTUnwrap(f.pong(flags: 0x4001, now: 1, requestRemoteFiles: true,
                 requestSecureDesktop: true, requestRemoteAudio: true, requestWake: true,
                 requestClipboard: true, requestRealtimeVideo: true))
             XCTAssertEqual(RemoteFeaturesMessage.decode(request)?.features, 0x180001b)

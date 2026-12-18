@@ -87,7 +87,16 @@ struct GestureGuideItem: Equatable {
 
 /// Both transports use the same gestures. Direct is native Windows touch, never mouse emulation.
 enum GestureGuideContent {
-    static func items(for mode: GestureGuideMode) -> [GestureGuideItem] {
+    static func heading(for mode: GestureGuideMode) -> String {
+        mode.touchMode == .direct ? "Touch gestures - Direct" : "Touch gestures - Trackpad"
+    }
+
+    static func pencilStatus(available: Bool) -> String {
+        available ? "Available in this session" : "Unavailable in this session"
+    }
+
+    static func items(for mode: GestureGuideMode, pencilAvailable: Bool = true,
+                      zoomAvailable: Bool = true) -> [GestureGuideItem] {
         let direct = mode.touchMode == .direct
         return [
             .init(symbol: "hand.point.up.left", gesture: "Finger move",
@@ -103,12 +112,12 @@ enum GestureGuideContent {
             .init(symbol: "arrow.up.arrow.down", gesture: "Two-finger pan",
                   result: direct ? "Cancel touch, then smooth wheel with bounded inertia" : "Smooth wheel with bounded inertia"),
             .init(symbol: "hand.pinch", gesture: "Pinch",
-                  result: direct ? "Cancel touch, then Anchored Ctrl-wheel" : "Anchored Ctrl-wheel"),
+                  result: zoomAvailable ? "Zoom on the PC" : "Zoom is unavailable in this session"),
             .init(symbol: "hand.draw", gesture: "Drag control",
                   result: direct ? "Arm/latch a native touch contact" : "Latch the left mouse button"),
             .init(symbol: "hand.tap", gesture: "Next tap while dragging", result: "Release only; no extra click"),
             .init(symbol: "applepencil", gesture: "Pencil",
-                  result: "Precise absolute mouse; tip drags with left button"),
+                  result: pencilAvailable ? "Precise absolute mouse; tip drags with left button" : pencilStatus(available: false)),
             .init(symbol: "computermouse", gesture: "External pointer",
                   result: direct ? "Absolute mouse; real buttons" : "Relative mouse; real buttons"),
             .init(symbol: "hand.raised", gesture: "Three/four fingers or system gestures",
@@ -121,27 +130,30 @@ enum GestureGuideContent {
             ? "Direct sends Windows touch. Windows and the target app handle pan, press-and-hold and selection. "
             : "Trackpad moves the PC mouse pointer. Hold still to right click. "
         return touch + "Command = Ctrl. Hardware keyboard uses the PC input method; the on-screen keyboard uses the iPad input method. " +
+            "Open the software keyboard from session panel > Tools > Keyboard. " +
             "Win is available from the input bar and Windows shortcuts. iPadOS may reserve hardware shortcuts."
     }
 
     static func pencil(for mode: GestureGuideMode) -> String {
-        return "Pencil always points absolutely, in Direct and Trackpad. Hover moves the PC pointer; tip down/up holds/releases the left button. " +
+        return "When available, Pencil points absolutely in both modes. On a screen chosen in Remote, Pencil requires a target that allows Direct touch. " +
+            "Hover moves the PC pointer. Lower the tip to hold the left button and lift to release. " +
             "Double-tap or squeeze arms the next touch as right-click for 5 seconds; repeat to cancel. The armed notice appears over the picture. " +
             "These gestures follow the enabled/disabled preference in iPad settings. " +
             "No Windows pen, pressure or tilt. Hover or tip takes priority; fingers resume 400 ms after it leaves, and resting fingers must lift first. " +
-            "Requires an updated PC host with enhanced pointer support. " +
-            "Open the software keyboard from session panel > Tools > Keyboard."
+            "Requires an updated PC host with enhanced pointer support."
     }
 }
 
 /// The gesture card follows the current input engine and selected touch behavior.
 @MainActor struct GestureGuideCard: View {
     @EnvironmentObject private var inputSession: IPadInputSession
-    let mode: GestureGuideMode
     let onDone: () -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
     private var currentMode: GestureGuideMode { .input(inputSession.touchMode) }
-    private var gestures: [GestureGuideItem] { GestureGuideContent.items(for: currentMode) }
+    private var gestures: [GestureGuideItem] {
+        GestureGuideContent.items(for: currentMode, pencilAvailable: inputSession.canPencil,
+                                 zoomAvailable: inputSession.canZoom)
+    }
 
     var body: some View {
         ZStack {
@@ -194,7 +206,7 @@ enum GestureGuideContent {
         let owner: GestureGuideCard
         var body: some View {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Control your PC by touch").font(.title3.weight(.semibold))
+                Text(GestureGuideContent.heading(for: owner.currentMode)).font(.title3.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
                 Text(GestureGuideContent.helper(for: owner.currentMode))
                     .font(.subheadline).foregroundStyle(Color(uiColor: SessionInk.secondary))
@@ -230,6 +242,8 @@ enum GestureGuideContent {
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Apple Pencil").font(.subheadline.weight(.semibold))
+                    Text(GestureGuideContent.pencilStatus(available: owner.inputSession.canPencil))
+                        .font(.footnote).foregroundStyle(Color(uiColor: owner.inputSession.canPencil ? SessionInk.secondary : SessionInk.warning))
                     Text(GestureGuideContent.pencil(for: owner.currentMode))
                         .font(.caption).foregroundStyle(Color(uiColor: SessionInk.secondary))
                 }
@@ -251,6 +265,7 @@ enum GestureGuideContent {
                     .font(.headline)
                     .foregroundStyle(Color(uiColor: SessionInk.onAccent))
                     .padding(.horizontal, 22)
+                    .padding(.vertical, 8)
                     .frame(minHeight: 44)
                     .background(Color(uiColor: SessionInk.accent), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
@@ -315,7 +330,7 @@ struct PhoneGestureGuide: View {
             PhoneGestureInstructions(zoomLocked: zoomLocked)
                 .safeAreaInset(edge: .bottom) {
                     VStack {
-                        Button("Got it", action: done).buttonStyle(.borderedProminent)
+                        Button(action: done) { Text("Got it").frame(minHeight: 44) }.buttonStyle(.borderedProminent)
                         Button("Don't show again", action: neverAgain).frame(minHeight: 44)
                     }.padding(8).frame(maxWidth: .infinity).background(.regularMaterial)
                 }

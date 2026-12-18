@@ -6,6 +6,15 @@ import CoreGraphics
 final class GestureHelpTests: XCTestCase {
     private let p = CGPoint(x: 10, y: 20)
 
+    func testPinchHelpFollowsZoomAvailability() {
+        for mode in [IPadTouchMode.direct, .trackpad] {
+            XCTAssertEqual(GestureGuideContent.items(for: .input(mode), zoomAvailable: true).first { $0.gesture == "Pinch" }?.result,
+                           "Zoom on the PC")
+            XCTAssertEqual(GestureGuideContent.items(for: .input(mode), zoomAvailable: false).first { $0.gesture == "Pinch" }?.result,
+                           "Zoom is unavailable in this session")
+        }
+    }
+
     func testHintComesFromTheGesturesOwnOutputs() {
         XCTAssertEqual(GestureHint.from([.pointer(.rightClick, p, 0)]), .rightClick)
         XCTAssertEqual(GestureHint.from([.pointer(.zoomWheel, p, 120)]), .zoom)
@@ -79,7 +88,14 @@ final class GestureHelpTests: XCTestCase {
     func testPencilHelpDescribesTheSamePreciseMouseInBothModes() throws {
         for mode in [IPadTouchMode.direct, .trackpad] {
             let description = GestureGuideContent.pencil(for: .input(mode))
-            XCTAssertTrue(description.contains("always points absolutely"))
+            XCTAssertTrue(description.contains("points absolutely in both modes"))
+            XCTAssertTrue(description.contains("target that allows Direct touch"))
+            XCTAssertFalse(description.contains("software keyboard"))
+            XCTAssertTrue(GestureGuideContent.helper(for: .input(mode)).contains("Tools > Keyboard"))
+            XCTAssertEqual(GestureGuideContent.heading(for: .input(mode)),
+                           mode == .direct ? "Touch gestures - Direct" : "Touch gestures - Trackpad")
+            XCTAssertEqual(GestureGuideContent.pencilStatus(available: false), "Unavailable in this session")
+            XCTAssertEqual(GestureGuideContent.pencilStatus(available: true), "Available in this session")
             XCTAssertTrue(description.contains("5 seconds")); XCTAssertTrue(description.contains("400 ms"))
             XCTAssertTrue(description.contains("No Windows pen, pressure or tilt"))
             XCTAssertFalse(description.contains("native touch contact"))

@@ -38,7 +38,12 @@ class PencilMouseChecks(unittest.TestCase):
                       'Pencil: next touch right-click']:
             self.assertIn(token, text)
         route = (APP / 'Input/IPadInputRouting.swift').read_text(encoding='utf-8')
-        self.assertIn('engine.precisePencilAvailable = remote ? features & 2 != 0 && ready : pointerV2', route)
+        self.assertIn('features & 2 != 0 && ready && desktop == 1 && (!staged || direct)', route)
+        self.assertIn('remote ? availability.pencil', route)
+        self.assertNotIn('setRemoteMode(', route)
+        session = (APP / 'Input/IPadInputSession.swift').read_text(encoding='utf-8')
+        self.assertIn('!canDirect ? .trackpad : preferredMode', session)
+        self.assertIn('engine.mode = touchMode', session)
 
     def test_new_sources_and_behavior_cases_are_in_their_targets(self):
         project = (APP / 'iPadCasting.xcodeproj/project.pbxproj').read_text(encoding='utf-8')

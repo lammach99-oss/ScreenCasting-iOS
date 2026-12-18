@@ -908,7 +908,7 @@ struct SessionConnectionPresentation {
             .buttonStyle(.plain)
             .disabled(!choice.enabled)
             .accessibilityLabel(title)
-            .accessibilityValue(choice.selected ? "Selected" : "Not selected")
+            .accessibilityValue(choice.enabled ? "" : "Unavailable")
             .accessibilityAddTraits(choice.selected ? .isSelected : [])
             .accessibilityHint(owner.modeChoices.explanation ?? "")
             .accessibilityIdentifier(identifier)
@@ -1044,7 +1044,11 @@ struct SessionConnectionPresentation {
         let owner: SessionPanelOverlay
         var body: some View {
             if let reason = owner.networkManager.trackpadBlockReason {
-                Text(reason).font(.subheadline).fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 8) {
+                    owner.sectionTitle("Touch")
+                    Text(reason).font(.footnote).foregroundStyle(Color(ink: SessionInk.warning))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             } else if owner.inputPresentation.showsTouch {
                 VStack(alignment: .leading, spacing: 8) {
                     owner.sectionTitle("Touch")
@@ -1483,7 +1487,7 @@ struct SessionSegmentLayout<Segments: View>: View {
             if typeSize.isAccessibilitySize {
                 VStack(spacing: 0) { segments }
             } else {
-                HStack(spacing: 0) { segments }
+                HStack(spacing: 0) { segments }.fixedSize(horizontal: false, vertical: true)
             }
         }
         .background(Color(ink: SessionInk.raised), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -1501,7 +1505,8 @@ struct SessionSegmentLabel: View {
             .fixedSize(horizontal: false, vertical: true)
             .foregroundStyle(Color(ink: selected ? SessionInk.onAccent : enabled ? SessionInk.text : SessionInk.secondary))
             .padding(.horizontal, 8)
-            .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
+            .padding(.vertical, 6)
+            .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44, maxHeight: .infinity)
             .background(selected ? Color(ink: SessionInk.accent) : Color.clear,
                         in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .contentShape(Rectangle())

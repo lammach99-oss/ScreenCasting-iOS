@@ -200,10 +200,10 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         network.receiveIdentityWireForTesting(type: .trustedAuthResult, payload: Data([1]))
         await drain(network)
         let ping = try XCTUnwrap(writes.snapshot.first { $0[5] == WireMessageType.ping.rawValue })
-        network.receiveIdentityWireForTesting(type: .pong, payload: Data(ping.dropFirst(16)), flags: 0x4000)
+        network.receiveIdentityWireForTesting(type: .pong, payload: Data(ping.dropFirst(16)), flags: allowExtend ? 0x4000 : 0x4001)
         await drain(network)
         let request = try XCTUnwrap(writes.snapshot.first { $0[5] == WireMessageType.remoteFeaturesRequest.rawValue })
-        XCTAssertEqual(RemoteFeaturesMessage.decode(Data(request.dropFirst(16)))?.features, 0x0180000b)
+        XCTAssertEqual(RemoteFeaturesMessage.decode(Data(request.dropFirst(16)))?.features, allowExtend ? 0x01800003 : 0x0180000b)
         network.receiveIdentityWireForTesting(type: .remoteFeaturesResult,
             payload: RemoteFeaturesMessage(features: allowExtend ? 0x01800003 : 0x80000b).encode())
         let nonce = Data(repeating: 4, count: 16)

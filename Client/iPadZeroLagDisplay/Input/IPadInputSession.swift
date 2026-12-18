@@ -46,7 +46,14 @@ struct PhonePointerBatch {
     @Published private(set) var canType: Bool = false
     @Published private(set) var canDirect: Bool = false
     @Published private(set) var unavailableReason: String?
-    @Published private(set) var touchMode: IPadTouchMode
+    @Published private var preferredMode: IPadTouchMode
+    @Published private(set) var directUnavailableReason: String?
+    @Published private(set) var canPencil = false
+    @Published private(set) var canZoom = false
+    var touchMode: IPadTouchMode {
+        (remote || canPoint) && !canDirect ? .trackpad : preferredMode
+    }
+    var canDrag: Bool { canPoint && (touchMode == .direct ? canDirect : trackpadAvailable) }
     @Published private(set) var dragState: IPadDragState = .idle
     @Published private(set) var pencilRightArmed = false
     @Published private(set) var scrollInertiaEnabled: Bool
@@ -91,14 +98,15 @@ struct PhonePointerBatch {
         releaseAll()
         remote = value
         let saved = defaults.string(forKey: Self.remoteModeKey).flatMap(IPadTouchMode.init(rawValue:))
-        touchMode = value ? (saved ?? .trackpad) : Self.castMode(defaults)
+        preferredMode = value ? (saved ?? .trackpad) : Self.castMode(defaults)
         engine.mode = touchMode
+        if canPoint || canType { startTickingIfNeeded() }
     }
 
     init(defaults: UserDefaults = .standard, clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }, automaticallyTicks: Bool = true, phone: Bool = false) {
         self.defaults = defaults; self.automaticallyTicks = automaticallyTicks
         self.phone = phone
-        touchMode = phone ? .trackpad : Self.castMode(defaults)
+        preferredMode = phone ? .trackpad : Self.castMode(defaults)
         scrollInertiaEnabled = defaults.object(forKey: Self.inertiaKey) as? Bool ?? true
         reverseScrollEnabled = defaults.bool(forKey: Self.reverseKey)
         engine = IPadInputEngine(clock: clock, trackpadOnly: phone)
@@ -125,10 +133,13 @@ struct PhonePointerBatch {
 
     /// Tests drive engine.tick directly. Production uses a single main-run-loop ticker.
     func configure(identity: String, point: Bool, type: Bool, direct: Bool, zoom: Bool,
-                   reason: String?, batchPhoneInput: Bool = false, sink: @escaping (IPadInputEvent) -> Void) {
+                   reason: String?, directReason: String? = nil, pencil: Bool? = nil,
+                   batchPhoneInput: Bool = false, sink: @escaping (IPadInputEvent) -> Void) {
         let direct = direct && !phone
+        let pencil = !phone && (pencil ?? direct)
         let replacingScope = self.identity != identity
-        if replacingScope || (canDirect && !direct) || (canPoint && !point) || (canType && !type) {
+        if replacingScope || canDirect != direct || (canPencil && !pencil) ||
+            (canPoint && !point) || (canType && !type) {
             releaseAll()
         }
         if replacingScope {
@@ -140,8 +151,12 @@ struct PhonePointerBatch {
         if canPoint != point { canPoint = point }
         if canType != type { canType = type }
         if canDirect != direct { canDirect = direct }
-        let nextReason = reason ?? (touchMode == .direct && !direct ? "Direct touch requires an updated PC host" : nil)
-        if unavailableReason != nextReason { unavailableReason = nextReason }
+        if canPencil != pencil { canPencil = pencil }
+        if canZoom != zoom { canZoom = zoom }
+        if directUnavailableReason != directReason { directUnavailableReason = directReason }
+        if unavailableReason != reason { unavailableReason = reason }
+        engine.mode = touchMode
+        engine.precisePencilAvailable = pencil
         engine.enabled = point && (touchMode == .direct || trackpadAvailable); engine.directAvailable = direct; engine.zoomAvailable = zoom
         engine.typeEnabled = type
         if point || type { startTickingIfNeeded() }
@@ -172,10 +187,9 @@ struct PhonePointerBatch {
         guard mode != .trackpad || trackpadAvailable else {
             unavailableReason = "Trackpad requires an updated PC host"; return
         }
-        releaseAll(); touchMode = mode; engine.mode = mode
+        releaseAll(); preferredMode = mode; engine.mode = touchMode
         defaults.set(mode.rawValue, forKey: remote ? Self.remoteModeKey : Self.touchModeKey)
         if canPoint || canType { startTickingIfNeeded() }
-        unavailableReason = mode == .direct && !canDirect ? "Direct touch requires an updated PC host" : nil
     }
     func setScrollInertia(_ enabled: Bool) {
         scrollInertiaEnabled = enabled; engine.inertiaEnabled = enabled
@@ -192,7 +206,7 @@ struct PhonePointerBatch {
         }
     }
     func beginDrag() {
-        guard canPoint, touchMode != .direct || canDirect else { return }; clearTextHistory?()
+        guard canDrag else { return }; clearTextHistory?()
         engine.withoutCommandRestoration { engine.armDrag() }
     }
     func releaseDrag() { engine.releaseDrag() }
@@ -212,6 +226,9 @@ struct PhonePointerBatch {
         canPoint = false
         canType = false
         canDirect = false
+        canPencil = false
+        canZoom = false
+        engine.mode = touchMode
     }
 
     func releaseAll() {

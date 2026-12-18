@@ -694,6 +694,59 @@ final class IPadInputV2Tests: XCTestCase {
             XCTAssertEqual(messages,1,v.name)
         }
     }
+    @MainActor func testSavedRemoteDirectFallsBackAndRestoresWithRelativeMouse() throws {
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
+        let session = IPadInputSession(defaults: defaults, clock: { 0 }, automaticallyTicks: false)
+        var events: [IPadInputEvent] = []
+        func configure(_ features: UInt64, _ desktop: UInt8) {
+            let route = RemoteTouchAvailability(features: features, desktop: desktop, ready: true, staged: true)
+            session.configure(identity: "same", point: true, type: true, direct: route.direct,
+                              zoom: false, reason: nil) { events.append($0) }
+        }
+        session.setRemoteMode(true)
+        configure(11, 1)
+        session.selectTouchMode(.direct)
+        for (features, desktop) in [(UInt64(3), UInt8(1)), (UInt64(11), UInt8(2))] {
+            XCTAssertEqual(session.touchMode, .direct)
+            session.engine.begin(id: 1, pencil: false, point: .zero, normalized: .zero)
+            configure(features, desktop)
+            XCTAssertTrue(events.contains { if case .touch(.cancel, _, _, _) = $0 { return true }; return false })
+            session.engine.end(id: 1, point: .zero, normalized: .zero, cancelled: true)
+            XCTAssertEqual(session.touchMode, .trackpad)
+            XCTAssertTrue(session.canDrag)
+            events.removeAll()
+            let delta = CGPoint(x: 20, y: 0)
+            session.engine.begin(id: 2, pencil: false, point: .zero, normalized: .zero)
+            session.engine.move(id: 2, point: delta, normalized: .zero)
+            session.engine.end(id: 2, point: delta, normalized: .zero, cancelled: false)
+            XCTAssertTrue(events.contains(.pointer(1, 0, 20, 0)))
+            events.removeAll()
+            session.engine.external(point: .zero, normalized: .zero, buttons: 0)
+            session.engine.external(point: delta, normalized: .zero, buttons: 1)
+            XCTAssertEqual(events.first, .pointer(1, 0, 20, 0))
+            XCTAssertTrue(events.contains { if case .button(1, 0, _) = $0 { return true }; return false })
+            XCTAssertFalse(events.contains { if case .pointer(0, _, _, _) = $0 { return true }; return false })
+            configure(11, 1)
+            XCTAssertTrue(events.contains { if case .button(1, 1, _) = $0 { return true }; return false })
+            XCTAssertEqual(session.engine.mode, .direct)
+            events.removeAll()
+        }
+        session.setRemoteMode(false)
+        session.setRemoteMode(true)
+        configure(11, 1)
+        XCTAssertEqual(session.touchMode, .direct)
+        session.retireFocus()
+        XCTAssertFalse(session.canDrag)
+    }
+
+    func testRemotePencilAvailabilityRequiresStagedDirectAndDefaultDesktop() {
+        XCTAssertTrue(RemoteTouchAvailability(features: 3, desktop: 1, ready: true, staged: false).pencil)
+        XCTAssertFalse(RemoteTouchAvailability(features: 3, desktop: 1, ready: true, staged: true).pencil)
+        XCTAssertTrue(RemoteTouchAvailability(features: 11, desktop: 1, ready: true, staged: true).pencil)
+        XCTAssertFalse(RemoteTouchAvailability(features: 11, desktop: 2, ready: true, staged: true).pencil)
+        XCTAssertFalse(RemoteTouchAvailability(features: 11, desktop: 1, ready: false, staged: true).pencil)
+    }
+
     @MainActor func testPadAndPhoneInputDefaultsAndNegotiation() throws {
         for family in [ClientDeviceCapabilities.Family.pad, .phone] {
             let pad = family == .pad
@@ -707,10 +760,11 @@ final class IPadInputV2Tests: XCTestCase {
             session.setRemoteMode(false)
             session.selectTouchMode(.trackpad)
             session.setRemoteMode(true)
-            XCTAssertEqual(session.touchMode, pad ? .direct : .trackpad)
+            XCTAssertEqual(session.touchMode, .trackpad)
             var events = [IPadInputEvent]()
             session.configure(identity: "one", point: true, type: true, direct: true,
                               zoom: true, reason: nil) { events.append($0) }
+            XCTAssertEqual(session.touchMode, pad ? .direct : .trackpad)
             session.engine.begin(id: 1, pencil: false, point: .zero, normalized: .zero)
             session.engine.end(id: 1, point: .zero, normalized: .zero, cancelled: false)
             XCTAssertEqual(events.contains { if case .touch = $0 { return true }; return false }, pad)

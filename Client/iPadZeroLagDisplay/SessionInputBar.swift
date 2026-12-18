@@ -19,19 +19,6 @@ struct SessionWindowsShortcut: Identifiable {
     ]
 }
 
-extension RemoteMouseControls {
-    /// A trackpad-only surface has one fixed mode and no mode-switch action.
-    @ViewBuilder static func choices(directTouchAllowed: Bool) -> some View {
-        if directTouchAllowed {
-            RemoteMouseControls()
-        } else {
-            SessionSegmentLabel(title: "Trackpad", selected: true, enabled: true)
-                .accessibilityLabel("Trackpad")
-                .accessibilityAddTraits(.isSelected)
-        }
-    }
-}
-
 @MainActor struct SoftwareKeyboardAccessory: View {
     @ObservedObject var session: IPadInputSession
     let secure: Bool

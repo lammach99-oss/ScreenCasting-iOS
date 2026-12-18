@@ -52,6 +52,22 @@ extension NetworkManager {
     }
 }
 
+struct RemoteTouchAvailability {
+    let features: UInt64
+    let desktop: UInt8?
+    let ready: Bool
+    let staged: Bool
+
+    var direct: Bool { features & 8 != 0 && ready && desktop == 1 }
+    var pencil: Bool { features & 2 != 0 && ready && desktop == 1 && (!staged || direct) }
+    var directReason: String? {
+        if direct { return nil }
+        if let desktop, desktop != 1 { return RemoteTouchPresentation.directUnavailable }
+        if features & 8 == 0 { return RemoteTouchPresentation.updateRequired }
+        return "Direct touch is waiting for the PC."
+    }
+}
+
 extension IPadInputSession {
     func routeSoftwareText(_ text: String, commit: (String) -> Void, rejected: () -> Void) {
         guard canType else { return }
@@ -81,7 +97,6 @@ extension IPadInputSession {
         let revision = network.mirrorInputRevision
         let ticket = network.mirrorTicketAtRegistration
         let remote = network.isRemoteControlSession
-        setRemoteMode(remote)
         let context = network.remoteInputContext
         let features = network.remoteInputFeatures
         let pointerV2 = network.iPadPointerV2Supported && network.iPadPointerV2Generation == generation
@@ -91,9 +106,9 @@ extension IPadInputSession {
         let ready = context?.state == 1 && network.remoteInputReady
         let point = available && (remote ? (features & 2 == 0 ? legacy : ready) : ticket != nil || legacy)
         let type = available && (remote ? (features & 1 == 0 ? legacy : ready) : ticket != nil || legacy)
-        let direct = network.capabilities.family == .pad && (remote
-            ? features & 8 != 0 && ready && context?.desktop == 1
-            : ticket != nil || legacy)
+        let availability = RemoteTouchAvailability(features: features, desktop: context?.desktop,
+                                                   ready: ready, staged: network.targetSession != nil)
+        let direct = network.capabilities.family == .pad && (remote ? availability.direct : ticket != nil || legacy)
         let zoom = remote ? features & 0x12 == 0x12 && ready : pointerV2
         trackpadAvailable = blocked == nil
         if remote, let context { sourceSize = CGSize(width: CGFloat(context.width),height: CGFloat(context.height)) }
@@ -104,12 +119,12 @@ extension IPadInputSession {
         let identity = scope + "\(generation):\(revision):\(remote):\(network.remoteInputRevision):\(context?.token ?? 0):\(context?.desktopEpoch ?? 0):\(features):\(pointerV2)"
         let route = IPadInputRoute(generation: generation,revision: revision,remote: remote,
             features: features,context: context,ticket: ticket,pointerV2: pointerV2)
-        engine.precisePencilAvailable = remote
-            ? features & 2 != 0 && ready && context?.desktop == 1 && (network.targetSession == nil || direct)
-            : network.capabilities.family == .pad && (pointerV2 || ticket != nil || legacy)
+        let pencil = network.capabilities.family == .pad && blocked == nil &&
+            (remote ? availability.pencil : pointerV2 || ticket != nil || legacy)
         onPhonePointerEvent = { [weak network] in network?.recordPhonePointerEvent() }
         configure(identity: identity, point: point, type: type, direct: direct, zoom: zoom,
                   reason: blocked ?? (!available ? "Input is temporarily unavailable" : nil),
+                  directReason: remote ? availability.directReason : nil, pencil: pencil,
                   batchPhoneInput: remote && network.capabilities.family == .phone) { [weak self, weak network] event in
             guard let self, let network, network.acceptsFocusInput(focusTicket), network.remoteKeyboardGeneration == generation else { return }
             guard let packet = route.encode(event) else {

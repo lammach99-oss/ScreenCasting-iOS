@@ -398,10 +398,10 @@ final class SessionPanelTests: XCTestCase {
         let session = IPadInputSession(clock: { 0 }, automaticallyTicks: false)
         let view = PencilUIKitView(frame: .zero)
         view.inputSession = session
-        session.engine.mode = .trackpad
         var events = [IPadInputEvent]()
         session.configure(identity: "surface", point: true, type: true, direct: true, zoom: true,
                           reason: nil) { events.append($0) }
+        session.engine.mode = .trackpad
         session.engine.begin(id: 1, pencil: false, point: .zero, normalized: .zero, tapCount: 2)
         view.retireViewportContacts()
         session.engine.end(id: 1, point: .zero, normalized: .zero, cancelled: false)
@@ -852,7 +852,16 @@ final class SessionPanelTests: XCTestCase {
         XCTAssertFalse(denied.enabled(.direct))
         XCTAssertFalse(denied.enabled(.trackpad))
         XCTAssertTrue(RemoteTouchPresentation(mode: .direct, canPoint: true, canDirect: true).directSelected)
-        XCTAssertEqual(unsupported.helper, "Direct sends Windows touch. Trackpad moves the PC mouse pointer.")
+        XCTAssertEqual(unsupported.helper, "Trackpad moves the PC mouse pointer.")
+        XCTAssertEqual(RemoteTouchPresentation(mode: .direct, canPoint: true, canDirect: true).helper,
+                       "Direct sends Windows touch.")
+        XCTAssertEqual(RemoteTouchAvailability(features: 3, desktop: 1, ready: true, staged: true).directReason,
+                       "Direct touch needs an updated ScreenCasting on the PC.")
+        XCTAssertEqual(RemoteTouchAvailability(features: 11, desktop: 2, ready: true, staged: false).directReason,
+                       RemoteTouchPresentation.directUnavailable)
+        XCTAssertEqual(RemoteTouchAvailability(features: 11, desktop: 3, ready: true, staged: false).directReason,
+                       RemoteTouchPresentation.directUnavailable)
+        XCTAssertNil(RemoteTouchAvailability(features: 11, desktop: 1, ready: true, staged: true).directReason)
     }
 
     func testSharedInputControlsAreNotGatedOnRemoteNegotiation() throws {
@@ -872,12 +881,17 @@ final class SessionPanelTests: XCTestCase {
         XCTAssertTrue(panel.contains("SessionInputBar("))
     }
 
-    func testUnavailableDirectIsHiddenAndAvailableModesKeepTheirHints() throws {
+    func testDisabledDirectStaysVisibleWithWarningAndModeFeedback() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         let controls = try String(contentsOf: root.appendingPathComponent("iPadZeroLagDisplay/RemoteControl/RemoteMouseControls.swift"), encoding: .utf8)
-        XCTAssertTrue(controls.contains("if presentation.enabled(.direct)"))
-        XCTAssertTrue(controls.contains("inputSession.unavailableReason ?? RemoteTouchPresentation.directUnavailable"))
-        XCTAssertTrue(controls.contains(": presentation.helper"))
+        XCTAssertFalse(controls.contains("if presentation.enabled(.direct)"))
+        XCTAssertTrue(controls.contains("modeButton(.direct"))
+        XCTAssertTrue(controls.contains(".disabled(!enabled)"))
+        XCTAssertTrue(controls.contains("SessionInk.warning"))
+        XCTAssertTrue(controls.contains("Text(presentation.helper)"))
+        XCTAssertTrue(controls.contains("UIAccessibility.post(notification: .announcement"))
+        XCTAssertTrue(controls.contains(".disabled(!dragEnabled)"))
+        XCTAssertTrue(controls.contains(".opacity(dragEnabled ? 1 : 0.45)"))
     }
 
     func testActionsReflowByAvailableWidthAndAccessibilityTextSize() {
@@ -895,7 +909,7 @@ final class SessionPanelTests: XCTestCase {
             XCTAssertTrue(guide.contains { $0.gesture == "Double-tap then move" })
             XCTAssertTrue(guide.contains { $0.gesture == "Two-finger pan" && $0.result.contains("wheel") })
             XCTAssertTrue(guide.contains { $0.gesture == "Two-finger tap" && $0.result.contains("Right click") })
-            XCTAssertTrue(guide.contains { $0.gesture == "Pinch" && $0.result.contains("Ctrl-wheel") })
+            XCTAssertTrue(guide.contains { $0.gesture == "Pinch" && $0.result.contains("Zoom on the PC") })
             XCTAssertTrue(GestureGuideContent.pencil(for: .input(mode)).contains("No Windows pen, pressure or tilt"))
         }
     }
@@ -1214,11 +1228,11 @@ extension SessionPanelTests {
 extension SessionPanelTests {
     func testPencilHelpMatchesTouchAndPointerCapabilities() {
         let casting = GestureGuideContent.helper(for: .input(.direct)) + GestureGuideContent.pencil(for: .input(.direct))
-        XCTAssertTrue(casting.contains("always points absolutely"))
+        XCTAssertTrue(casting.contains("points absolutely in both modes"))
         XCTAssertTrue(casting.contains("No Windows pen, pressure or tilt"))
         XCTAssertFalse(casting.contains("acts like a pen"))
         let trackpad = GestureGuideContent.pencil(for: .input(.trackpad))
-        XCTAssertTrue(trackpad.contains("always points absolutely"))
+        XCTAssertTrue(trackpad.contains("target that allows Direct touch"))
         XCTAssertTrue(trackpad.contains("No Windows pen, pressure or tilt"))
     }
 }

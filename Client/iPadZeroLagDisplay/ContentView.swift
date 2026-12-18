@@ -610,6 +610,9 @@ struct DashboardPCDisplay: Equatable {
             networkManager.updateDiscoveredWifiEndpoints(hosts.map(\.endpoint))
         }
         .trustedHostForgetAlert(networkManager, visible: !isSheetPresented && !showAddPCSheet && padInfoCard == nil)
+        .onChange(of: networkManager.isRemoteControlSession, initial: true) { _, remote in
+            inputSession.setRemoteMode(remote)
+        }
         .onChange(of: remoteInputConfiguration) { old, value in
             inputSession.engine.setHardwareCaptureEnabled(value.active && !networkManager.captureInputBlocked)
             if value.requiresRetirement(comparedTo: old) { inputSession.releaseAll() }
@@ -940,6 +943,7 @@ struct DashboardPCDisplay: Equatable {
 
     /// The gesture card greets the first session in which its gestures actually work, once.
     private func offerGestureGuideIfNew() {
+        inputSession.setRemoteMode(networkManager.isRemoteControlSession)
         guard networkManager.targetSession == nil, streamManager.isConnected, !gestureGuideSeen, !showGestureGuide,
               !isSheetPresented, touchReachesPC else { return }
         showGestureGuide = true
@@ -1399,7 +1403,7 @@ struct DashboardPCDisplay: Equatable {
                     .allowsHitTesting(false)
                     .animation(.easeOut(duration: 0.2), value: owner.gestureToast)
                     if owner.showGestureGuide {
-                        GestureGuideCard(mode: .input(owner.inputSession.touchMode), onDone: {
+                        GestureGuideCard(onDone: {
                             owner.gestureGuideSeen = true
                             owner.showGestureGuide = false
                         })
