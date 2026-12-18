@@ -5,7 +5,7 @@ import Network
 struct RemoteTargetSession {
     typealias T = RemoteTargetProtocol
     // Negotiate the chooser before the offer. Only an explicit Start selects a display.
-    static let requestedFeatures: UInt64 = T.targetIntentV1 | T.remoteExtendV1 | 3
+    static let requestedFeatures: UInt64 = T.targetIntentV1 | T.remoteExtendV1 | 0x0b
     let generation: UInt64
     private(set) var status: T.Status?
     private(set) var revision: UInt64 = 0

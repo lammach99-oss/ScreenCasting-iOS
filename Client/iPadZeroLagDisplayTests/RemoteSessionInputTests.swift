@@ -21,7 +21,7 @@ final class RemoteSessionInputTests: XCTestCase {
 
     func testExtendRequiresNegotiationAndExplicitMode() throws {
         var session = RemoteTargetSession(generation: 1)
-        XCTAssertEqual(RemoteTargetSession.requestedFeatures, 0x01800003)
+        XCTAssertEqual(RemoteTargetSession.requestedFeatures, 0x0180000b)
         XCTAssertFalse(session.receive(offer(), features: Target.targetIntentV1 | 3, now: 1))
         XCTAssertTrue(session.receive(offer(), features: RemoteTargetSession.requestedFeatures, now: 1))
         XCTAssertNil(session.access)
@@ -71,13 +71,17 @@ final class RemoteSessionInputTests: XCTestCase {
         var f = RemoteFeatureNegotiation.targetSession()
         XCTAssertTrue(f.begin(now: 0))
         _ = f.pong(flags: 0x4000, now: 1)
-        XCTAssertTrue(f.result(flags: 0, payload: RemoteFeaturesMessage(features: 0x1800013).encode()))
+        XCTAssertTrue(f.result(flags: 0, payload: RemoteFeaturesMessage(features: 0x180000b).encode()))
         XCTAssertTrue(f.receiveContext(flags: 0, payload: try XCTUnwrap(context().encode())))
         f.keyframeArrived()
         XCTAssertFalse(f.inputReady)
+        XCTAssertFalse(f.maySend(feature: 8, token: 7))
         f.acknowledgePresentation(session)
         XCTAssertTrue(f.maySend(feature: 2, token: 7))
+        XCTAssertTrue(f.maySend(feature: 8, token: 7))
+        XCTAssertFalse(f.maySend(feature: 8, token: 6))
         f.invalidateInput()
+        XCTAssertFalse(f.maySend(feature: 8, token: 7))
         f.keyframeArrived()
         XCTAssertFalse(f.inputReady)
     }
@@ -258,6 +262,22 @@ final class RemoteSessionInputTests: XCTestCase {
         ready(state)
         XCTAssertEqual(resets.map(\.reason), [0])
         XCTAssertFalse(state.pointerEnabled)
+    }
+
+    @MainActor func testNegotiatedAbsoluteMouseModeRetiresOldScope() {
+        let state = RemoteSessionInputState()
+        var resets = [UInt8]()
+        state.sendReset = { reset, _ in resets.append(reset.reason) }
+        ready(state, features: 11)
+        state.changeMouseMode(.direct)
+        XCTAssertEqual(resets, [3])
+        XCTAssertFalse(state.pointerEnabled)
+        ready(state, token: 8, revision: 2, features: 11)
+        var packets = [RemotePointerCommand]()
+        state.sendPointer = { packet, _ in packets.append(packet) }
+        let move = RemotePointerCommand(kind: 0, button: 0, token: 8, a: 1, b: 1)
+        state.pointer(token: 8, generation: 10) { _ in [move] }
+        XCTAssertEqual(packets, [move])
     }
 
     @MainActor func testMouseModeStaysTrackpadAcrossConnections() {

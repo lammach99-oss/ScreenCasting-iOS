@@ -203,9 +203,9 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         network.receiveIdentityWireForTesting(type: .pong, payload: Data(ping.dropFirst(16)), flags: 0x4000)
         await drain(network)
         let request = try XCTUnwrap(writes.snapshot.first { $0[5] == WireMessageType.remoteFeaturesRequest.rawValue })
-        XCTAssertEqual(RemoteFeaturesMessage.decode(Data(request.dropFirst(16)))?.features, 0x01800003)
+        XCTAssertEqual(RemoteFeaturesMessage.decode(Data(request.dropFirst(16)))?.features, 0x0180000b)
         network.receiveIdentityWireForTesting(type: .remoteFeaturesResult,
-            payload: RemoteFeaturesMessage(features: allowExtend ? 0x01800003 : 0x800003).encode())
+            payload: RemoteFeaturesMessage(features: allowExtend ? 0x01800003 : 0x80000b).encode())
         let nonce = Data(repeating: 4, count: 16)
         let mode = T.Mode(width: 1000, height: 500, refreshMilliHz: 60000, quarterTurns: 0)
         func host(_ packet: T.Packet) throws {
@@ -253,7 +253,7 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         let session = try XCTUnwrap(network.targetSession)
         XCTAssertEqual(session.rows.map(\.kind), [.existing])
         XCTAssertEqual(session.extended, .unsupported)
-        XCTAssertEqual(network.remoteInputFeatures, 3)
+        XCTAssertEqual(network.remoteInputFeatures, 11)
         XCTAssertEqual(network.cursorOwnershipState, .hostActive)
         XCTAssertFalse(network.remoteInputReady)
         let mode = try XCTUnwrap(session.rows.first?.modes.first)
@@ -400,6 +400,25 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         XCTAssertTrue(network.remoteInputReady)
         XCTAssertEqual(network.cursorOwnershipState, .hostActive)
         return generation
+    }
+
+    @MainActor func testTargetDirectTouchWriterRequiresCurrentGenerationAndToken() async throws {
+        let network = NetworkManager(), writes = Writes()
+        defer { network.stopForTesting() }
+        let generation = try await activeTarget(network, writes)
+        func send(_ phase: DirectTouchPhase, _ token: UInt64, _ route: UInt64) {
+            network.sendRemoteDirectTouch(.init(phase: phase, token: token, contactID: 1, x: 32768, y: 65535),
+                                          expectedGeneration: route)
+        }
+        send(.down, 7, generation &- 1)
+        send(.down, 6, generation)
+        send(.down, 7, generation)
+        send(.cancel, 7, generation)
+        await drain(network)
+        let contacts = writes.snapshot.filter { $0[5] == WireMessageType.remoteDirectTouch.rawValue }
+            .compactMap { RemoteDirectTouchCommand.decode(Data($0.dropFirst(WireProtocol.headerSize))) }
+        XCTAssertEqual(contacts.map { $0.phase }, [.down, .cancel])
+        XCTAssertTrue(contacts.allSatisfy { $0.token == 7 && $0.x == 32768 && $0.y == 65535 })
     }
 
     @MainActor func testTargetSheetResetResumesWithFreshContextAndHostRevokeStaysViewOnly() async throws {

@@ -1047,7 +1047,7 @@ struct SessionConnectionPresentation {
                 Text(reason).font(.subheadline).fixedSize(horizontal: false, vertical: true)
             } else if owner.inputPresentation.showsTouch {
                 VStack(alignment: .leading, spacing: 8) {
-                    owner.sectionTitle("Trackpad")
+                    owner.sectionTitle("Touch")
                     RemoteMouseControls()
                     owner.separator()
                     owner.moreInput
@@ -1079,7 +1079,7 @@ struct SessionConnectionPresentation {
                     Toggle("Reverse scroll direction", isOn: Binding(get: { owner.inputSession.reverseScrollEnabled },
                                                                       set: { owner.inputSession.setReverseScroll($0) }))
                         .font(.subheadline).frame(minHeight: 44).disabled(!owner.inputSession.canPoint)
-                    Text("Inertia affects finger wheel scrolling. Reverse affects wheel direction.")
+                    Text("Inertia affects finger wheel scrolling. Reverse affects wheel direction. Windows controls native one-finger touch pan.")
                         .font(.footnote).foregroundStyle(Color(ink: SessionInk.secondary))
                         .fixedSize(horizontal: false, vertical: true)
                     owner.actionButton("Gesture help", icon: "hand.draw", compact: true,

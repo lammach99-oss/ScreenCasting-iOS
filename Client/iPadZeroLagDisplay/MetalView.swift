@@ -1029,7 +1029,7 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
 
     public func makeUIView(context: Context) -> ConnectedPresentationContainer {
         let container = ConnectedPresentationContainer(frame: .zero, pencilInteractionsEnabled: pencilInteractionsEnabled,
-                                                      directTouchAllowed: false)
+                                                      directTouchAllowed: directTouchAllowed && networkManager.capabilities.family == .pad)
         configure(
             container,
             coordinator: context.coordinator,
@@ -1132,7 +1132,7 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
             return coordinator.legacyLifetime.accept(kind: kind, payload: payload, generation: inputGeneration,
                 revision: binding, mayStart: legacyStartsEnabled && networkManager?.permitsLegacyVirtualInput == true && networkManager?.legacyInputIsCurrent(revision: binding) == true)
         }
-        // Finger and Pencil gestures enter the trackpad engine only.
+        // The shared session owns both finger modes and Pencil.
         touchView.onPencilInput = nil
         touchView.onSendTouchEvent = nil
         let keyInput = onKeyboardInput

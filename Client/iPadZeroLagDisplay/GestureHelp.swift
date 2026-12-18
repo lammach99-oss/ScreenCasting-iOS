@@ -70,7 +70,13 @@ enum GestureGuideMode: Equatable {
     case remote(RemoteMouseMode)
     case input(IPadTouchMode)
 
-    var touchMode: IPadTouchMode { .trackpad }
+    var touchMode: IPadTouchMode {
+        switch self {
+        case .casting: return .direct
+        case .remote(let mode): return mode == .direct ? .direct : .trackpad
+        case .input(let mode): return mode
+        }
+    }
 }
 
 struct GestureGuideItem: Equatable {
@@ -79,44 +85,47 @@ struct GestureGuideItem: Equatable {
     let result: String
 }
 
-/// Both transports use the same trackpad gestures.
+/// Both transports use the same gestures. Direct is native Windows touch, never mouse emulation.
 enum GestureGuideContent {
     static func items(for mode: GestureGuideMode) -> [GestureGuideItem] {
+        let direct = mode.touchMode == .direct
         return [
             .init(symbol: "hand.point.up.left", gesture: "Finger move",
-                  result: "Relative mouse movement"),
-            .init(symbol: "hand.tap", gesture: "Tap", result: "Left click"),
-            .init(symbol: "hand.tap", gesture: "Double tap", result: "Double click"),
+                  result: direct ? "Native Windows touch movement" : "Relative mouse movement"),
+            .init(symbol: "hand.tap", gesture: "Tap", result: direct ? "Touch tap" : "Left click"),
+            .init(symbol: "hand.tap", gesture: "Double tap", result: direct ? "Two touch taps" : "Double click"),
             .init(symbol: "hand.raised", gesture: "Stationary hold",
-                  result: "Right click; cancels the left tap"),
+                  result: direct ? "Native Windows press-and-hold; no extra right click" : "Right click; cancels the left tap"),
             .init(symbol: "hand.draw", gesture: "Double-tap then move",
-                  result: "Mouse drag until lift"),
+                  result: direct ? "Native touch sequence; the app decides manipulation" : "Mouse drag until lift"),
             .init(symbol: "cursorarrow.click.2", gesture: "Two-finger tap",
-                  result: "Right click"),
+                  result: direct ? "Cancel touch, then Right click" : "Right click"),
             .init(symbol: "arrow.up.arrow.down", gesture: "Two-finger pan",
-                  result: "Smooth wheel with bounded inertia"),
+                  result: direct ? "Cancel touch, then smooth wheel with bounded inertia" : "Smooth wheel with bounded inertia"),
             .init(symbol: "hand.pinch", gesture: "Pinch",
-                  result: "Anchored Ctrl-wheel"),
+                  result: direct ? "Cancel touch, then Anchored Ctrl-wheel" : "Anchored Ctrl-wheel"),
             .init(symbol: "hand.draw", gesture: "Drag control",
-                  result: "Latch the left mouse button"),
+                  result: direct ? "Arm/latch a native touch contact" : "Latch the left mouse button"),
             .init(symbol: "hand.tap", gesture: "Next tap while dragging", result: "Release only; no extra click"),
             .init(symbol: "applepencil", gesture: "Pencil",
-                  result: "Relative movement and left-button drag"),
+                  result: "Precise absolute mouse; tip drags with left button"),
             .init(symbol: "computermouse", gesture: "External pointer",
-                  result: "Relative mouse; real buttons"),
+                  result: direct ? "Absolute mouse; real buttons" : "Relative mouse; real buttons"),
             .init(symbol: "hand.raised", gesture: "Three/four fingers or system gestures",
                   result: "No new PC shortcut; iPad system gestures stay on the iPad")
         ]
     }
 
     static func helper(for mode: GestureGuideMode) -> String {
-        let touch = "Trackpad moves the PC mouse pointer. Hold still to right click. "
+        let touch = mode.touchMode == .direct
+            ? "Direct sends Windows touch. Windows and the target app handle pan, press-and-hold and selection. "
+            : "Trackpad moves the PC mouse pointer. Hold still to right click. "
         return touch + "Command = Ctrl. Hardware keyboard uses the PC input method; the on-screen keyboard uses the iPad input method. " +
             "Win is available from the input bar and Windows shortcuts. iPadOS may reserve hardware shortcuts."
     }
 
     static func pencil(for mode: GestureGuideMode) -> String {
-        return "Pencil moves the pointer relatively. Lower the tip to drag and lift to release. " +
+        return "Pencil always points absolutely, in Direct and Trackpad. Hover moves the PC pointer; tip down/up holds/releases the left button. " +
             "Double-tap or squeeze arms the next touch as right-click for 5 seconds; repeat to cancel. The armed notice appears over the picture. " +
             "These gestures follow the enabled/disabled preference in iPad settings. " +
             "No Windows pen, pressure or tilt. Hover or tip takes priority; fingers resume 400 ms after it leaves, and resting fingers must lift first. " +

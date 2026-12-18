@@ -415,11 +415,12 @@ enum IPadInputEvent: Equatable {
         beginAction(owner)
         if b == 1 && drag == .armed {
             if mode == .direct && directAvailable { touch(.down,id: allocateContactID(),at: p) }
-            else if mode == .trackpad { accessibleMove(to: p); button(1,true) }
+            else if mode == .trackpad { button(1,true) }
             else { endAction(owner); return }
             drag = .latched; return
         }
-        accessibleMove(to: p); button(b, true); button(b, false); endAction(owner)
+        if mode == .direct { accessibleMove(to: p) }
+        button(b, true); button(b, false); endAction(owner)
     }
     func armDrag() {
         guard enabled else { return }; cancelInertia()

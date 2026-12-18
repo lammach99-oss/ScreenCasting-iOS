@@ -980,6 +980,7 @@ extension PhysicalMirrorControlTests {
             await drainCastInputPublication()
             let input = IPadInputSession(automaticallyTicks: false)
             input.bind(network, active: true)
+            input.engine.mode = .trackpad
             XCTAssertTrue(input.canPoint)
             XCTAssertTrue(input.canType)
             input.engine.click(1, at: .zero)
@@ -1002,7 +1003,7 @@ extension PhysicalMirrorControlTests {
         let network = NetworkManager()
         network.realtimeAudioPlaybackForTesting = { _ in XCTFail("input tests must never start audio") }
         let downSent = expectation(description: "admitted downs"), upSent = expectation(description: "owned terminals")
-        downSent.expectedFulfillmentCount = 4; upSent.expectedFulfillmentCount = 4
+        downSent.expectedFulfillmentCount = 5; upSent.expectedFulfillmentCount = 5
         var records: [Data] = []
         network.controlSendForAudioTesting = { data, done in
             let payload: Data
@@ -1028,7 +1029,7 @@ extension PhysicalMirrorControlTests {
         network.beginTransferWriterForTesting()
         await drainCastInputPublication()
         let revision = network.mirrorInputRevision
-        // Replace the retired direct contact and raw Pencil holds with two trackpad transactions.
+        // Exercise both trackpad buttons alongside a native contact. Raw Pencil remains unused.
         func trackpadButtons(_ action: Int32) {
             for button in [UInt8(2), UInt8(3)] {
                 network.sendIPadPointerV2(IPadPointerV2Command(kind: 2, button: button, a: action, b: 0,
@@ -1057,8 +1058,8 @@ extension PhysicalMirrorControlTests {
         ups()
         network.setMirrorInputForeground(true)
         network.networkQueueForTesting.sync {
-            XCTAssertEqual(records.count, 8)
-            XCTAssertEqual(records.map { $0[5] }, [38, 37, 83, 83, 38, 37, 83, 83])
+            XCTAssertEqual(records.count, 10)
+            XCTAssertEqual(records.map { $0[5] }, [38, 37, 83, 83, 41, 38, 37, 83, 83, 41])
             XCTAssertEqual(records.compactMap { PointerInputCommand.decode(Data($0.dropFirst(16)))?.action }, [.leftDown, .leftUp])
             XCTAssertEqual(records.compactMap { KeyboardInputCommand.decode(Data($0.dropFirst(16)))?.action }, [.keyDown, .keyUp])
         }
@@ -1068,7 +1069,7 @@ extension PhysicalMirrorControlTests {
             network.setMirrorInputForeground(false)
             network.setMirrorInputForeground(true)
         }
-        network.networkQueueForTesting.sync { XCTAssertEqual(records.count, 8) }
+        network.networkQueueForTesting.sync { XCTAssertEqual(records.count, 10) }
     }
 }
 #endif

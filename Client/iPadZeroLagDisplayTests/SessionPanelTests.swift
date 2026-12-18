@@ -398,6 +398,7 @@ final class SessionPanelTests: XCTestCase {
         let session = IPadInputSession(clock: { 0 }, automaticallyTicks: false)
         let view = PencilUIKitView(frame: .zero)
         view.inputSession = session
+        session.engine.mode = .trackpad
         var events = [IPadInputEvent]()
         session.configure(identity: "surface", point: true, type: true, direct: true, zoom: true,
                           reason: nil) { events.append($0) }
@@ -409,7 +410,7 @@ final class SessionPanelTests: XCTestCase {
         session.engine.begin(id: 2, pencil: true, point: .zero, normalized: .zero)
         session.retireFocus()
         session.engine.move(id: 2, point: CGPoint(x: 10, y: 10), normalized: CGPoint(x: 1, y: 1))
-        XCTAssertEqual(events, [.button(1, 0, 2), .button(1, 1, 2)])
+        XCTAssertEqual(events, [.pointer(0, 0, 0, 0), .button(1, 0, 2), .button(1, 1, 2)])
         XCTAssertFalse(session.canPoint)
         XCTAssertFalse(session.canType)
     }
@@ -419,12 +420,12 @@ final class SessionPanelTests: XCTestCase {
         var events: [IPadInputEvent] = []
         session.configure(identity: "panel", point: true, type: true, direct: true, zoom: true,
                           reason: nil, sink: { events.append($0) })
-        session.engine.mode = .trackpad
+        session.engine.mode = .direct
         session.engine.hardware(usage: 0xe0, down: true)
-        session.engine.begin(id: 1, pencil: false, point: .zero, normalized: .zero, tapCount: 2)
+        session.engine.begin(id: 1, pencil: false, point: .zero, normalized: .zero)
         events.removeAll()
         session.panelPresentationChanged(true)
-        XCTAssertEqual(events, [.button(1, 1, 1), .key(0xe0, 1)])
+        XCTAssertEqual(events, [.touch(.cancel, 1, .zero, 255), .key(0xe0, 1)])
         session.panelPresentationChanged(false)
         events.removeAll()
         session.engine.hardware(usage: 0xe0, down: true)
@@ -489,7 +490,7 @@ final class SessionPanelTests: XCTestCase {
         var events: [IPadInputEvent] = []
         input.configure(identity: "panel", point: true, type: true, direct: true, zoom: true,
                         reason: nil, sink: { events.append($0) })
-        input.engine.mode = .trackpad
+        input.engine.mode = .direct
         input.engine.hardware(usage: 0xe1, down: true)
         var opened = 0
         input.engine.openSettings = {
@@ -508,7 +509,7 @@ final class SessionPanelTests: XCTestCase {
         }
         XCTAssertEqual(opened, 1)
         XCTAssertEqual(events.filter { $0 == .key(0xe1, 1) }.count, 1)
-        XCTAssertFalse(events.contains { if case .touch = $0 { return true }; return false })
+        XCTAssertEqual(events.filter { if case .touch(.cancel, _, _, _) = $0 { return true }; return false }.count, 1)
         let retired = events
         input.releaseAll()
         XCTAssertEqual(events, retired, "Panel retirement must remain idempotent")
@@ -842,12 +843,16 @@ final class SessionPanelTests: XCTestCase {
         XCTAssertEqual(locked.reason, "Screen switching is off on the PC.")
     }
 
-    func testSavedDirectShowsTrackpadHelpOnly() {
-        for mode in [GestureGuideMode.casting, .remote(.direct), .input(.direct)] {
-            XCTAssertEqual(mode.touchMode, .trackpad)
-            XCTAssertTrue(GestureGuideContent.helper(for: mode).contains("Trackpad"))
-            XCTAssertFalse(GestureGuideContent.items(for: mode).contains { $0.result.contains("absolute") })
-        }
+    func testTouchChoicesNeverPresentUnsupportedDirectAsSelected() {
+        let unsupported = RemoteTouchPresentation(mode: .direct, canPoint: true, canDirect: false)
+        XCTAssertFalse(unsupported.directSelected)
+        XCTAssertFalse(unsupported.enabled(.direct))
+        XCTAssertTrue(unsupported.enabled(.trackpad))
+        let denied = RemoteTouchPresentation(mode: .trackpad, canPoint: false, canDirect: true)
+        XCTAssertFalse(denied.enabled(.direct))
+        XCTAssertFalse(denied.enabled(.trackpad))
+        XCTAssertTrue(RemoteTouchPresentation(mode: .direct, canPoint: true, canDirect: true).directSelected)
+        XCTAssertEqual(unsupported.helper, "Direct sends Windows touch. Trackpad moves the PC mouse pointer.")
     }
 
     func testSharedInputControlsAreNotGatedOnRemoteNegotiation() throws {
@@ -870,9 +875,9 @@ final class SessionPanelTests: XCTestCase {
     func testUnavailableDirectIsHiddenAndAvailableModesKeepTheirHints() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         let controls = try String(contentsOf: root.appendingPathComponent("iPadZeroLagDisplay/RemoteControl/RemoteMouseControls.swift"), encoding: .utf8)
-        XCTAssertFalse(controls.contains("modeButton(.direct"))
-        XCTAssertTrue(controls.contains("Trackpad"))
-        XCTAssertTrue(controls.contains("inputSession.unavailableReason"))
+        XCTAssertTrue(controls.contains("if presentation.enabled(.direct)"))
+        XCTAssertTrue(controls.contains("inputSession.unavailableReason ?? RemoteTouchPresentation.directUnavailable"))
+        XCTAssertTrue(controls.contains(": presentation.helper"))
     }
 
     func testActionsReflowByAvailableWidthAndAccessibilityTextSize() {
@@ -1209,11 +1214,11 @@ extension SessionPanelTests {
 extension SessionPanelTests {
     func testPencilHelpMatchesTouchAndPointerCapabilities() {
         let casting = GestureGuideContent.helper(for: .input(.direct)) + GestureGuideContent.pencil(for: .input(.direct))
-        XCTAssertTrue(casting.contains("moves the pointer relatively"))
+        XCTAssertTrue(casting.contains("always points absolutely"))
         XCTAssertTrue(casting.contains("No Windows pen, pressure or tilt"))
         XCTAssertFalse(casting.contains("acts like a pen"))
         let trackpad = GestureGuideContent.pencil(for: .input(.trackpad))
-        XCTAssertTrue(trackpad.contains("moves the pointer relatively"))
+        XCTAssertTrue(trackpad.contains("always points absolutely"))
         XCTAssertTrue(trackpad.contains("No Windows pen, pressure or tilt"))
     }
 }

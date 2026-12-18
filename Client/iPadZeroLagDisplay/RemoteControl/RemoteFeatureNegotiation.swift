@@ -149,11 +149,11 @@ struct RemoteFeatureNegotiation {
     }
 
     static func physicalTargetSession() -> Self {
-        Self(requestedFeatures: RemoteTargetProtocol.targetIntentV1 | 3)
+        Self(requestedFeatures: RemoteTargetProtocol.targetIntentV1 | 0x0b)
     }
 
     static func targetSession() -> Self {
-        Self(requestedFeatures: RemoteTargetProtocol.targetIntentV1 | RemoteTargetProtocol.remoteExtendV1 | 0x13)
+        Self(requestedFeatures: RemoteTargetProtocol.targetIntentV1 | RemoteTargetProtocol.remoteExtendV1 | 0x1b)
     }
     private var staged: Bool { requestedFeatures & RemoteTargetProtocol.targetIntentV1 != 0 }
 
@@ -242,8 +242,8 @@ struct RemoteFeatureNegotiation {
             requestedFeatures |= RemoteClipboardProtocol.features
         }
         if offeringAVC {
-            // Only trackpad, keyboard, files, clipboard and wake can coexist with ordered AVC.
-            requestedFeatures &= 0x13 | Self.remoteFileFeature | RemoteClipboardProtocol.features | RemoteWakeInfo.feature
+            // Only pointer, direct touch, keyboard, files, clipboard and wake can coexist with ordered AVC.
+            requestedFeatures &= 0x1b | Self.remoteFileFeature | RemoteClipboardProtocol.features | RemoteWakeInfo.feature
             requestedFeatures |= Self.videoSelection
             deadline = now + (requestRemoteFiles ? 5 : 2)
         }

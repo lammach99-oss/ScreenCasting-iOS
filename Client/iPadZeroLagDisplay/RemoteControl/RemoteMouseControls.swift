@@ -1,13 +1,53 @@
 import SwiftUI
 
+/// Presentation only. The session owns mode changes and all input retirement.
+struct RemoteTouchPresentation {
+    let mode: IPadTouchMode
+    let canPoint: Bool
+    let canDirect: Bool
+
+    var directSelected: Bool { mode == .direct && canPoint && canDirect }
+    func enabled(_ choice: IPadTouchMode) -> Bool {
+        canPoint && (choice != .direct || canDirect)
+    }
+    var helper: String { "Direct sends Windows touch. Trackpad moves the PC mouse pointer." }
+    static let directUnavailable = "Direct touch is unavailable on this desktop. Select Trackpad to control it."
+}
+
 @MainActor struct RemoteMouseControls: View {
     @EnvironmentObject private var inputSession: IPadInputSession
+    private var presentation: RemoteTouchPresentation {
+        RemoteTouchPresentation(mode: inputSession.touchMode, canPoint: inputSession.canPoint,
+                                canDirect: inputSession.canDirect)
+    }
 
     var body: some View {
-        Text(inputSession.unavailableReason ?? "Trackpad moves the PC pointer. Tap to click.")
-            .foregroundStyle(Color(uiColor: SessionInk.text))
-            .fixedSize(horizontal: false, vertical: true)
-            .accessibilityIdentifier("session.touch.trackpad")
+        SessionSegmentLayout {
+            if presentation.enabled(.direct) {
+                modeButton(.direct, title: "Direct")
+            }
+            modeButton(.trackpad, title: "Trackpad")
+        }
+        .foregroundStyle(Color(uiColor: SessionInk.text))
+    }
+
+    private func modeButton(_ choice: IPadTouchMode, title: String) -> some View {
+        let enabled = presentation.enabled(choice)
+        let selected = enabled && inputSession.touchMode == choice
+        return Button {
+            guard enabled else { return }
+            inputSession.selectTouchMode(choice)
+        } label: {
+            SessionSegmentLabel(title: title, selected: selected, enabled: enabled)
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityLabel(title)
+        .accessibilityValue(!enabled ? "Unavailable" : (selected ? "Selected" : "Not selected"))
+        .accessibilityHint(choice == .direct && !inputSession.canDirect
+                           ? (inputSession.unavailableReason ?? RemoteTouchPresentation.directUnavailable) : presentation.helper)
+        .accessibilityIdentifier("session.touch.\(choice.rawValue)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
@@ -31,14 +71,14 @@ import SwiftUI
             .disabled(!inputSession.canPoint && inputSession.dragState == .idle)
             .accessibilityLabel(inputSession.dragState == .idle ? "Drag" : "Release drag")
             .accessibilityValue(dragValue)
-            .accessibilityHint("Trackpad holds the left mouse button.")
+            .accessibilityHint("Direct holds a Windows touch contact. Trackpad holds the left mouse button.")
             .accessibilityIdentifier("session.input.drag")
             Button { inputSession.releaseAll() } label: {
                 SessionInputControlLabel(title: "Release all")
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Release all")
-            .accessibilityHint("Releases held mouse buttons, keys and modifiers")
+            .accessibilityHint("Releases held touch, mouse buttons, keys and modifiers")
             .accessibilityIdentifier("session.input.release-all")
         }
     }
@@ -46,7 +86,7 @@ import SwiftUI
     private var dragValue: String {
         switch inputSession.dragState {
         case .idle: return "Off"
-        case .armed: return "Armed. Tap to begin dragging."
+        case .armed: return "Armed; touch a position to start"
         case .latched: return "Dragging"
         }
     }
@@ -59,6 +99,6 @@ import SwiftUI
         .buttonStyle(.plain)
         .disabled(!inputSession.canPoint).opacity(inputSession.canPoint ? 1 : 0.45)
         .accessibilityLabel(title)
-        .accessibilityHint("At the current PC pointer")
+        .accessibilityHint("At the accessible pointer position")
     }
 }
