@@ -371,7 +371,7 @@ struct RemoteAddressField: View {
                                     Text(PairPanelModel.switchLabel(PairSession.shared.name(other.ordinal))).frame(minHeight: 44)
                                 }
                             }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)
-                        } else if selected.phase == .resuming {
+                        } else if selected.phase == .resuming && !manager.remoteSecureDesktopCovered {
                             VStack(spacing: 12) {
                                 if focus.binding != nil || other.phase == .connecting {
                                     ProgressView().accessibilityLabel("Connecting")
@@ -889,8 +889,11 @@ struct DashboardPCDisplay: Equatable {
             connectedVideoSurface
                 .id(networkManager.targetSession?.generation)
                 .allowsHitTesting(networkManager.retainedSwitchRoute == nil)
+                .accessibilityHidden(networkManager.remoteSecureDesktopCovered)
                 .overlay {
-                    SecureDesktopCover(covered: networkManager.remoteSecureDesktopCovered)
+                    let safe = presentationGeometry?.safeAreaInsets ?? .zero
+                    SecureDesktopCover(networkManager: networkManager,
+                        topInset: max(sessionPillHeight + 24, safe.top), bottomInset: safe.bottom)
                 }
         } else {
             Color.inkCanvas
@@ -1364,12 +1367,15 @@ struct DashboardPCDisplay: Equatable {
                     .allowsHitTesting(false)
             } else if owner.showsSelectedSurface {
                 ZStack {
-                    owner.streamingHUD
+                    if !owner.networkManager.remoteSecureDesktopCovered {
+                        owner.streamingHUD
+                    }
                     VStack {
                         CaptureAvailabilityNotice(message: owner.networkManager.captureAvailabilityNotice)
                             .padding(.top, owner.sessionPillHeight + (owner.isHudVisible && !owner.isSessionPanelOpen ? 48 : 24))
                             .padding(.horizontal, 24)
-                        if owner.networkManager.effectiveQualitySummary?.contains("text sharpness reduced") == true {
+                        if !owner.networkManager.remoteSecureDesktopCovered,
+                           owner.networkManager.effectiveQualitySummary?.contains("text sharpness reduced") == true {
                             Text("text sharpness reduced")
                                 .font(.caption.weight(.semibold)).foregroundStyle(Color.inkText)
                                 .shadow(color: .inkCanvas, radius: 0.5, x: 0, y: 1)
@@ -2117,20 +2123,116 @@ struct SecurityScreenPreference: View {
     }
 }
 
+private struct SecureCoverButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.body.weight(.semibold))
+            .foregroundStyle(Color.inkOnAccent)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .frame(minWidth: 44, minHeight: 44)
+            .background(Color.inkAccent, in: RoundedRectangle(cornerRadius: 12))
+            .opacity(configuration.isPressed ? 0.9 : 1)
+    }
+}
+
 struct SecureDesktopCover: View {
-    let covered: Bool
-    var body: some View {
-        if covered {
-            ZStack {
-                Color.black.ignoresSafeArea()
-                Text("Remote picture hidden")
-                    .font(.headline)
-                    .foregroundStyle(Color.white)
-                    .padding(24)
+    @ObservedObject var networkManager: NetworkManager
+    var topInset: CGFloat = 0
+    var bottomInset: CGFloat = 0
+    @AppStorage(RemoteSecureDesktopState.preferenceKey) private var allowed = false
+    @State private var showPreference = false
+
+    private var message: String {
+        switch networkManager.remoteSecureCoverStatus {
+        case .noControl:
+            return "Windows security screen is open on the PC. Turn on security screen control to see it, or approve it on the PC."
+        case .policy:
+            return "This PC does not allow security screen control from this device."
+        case .opening:
+            return "Opening Windows security screen…"
+        case .captureFailed:
+            return "Could not show the security screen. Approve it on the PC."
+        case .resuming:
+            return "Resuming remote desktop…"
+        case .retry:
+            return "Could not display the first picture. Retry to request a fresh picture."
+        case .hidden:
+            return "Remote picture hidden"
+        }
+    }
+
+    @ViewBuilder private var action: some View {
+        if networkManager.remoteSecureCoverStatus == .retry {
+            Button("Retry") { networkManager.retrySecurePresentation() }
+                .accessibilityHint("Requests a fresh remote picture.")
+        } else if networkManager.remoteSecureCoverStatus == .noControl,
+                  networkManager.remoteSecureDesktopSupported, !networkManager.remoteSecureDesktopControl {
+            if allowed {
+                Button("Control Windows security screens") { networkManager.setRemoteSecureControl(true) }
+                    .accessibilityHint("Requests security screen control from the PC for this session.")
+            } else if showPreference {
+                VStack(alignment: .leading, spacing: 8) {
+                    SecurityScreenPreference()
+                    Text("After allowing security screens, turn on control for this session.")
+                        .font(.footnote)
+                        .foregroundStyle(Color.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .multilineTextAlignment(.leading)
+            } else {
+                Button("Security screen settings") { showPreference = true }
+                    .accessibilityHint("Shows the Allow Windows security screens setting.")
             }
-            .allowsHitTesting(false)
-            .accessibilityIdentifier("session.secureDesktopCover")
-            .transition(.identity)
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            if networkManager.remoteSecureDesktopCovered {
+                ZStack {
+                    Color.black.ignoresSafeArea()
+                    GeometryReader { area in
+                        ScrollView {
+                            VStack(spacing: 16) {
+                                Text(message)
+                                    .font(.headline)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                action
+                                    .buttonStyle(SecureCoverButtonStyle())
+                            }
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(Color.white)
+                            .frame(maxWidth: 480)
+                            .padding(24)
+                            .frame(maxWidth: .infinity, minHeight: area.size.height)
+                        }
+                        .scrollBounceBehavior(.basedOnSize)
+                    }
+                    .padding(.top, topInset)
+                    .padding(.bottom, bottomInset)
+                }
+                .environment(\.colorScheme, .dark)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("session.secureDesktopCover")
+                .onChange(of: message, initial: true) { _, text in
+                    UIAccessibility.post(notification: .announcement, argument: text)
+                }
+                .transition(.identity)
+            }
+        }
+        .onChange(of: allowed) { _, _ in
+            showPreference = false
+            if networkManager.remoteSecureDesktopCovered {
+                UIAccessibility.post(notification: .layoutChanged, argument: nil)
+            }
+        }
+        .onChange(of: networkManager.remoteSecureDesktopCovered) { _, covered in
+            if !covered { showPreference = false }
+        }
+        .onChange(of: showPreference) { _, opened in
+            if opened { UIAccessibility.post(notification: .layoutChanged, argument: nil) }
         }
     }
 }

@@ -321,6 +321,7 @@ public class NetworkManager: ObservableObject {
     @Published private(set) var remoteFileCanStart = false
     @Published private(set) var remoteSecureDesktopSupported = false
     @Published private(set) var remoteSecureDesktopCovered = false
+    @Published private(set) var remoteSecureCoverStatus = RemoteSecureDesktopState.CoverStatus.hidden
     @Published private(set) var remoteSecureDesktopControl = false
     @Published private(set) var remoteSecureDesktopCanSas = true
     @Published private(set) var secureSoftwareRoute: SecureSoftwareKeyboard.Route = .committed
@@ -337,7 +338,25 @@ public class NetworkManager: ObservableObject {
     }
     private var phoneRx: PhoneReceiveDiagnostics?
     private let remoteSecureDesktopPublicationClock = ConnectionGenerationClock()
-    private var remoteSecureControlIntent = false
+    // Opt-out must take effect even if networkQueue is busy and the user
+    // re-enables the preference before the queued ControlOff can run.
+    private var secureIntent = false // mirrorDecoderLock
+    private var remoteSecureControlIntent: Bool {
+        get {
+            mirrorDecoderLock.lock(); defer { mirrorDecoderLock.unlock() }
+            return secureIntent
+        }
+        set {
+            mirrorDecoderLock.lock(); defer { mirrorDecoderLock.unlock() }
+            secureIntent = newValue
+        }
+    }
+    private var securePreferenceObserver: NSObjectProtocol?
+    // Intent survives a reconnect. Only writer admission sets remoteSecureDesktop.control.
+    private var secureControlPending = false
+    private var secureControlRevision: UInt64 = 0
+    private var secureControlWait: DispatchWorkItem?
+    private var secureControlDeclined = false
     private var remoteTimedVideoLatched = false
     private var phoneRecovery: (generation: UInt64, started: TimeInterval, reason: String)?
     private var lastPhoneRecoverySend: TimeInterval?
@@ -404,6 +423,20 @@ public class NetworkManager: ObservableObject {
         }
     }
 
+    private func secureFocusStateOnQueue(_ binding: FocusBinding) -> SecureFocusState {
+        guard focusMediaBinding == binding, wireAuthenticatedGeneration == binding.transport,
+              connectionGeneration == binding.transport else { return .ordinary }
+        if remoteSecureDesktop.covered { return .covered }
+        // Only an admitted Winlogon video grant can finish without an input context.
+        if remoteSecureDesktop.desktop == .winlogon, remoteSecureDesktop.hasPresentedBarrier,
+           permitsSecurePresentation, !remoteSecureDesktop.allowsScanAndPointer { return .viewOnly }
+        return .ordinary
+    }
+
+    func secureFocusState(for binding: FocusBinding) -> SecureFocusState {
+        networkQueue.sync { secureFocusStateOnQueue(binding) }
+    }
+
     func focusContextReady(_ transport: UInt64) -> Bool {
         networkQueue.sync {
             guard transport == connectionGeneration, wireAuthenticatedGeneration == transport,
@@ -440,6 +473,18 @@ public class NetworkManager: ObservableObject {
         networkQueue.sync { focusTransport = generation }
     }
 
+    // A direct FirstFrame may already be on the active renderer when
+    // main learns about the fence. Revoke input without replacing it.
+    func keepSecureFocus(_ binding: FocusBinding) -> SecureFocusState? {
+        networkQueue.sync {
+            let state = secureFocusStateOnQueue(binding)
+            guard secureControlSurfaceSelected, state != .ordinary, !remoteFeatures.inputReady else { return nil }
+            focusRevision = remoteFeatures.revision
+            focusDecoder = decoder.currentSessionGeneration
+            return state
+        }
+    }
+
     func focusAuthorityMatches(_ binding: FocusBinding) -> Bool {
         networkQueue.sync { connectionGeneration == binding.transport && focusRevision == remoteFeatures.revision }
     }
@@ -459,13 +504,21 @@ public class NetworkManager: ObservableObject {
                 // No parked acknowledgement to trigger a host resume IDR.
                 sendVideoFeedback(reportDecodeLoss: true)
             }
-            if focusParked || focusDecoder == decoder.currentSessionGeneration {
+            let previous = decoder.currentSessionGeneration
+            if focusParked || focusDecoder == previous {
                 nextMirrorDecoder += 1
+                // A post-Presented context can replace the decoder on the same connection.
+                mirrorDecoderLock.lock()
+                if secureDecoderOwner?.network == binding.transport, secureDecoderOwner?.decoder == previous {
+                    secureDecoderOwner?.decoder = nextMirrorDecoder
+                }
+                mirrorDecoderLock.unlock()
                 decoder.beginSession(generation: nextMirrorDecoder)
             }
             focusDecoder = decoder.currentSessionGeneration
             if focusParked { resumeRemoteAVCOnQueue() }
             focusParked = false
+            requestSecureControlIfEligibleOnQueue()
         }
     }
 
@@ -505,6 +558,7 @@ public class NetworkManager: ObservableObject {
             focusRevision = nil
             focusTransport = nil
             focusDecoder = nil
+            requestSecureControlIfEligibleOnQueue()
             updateRemoteAudioSuspensionOnQueue()
         }
         focusManaged = false
@@ -694,6 +748,93 @@ public class NetworkManager: ObservableObject {
     private var remoteUdpTimer: DispatchSourceTimer?
     private var remoteUdpInterface: NWInterface?
     private var remoteUdpDecoderOwner: (network: UInt64, decoder: UInt64)? // mirrorDecoderLock
+    private var secureDecoderOwner: (network: UInt64, decoder: UInt64)? // mirrorDecoderLock
+    // Keep the last barrier identity after retirement. A late VT callback must
+    // never reinterpret its IDR as an ordinary frame, even after auth resets.
+    private struct SecureOutput {
+        let presentation: SecurePresentation
+        let winlogon: Bool
+        var acknowledgmentFocus: FocusBinding?
+        var acknowledgmentSurface: FocusSurfaceLifetime?
+        var phase: Phase = .pending
+        enum Phase { case pending, acknowledging, presented, retired }
+    }
+    private var secureOutput: SecureOutput? // mirrorDecoderLock
+    private weak var secureRenderer: Renderer? // mirrorDecoderLock
+
+    var securePresentation: SecurePresentation? {
+        mirrorDecoderLock.lock(); defer { mirrorDecoderLock.unlock() }
+        guard let output = secureOutput, output.phase == .pending || output.phase == .acknowledging else { return nil }
+        return output.presentation
+    }
+
+    func bindSecureRenderer(_ renderer: Renderer) {
+        renderer.secureAdmission = { [weak self] generation, sequence in
+            self?.secureFrameAdmission(generation, sequence) ?? .blocked
+        }
+        mirrorDecoderLock.lock()
+        let old = secureRenderer
+        if old !== renderer { old?.surfaceLifetime.retire() }
+        secureRenderer = renderer
+        mirrorDecoderLock.unlock()
+        if old !== renderer { old?.setPresentationSurfaceActive(false) }
+    }
+
+    private func secureFrameAdmission(_ generation: UInt64, _ sequence: UInt32) -> SecureFrameAdmission {
+        mirrorDecoderLock.lock()
+        let output = secureOutput, intent = secureIntent
+        mirrorDecoderLock.unlock()
+        guard let output else { return .ordinary }
+        if output.presentation.decoder != generation {
+            // Focus can re-anchor the decoder while the desktop remains protected.
+            guard output.winlogon, output.phase == .presented else { return .ordinary }
+            return intent && remoteSecureDesktopEnabled ? .protectedVideo : .blocked
+        }
+        guard !output.winlogon || (intent && remoteSecureDesktopEnabled) else { return .blocked }
+        switch output.phase {
+        case .retired, .acknowledging: return .blocked
+        case .pending: return output.presentation.sequence == sequence ? .barrier(output.presentation) : .blocked
+        case .presented:
+            if output.presentation.sequence == sequence { return .blocked }
+            return output.winlogon ? .protectedVideo : .ordinary
+        }
+    }
+
+    // Never take the renderer lock while holding mirrorDecoderLock. Delivery
+    // and final submission both finish synchronously before authorization ends.
+    private func retireSecureOutputOnQueue() {
+        decoder.fenceCaptureContinuation()
+        // A renderer can be bound while the decoder callbacks are being replaced.
+        // Retire its retained barrier even if it missed onCaptureFenced.
+        mirrorDecoderLock.lock()
+        let renderer = secureRenderer, presentation = secureOutput?.presentation
+        mirrorDecoderLock.unlock()
+        if let presentation { renderer?.releaseSecureFrame(presentation) }
+        mirrorDecoderLock.lock()
+        secureOutput?.phase = .retired
+        mirrorDecoderLock.unlock()
+    }
+
+    private func beginSecureAcknowledgmentOnQueue(_ presentation: SecurePresentation, surface: FocusSurfaceLifetime) -> Bool {
+        mirrorDecoderLock.lock()
+        guard secureOutput?.phase == .pending, secureRenderer?.surfaceLifetime === surface, surface.isLive else {
+            mirrorDecoderLock.unlock()
+            return false
+        }
+        let renderer = secureRenderer
+        mirrorDecoderLock.unlock()
+        renderer?.releaseSecureFrame(presentation)
+        mirrorDecoderLock.lock()
+        guard secureRenderer?.surfaceLifetime === surface, surface.isLive else {
+            mirrorDecoderLock.unlock()
+            return false
+        }
+        secureOutput?.acknowledgmentSurface = surface
+        secureOutput?.acknowledgmentFocus = focusMediaBinding
+        secureOutput?.phase = .acknowledging
+        mirrorDecoderLock.unlock()
+        return true
+    }
     private var remoteUdpWrites = 0
     private var remoteUdpFeedbackPending = false
     private var remoteUdpLastSequence: UInt32 = 0
@@ -1372,12 +1513,23 @@ public class NetworkManager: ObservableObject {
         if let pcConfirmed = trustedHostCleanup.values.first {
             trustedHostForgetOutcome = .cleanupIncomplete(pcConfirmed: pcConfirmed)
         }
+        // A parked slot may have no view. Observe the opt-out at its source and
+        // remember the edge even if the preference is switched back on immediately.
+        securePreferenceObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification, object: userDefaults, queue: nil
+        ) { [weak self] _ in
+            guard let self, !self.remoteSecureDesktopEnabled else { return }
+            self.remoteSecureControlIntent = false
+            self.networkQueue.async { [weak self] in self?.disableSecureControlOnQueue() }
+        }
         refreshReceivedFiles()
     }
 
     // MARK: - Public API
 
     deinit {
+        if let securePreferenceObserver { NotificationCenter.default.removeObserver(securePreferenceObserver) }
+        secureControlWait?.cancel()
         pendingTrustedHostForget?.timeout.cancel()
         remoteClipboardTimer?.cancel()
         connectionStatusTimer?.cancel()
@@ -1701,6 +1853,7 @@ public class NetworkManager: ObservableObject {
             defer { self.recordAppAudioLifecycleDiagnostic(event: "did_become_active", phase: "applied", foregroundBefore: diagnosticForegroundBefore) }
             let wasForegroundActive = self.isForegroundActive
             self.isForegroundActive = true
+            self.requestSecureControlIfEligibleOnQueue()
             self.refreshClipboardOnQueue()
             self.updateRemoteAudioSuspensionOnQueue()
             self.remoteFileBackgrounded = false
@@ -2540,6 +2693,9 @@ public class NetworkManager: ObservableObject {
     }
 
     private func resetRemoteInputOnQueue() {
+        if remoteSecureDesktop.restrictsFeatures || securePresentation != nil {
+            retireSecureOutputOnQueue()
+        }
         remoteUdpLane?.retire(.disconnect)
         remoteUdpTimer?.cancel()
         remoteUdpTimer = nil
@@ -2547,6 +2703,7 @@ public class NetworkManager: ObservableObject {
         remoteUdpInterface = nil
         mirrorDecoderLock.lock()
         remoteUdpDecoderOwner = nil
+        secureDecoderOwner = nil
         mirrorDecoderLock.unlock()
         remoteUdpAttempts = RemoteUdpLane.Attempts()
         remoteUdpWrites = 0
@@ -2556,6 +2713,9 @@ public class NetworkManager: ObservableObject {
         castingClipboardRoute = nil
         castingClipboardParserGeneration = nil
         resetRemoteClipboard()
+        cancelSecureControlWaitOnQueue()
+        secureControlDeclined = false
+        cancelPendingControlOnQueue()
         remoteSecureDesktop = RemoteSecureDesktopState()
         phoneRecovery = nil
         lastPhoneRecoverySend = nil
@@ -2586,29 +2746,107 @@ public class NetworkManager: ObservableObject {
         publishRemoteInputOnQueue()
     }
 
-    func setRemoteSecureControl(_ enabled: Bool) {
-        let generation = connectionGenerationClock.current
+    // The selected surface can negotiate while input still waits for
+    // a successful presentation and a fresh host context.
+    private var secureControlSurfaceSelected: Bool {
+        guard isForegroundActive, !focusParked, remoteInputConnection,
+              wireAuthenticatedGeneration == connectionGeneration else { return false }
+        guard let focusTransport else { return focusOutputAllowed }
+        return focusTransport == connectionGeneration && focusMediaBinding?.transport == focusTransport
+    }
+
+    @MainActor func setRemoteSecureControl(_ enabled: Bool) {
+        let generation = connectionGenerationClock.current, binding = focusBinding
         networkQueue.async { [weak self] in
-            guard let self, self.wireAuthenticatedGeneration == generation,
-                  self.connectionGeneration == generation, !enabled || (self.isForegroundActive && self.focusOutputAllowed),
-                  let request = self.remoteSecureDesktop.setControl(enabled) else { return }
-            self.remoteSecureControlIntent = enabled
-            if !enabled && self.remoteSecureDesktop.desktop != .standard {
-                self.fenceRemoteSecureDesktopOnQueue(.fence)
-            } else {
-                self.publishRemoteSecureDesktopOnQueue()
-            }
-            self.sendRemoteSecureDesktopOnQueue(request)
+            guard let self, self.connectionGeneration == generation else { return }
+            guard enabled else { self.disableSecureControlOnQueue(); return }
+            guard self.remoteSecureDesktopEnabled, self.secureControlSurfaceSelected,
+                  self.focusMediaBinding == binding, self.remoteSecureDesktop.supported else { return }
+            self.remoteSecureControlIntent = true
+            self.requestSecureControlIfEligibleOnQueue()
         }
+    }
+
+    private func requestSecureControlIfEligibleOnQueue() {
+        guard remoteSecureControlIntent, remoteSecureDesktopEnabled, secureControlSurfaceSelected,
+              remoteSecureDesktop.supported, !remoteSecureDesktop.control, !secureControlPending else { return }
+        secureControlPending = true
+        sendRemoteSecureDesktopOnQueue(.request(operation: .controlOn, videoSequence: 0,
+                                                captureRevision: 0, sourceEpoch: 0))
+    }
+
+    private func cancelPendingControlOnQueue() {
+        guard secureControlPending else { return }
+        secureControlPending = false
+        secureControlRevision &+= 1
+        controlChannelWriter.discardPending(where: Self.isControlOn)
+    }
+
+    private static func isControlOn(_ data: Data) -> Bool {
+        guard data.count >= WireProtocol.headerSize, data[5] == WireMessageType.remoteSecureDesktopRequest.rawValue,
+              case .request(.controlOn, _, _, _)? = RemoteSecureDesktopProtocol.decode(
+                type: .remoteSecureDesktopRequest, payload: Data(data.dropFirst(WireProtocol.headerSize))) else { return false }
+        return true
+    }
+
+    private func disableSecureControlOnQueue() {
+        remoteSecureControlIntent = false
+        cancelSecureControlWaitOnQueue()
+        let pending = secureControlPending
+        cancelPendingControlOnQueue()
+        let off = remoteSecureDesktop.setControl(false)
+        guard off != nil || pending else { return }
+        if remoteSecureDesktop.desktop != .standard {
+            secureControlDeclined = remoteSecureDesktop.desktop == .winlogon
+            fenceRemoteSecureDesktopOnQueue(.fence)
+        } else {
+            publishRemoteSecureDesktopOnQueue()
+        }
+        if wireAuthenticatedGeneration == connectionGeneration {
+            sendRemoteSecureDesktopOnQueue(off ?? .request(operation: .controlOff, videoSequence: 0,
+                                                          captureRevision: 0, sourceEpoch: 0))
+        }
+    }
+
+    private func cancelSecureControlWaitOnQueue() {
+        secureControlWait?.cancel()
+        secureControlWait = nil
+    }
+
+    private func awaitSecureControlOnQueue() {
+        guard remoteSecureDesktop.desktop == .winlogon, remoteSecureDesktop.control,
+              secureControlWait == nil else { return }
+        // The host can suppress a duplicate Hidden/NoControl publication.
+        // An Off/On retry can also produce an intermediate Hidden reply.
+        let wait = DispatchWorkItem { [weak self] in self?.expireSecureControlOnQueue() }
+        secureControlWait = wait
+        networkQueue.asyncAfter(deadline: .now() + 5, execute: wait)
+    }
+
+    private func expireSecureControlOnQueue() {
+        if secureControlWait != nil { disableSecureControlOnQueue() }
+    }
+
+    private var permitsSecurePresentation: Bool {
+        remoteSecureDesktop.desktop == .standard ||
+            (remoteSecureDesktop.desktop == .winlogon && remoteSecureDesktopEnabled &&
+                remoteSecureControlIntent && remoteSecureDesktop.control)
     }
 
     private func publishRemoteSecureDesktopOnQueue() {
         let secure = remoteSecureDesktop, generation = connectionGeneration
         let publication = remoteSecureDesktopPublicationClock.advance()
+        let status: RemoteSecureDesktopState.CoverStatus
+        if secureControlWait != nil { status = .opening }
+        else if secureControlDeclined { status = .noControl }
+        else { status = secure.coverStatus }
         DispatchQueue.main.async { [weak self] in
             guard let self, self.connectionGenerationClock.current == generation,
                   self.remoteSecureDesktopPublicationClock.current == publication else { return }
+            if secure.desktop == .winlogon, !secure.covered,
+               !self.remoteSecureDesktopEnabled || !self.remoteSecureControlIntent { return }
             self.remoteSecureDesktopSupported = secure.supported
+            self.remoteSecureCoverStatus = status
             self.remoteSecureDesktopCovered = secure.covered
             self.secureSoftwareRoute = secure.softwareRoute
             self.remoteSecureDesktopControl = secure.control
@@ -2619,7 +2857,52 @@ public class NetworkManager: ObservableObject {
 
     private func sendRemoteSecureDesktopOnQueue(_ message: RemoteSecureDesktopProtocol.Message) {
         guard let payload = RemoteSecureDesktopProtocol.encode(message) else { return }
-        sendWireMessage(type: message.type, payload: payload, sequence: 0)
+        guard case .request(.presented, _, _, _) = message else {
+            sendWireMessage(type: message.type, payload: payload, sequence: 0)
+            return
+        }
+        let generation = connectionGeneration, presentation = securePresentation
+        sendWireMessage(type: message.type, payload: payload, sequence: 0) { [weak self] error in
+            guard let self, let presentation else { return }
+            if error != nil {
+                self.recordDiagnosticLine(presentation.diagnostic(.ackFailed))
+                return
+            }
+            // A stale packet discarded by the writer also completes with nil.
+            guard generation == self.connectionGeneration,
+                  self.remoteSecureDesktop.revision == presentation.revision,
+                  self.remoteSecureDesktop.hasPresentedBarrier else { return }
+            self.recordDiagnosticLine(presentation.diagnostic(.ackWritten))
+        }
+    }
+
+    private func expireSecurePresentationOnQueue(_ presentation: SecurePresentation) {
+        guard remoteSecureDesktop.expirePresentation(sequence: presentation.sequence,
+                                                     decoder: presentation.decoder) else { return }
+        recordDiagnosticLine(presentation.diagnostic(.expired))
+        retireSecureOutputOnQueue()
+        publishRemoteSecureDesktopOnQueue()
+    }
+
+    @MainActor func retrySecurePresentation() {
+        let generation = connectionGenerationClock.current, binding = focusBinding
+        networkQueue.async { [weak self] in
+            guard let self, self.connectionGeneration == generation, self.wireAuthenticatedGeneration == generation,
+                  self.secureControlSurfaceSelected, self.focusMediaBinding == binding,
+                  self.remoteSecureDesktop.presentationFailed else { return }
+            // Winlogon can issue a new revision on a fresh, explicit control request.
+            // Default has no equivalent request for a replacement pair.
+            if self.remoteSecureDesktop.desktop == .standard {
+                self.manualReconnectHealthy = false
+                self.handleStreamError("Secure desktop first picture was not presented.")
+                return
+            }
+            guard self.remoteSecureDesktopEnabled, self.remoteSecureControlIntent,
+                  let off = self.remoteSecureDesktop.setControl(false) else { return }
+            self.fenceRemoteSecureDesktopOnQueue(.fence)
+            self.sendRemoteSecureDesktopOnQueue(off)
+            self.requestSecureControlIfEligibleOnQueue()
+        }
     }
 
     private func beginPhoneReceiveDiagnostics(generation: UInt64) {
@@ -2693,10 +2976,19 @@ public class NetworkManager: ObservableObject {
             return
         }
         let previous = remoteSecureDesktop.desktop
-        let change = remoteSecureDesktop.receive(message, adaptiveOwner: qualitySession?.owner != nil,
+        let change = remoteSecureDesktop.receive(message, adaptiveOwner: hasAdaptiveDesktopOwner,
                                                 timedVideo: remoteTimedVideoLatched)
-        if change != .unchanged, case let .state(desktop, phase, _, _, reason, _, _, _) = message {
-            recordDiagnosticLine("[REMOTE] secure.state desktop=\(desktop) phase=\(phase) reason=\(reason)")
+        if change != .unchanged, case let .state(desktop, phase, _, _, reason, revision, _, sequence) = message {
+            // A late response after opt-out cannot revive the opening spinner.
+            secureControlDeclined = desktop == .winlogon && !remoteSecureDesktop.control &&
+                (phase == .preparing || phase == .firstFrame)
+            if desktop == .winlogon, reason == .noControl {
+                awaitSecureControlOnQueue()
+            } else {
+                cancelSecureControlWaitOnQueue()
+            }
+            recordDiagnosticLine("[REMOTE] secure.state desktop=\(desktop) phase=\(phase) reason=\(reason) " +
+                                 "revision=\(revision) sequence=\(sequence)")
         }
         fenceRemoteSecureDesktopOnQueue(change, previous: previous)
         if change != .reconnect, case let .state(_, .firstFrame, _, _, _, _, _, sequence) = message {
@@ -2709,6 +3001,9 @@ public class NetworkManager: ObservableObject {
         }
     }
 
+    // A pending probe also consumes the host's single negotiation opportunity.
+    private var hasAdaptiveDesktopOwner: Bool { qualitySession != nil || qualityProbe.phase == .waiting }
+
     private func fenceRemoteSecureDesktopOnQueue(_ change: RemoteSecureDesktopState.Change,
                                                   previous: RemoteSecureDesktopProtocol.Desktop? = nil,
                                                   context: RemoteInputContextCommand? = nil) {
@@ -2716,10 +3011,17 @@ public class NetworkManager: ObservableObject {
         func recordFence() {
             if let previous { recordPhoneDesktop(from: previous, context: context, changed: true) }
         }
+        retireSecureOutputOnQueue()
+        if remoteSecureDesktop.desktop != .winlogon {
+            cancelSecureControlWaitOnQueue()
+            secureControlDeclined = false
+        }
+        if change == .retireAdaptive {
+            resetAdaptiveMediaOnQueue(preserveHostPreference: true)
+        }
         remoteUdpLane?.retire(.desktop)
         resetRemoteTimedVideoOnQueue()
         updateRemoteAudioSuspensionOnQueue()
-        decoder.fenceCaptureContinuation()
         if remoteSecureDesktop.needsKeyframe && !remoteSecureDesktop.covered {
             beginPhoneRecoveryOnQueue(reason: "secureDesktopInvalidated", started: ProcessInfo.processInfo.systemUptime)
         }
@@ -2743,6 +3045,10 @@ public class NetworkManager: ObservableObject {
         nextMirrorDecoder += 1
         decoder.invalidate(waitForCompletion: false)
         decoder.clearAdaptiveMedia()
+        mirrorDecoderLock.lock()
+        remoteUdpDecoderOwner = nil
+        secureDecoderOwner = (connectionGeneration, nextMirrorDecoder)
+        mirrorDecoderLock.unlock()
         decoder.beginSession(generation: nextMirrorDecoder)
         recordFence()
     }
@@ -3683,23 +3989,60 @@ public class NetworkManager: ObservableObject {
         if !remoteInputConnection { return !(61...71).contains(type.rawValue) && type != .remoteDirectTouch }
         let payload = Data(data.dropFirst(16))
         if type == .remoteSecureDesktopRequest {
-            guard let request = RemoteSecureDesktopProtocol.decode(type: type, payload: payload),
-                  remoteSecureDesktop.admitRequest(request) else { return false }
-            if case .request(.presented, _, _, _) = request,
-               remoteSecureDesktop.softwareRoute == .scan, remoteFeatures.context?.desktop == 2 {
-                remoteFeatures.keyframeArrived()
-                publishRemoteInputOnQueue(contextChanged: false)
+            guard wireAuthenticatedGeneration == connectionGeneration, remoteSecureDesktop.supported,
+                  let request = RemoteSecureDesktopProtocol.decode(type: type, payload: payload) else { return false }
+            switch request {
+            case .request(.controlOn, _, _, _):
+                guard secureControlPending else { return false }
+                secureControlPending = false
+                guard remoteSecureDesktopEnabled, remoteSecureControlIntent, secureControlSurfaceSelected,
+                      remoteSecureDesktop.setControl(true) == request else {
+                    publishRemoteSecureDesktopOnQueue()
+                    return false
+                }
+                secureControlDeclined = false
+                awaitSecureControlOnQueue()
+            case .request(.presented, _, _, _):
+                guard secureControlSurfaceSelected, permitsSecurePresentation,
+                      let presentation = securePresentation,
+                      decoder.currentSessionGeneration == presentation.decoder,
+                      CACurrentMediaTime() < presentation.started + SecurePresentation.timeout else { return false }
+                var accepted = remoteSecureDesktop
+                guard accepted.presented(sequence: presentation.sequence, decoder: presentation.decoder) == request,
+                      accepted.admitRequest(request) else { return false }
+                mirrorDecoderLock.lock()
+                guard secureOutput?.phase == .acknowledging, secureOutput?.acknowledgmentFocus == focusMediaBinding,
+                      let surface = secureOutput?.acknowledgmentSurface,
+                      secureRenderer?.surfaceLifetime === surface, surface.isLive else {
+                    mirrorDecoderLock.unlock()
+                    return false
+                }
+                secureOutput?.phase = .presented
+                mirrorDecoderLock.unlock()
+                remoteSecureDesktop = accepted
+                recordDiagnosticLine(presentation.diagnostic(.ackAdmitted))
+                decoder.resetCaptureOutputFence()
+                beginAdaptiveProbeOnQueue()
+                updateRemoteAudioSuspensionOnQueue()
+                if remoteSecureDesktop.softwareRoute == .scan, remoteFeatures.context?.desktop == 2 {
+                    remoteFeatures.keyframeArrived()
+                    publishRemoteInputOnQueue(contextChanged: false)
+                }
+            case .request(.controlOff, _, _, _):
+                break // Retry deliberately sends Off even though local intent is already back on.
+            default: return false
             }
             publishRemoteSecureDesktopOnQueue()
             return true
         }
         if type == .remoteCommand, payload.count == 3, payload[1] == RemoteHostCommand.secureAttention.rawValue {
-            return remoteSecureDesktop.canSas
+            return remoteSecureDesktop.canSas &&
+                (!remoteSecureDesktop.supported || (remoteSecureDesktopEnabled && remoteSecureControlIntent))
         }
         if remoteSecureDesktop.restrictsFeatures {
             switch type {
             case .remoteScanKey, .remotePointer:
-                guard remoteSecureDesktop.allowsScanAndPointer else { return false }
+                guard permitsSecurePresentation, remoteSecureDesktop.allowsScanAndPointer else { return false }
             case .keyboardInput, .pointerInput, .textCommit, .directTouchContact, .remoteCommittedText,
                  .remoteDirectTouch, .iPadPointerV2, .remoteMonitorSelectRequest:
                 return false
@@ -4369,10 +4712,10 @@ public class NetworkManager: ObservableObject {
         if let pending = connectionSwitch.pending { logSwitch(.userStop, route: pending.request.target, reason: .localOperation) }
         finishPendingTrustedHostForget(generation: connectionGeneration, confirmed: false, closeSession: false)
         resetUsbControlTLSOnQueue()
-        remoteSecureControlIntent = false
         resetConnectionControlOnQueue()
         committedConnectionRoute = .unknown
         resetRemoteInputOnQueue()
+        remoteSecureControlIntent = false
         remoteInputConnection = false
         cancelUsbCandidateArbitration(reason: "explicit_stop")
         dispatchPrecondition(condition: .onQueue(networkQueue))
@@ -6805,8 +7148,10 @@ public class NetworkManager: ObservableObject {
         completion: @escaping (NWError?) -> Void = { _ in }
     ) {
         let generation = connectionGeneration
+        let controlRevision = Self.isControlOn(data) ? secureControlRevision : nil
         networkQueue.async { [weak self] in
             guard let self, generation == self.connectionGeneration, self.adaptivePacketIsCurrent(data) else { return }
+            if let controlRevision, controlRevision != self.secureControlRevision { completion(nil); return }
             guard self.remoteFilePacketIsCurrent(data), self.remoteClipboardPacketIsCurrent(data) else {
                 completion(.posix(.ECANCELED)); return
             }
@@ -7881,14 +8226,13 @@ public class NetworkManager: ObservableObject {
             publishStandbyOnQueue()
             if focusParked { requestVideoStandbyOnQueue(park: true, generation: generation) }
             beginRemoteClipboard()
-            let intent = remoteSecureDesktop.begin(accepted: remoteFeatures.accepted,
-                                                   control: remoteSecureControlIntent && remoteSecureDesktopEnabled)
+            _ = remoteSecureDesktop.begin(accepted: remoteFeatures.accepted, control: false)
             remoteAudioFeaturesReceived = true
             updateRemoteAudioSuspensionOnQueue()
             sendRemoteAudioOnQueue(remoteAudio.negotiate(granted: mayReceiveRemoteAudio))
             publishRemoteAudioOnQueue()
             publishRemoteSecureDesktopOnQueue()
-            if let intent { sendRemoteSecureDesktopOnQueue(intent) }
+            requestSecureControlIfEligibleOnQueue()
             if remoteSecureDesktopEnabled { beginAdaptiveProbeOnQueue() }
             remoteMonitors.begin(session: UUID(), acceptedFeatures: remoteFeatures.accepted)
             if mayReceiveRemoteFiles { remoteFileAccess = RemoteFileAccess() }
@@ -7938,7 +8282,7 @@ public class NetworkManager: ObservableObject {
             let receivedContext = remoteFeatures.context
             if remoteSecureDesktop.supported, let context = remoteFeatures.context,
                let desktop = RemoteSecureDesktopProtocol.Desktop(rawValue: context.desktop) {
-                let change = remoteSecureDesktop.observeDesktop(desktop, adaptiveOwner: qualitySession?.owner != nil,
+                let change = remoteSecureDesktop.observeDesktop(desktop, adaptiveOwner: hasAdaptiveDesktopOwner,
                                                                timedVideo: remoteTimedVideoLatched)
                 if change != .unchanged {
                     fenceRemoteSecureDesktopOnQueue(change, previous: previous, context: context)
@@ -8154,6 +8498,7 @@ public class NetworkManager: ObservableObject {
         nextMirrorDecoder += 1
         let successor = nextMirrorDecoder
         mirrorDecoderLock.lock()
+        secureDecoderOwner = nil
         remoteUdpDecoderOwner = (connectionGeneration, successor)
         if connectionDecoder?.decoder == previous { connectionDecoder?.decoder = successor }
         if mirrorDecoderOwner?.decoder == previous { mirrorDecoderOwner?.decoder = successor }
@@ -8205,14 +8550,23 @@ public class NetworkManager: ObservableObject {
             }
             remoteTimedVideoNeedsIDR = false
         }
+        if remoteSecureDesktop.desktop == .winlogon, remoteSecureDesktop.control, !remoteSecureDesktopEnabled {
+            disableSecureControlOnQueue()
+        }
         if standby.phase != .idle || focusParked {
             if (standby.dropsVideo || focusParked) && remoteSecureDesktop.expectsIDR {
                 recordPhoneVideo("standby", generation: generation)
                 // Drain an in-flight DS7 atomic pair without installing or presenting it.
                 let verified = isIDR && RemoteSecureDesktopState.hasIDR(payload, lengthPrefixed: lengthPrefixed)
-                if case .invalid = remoteSecureDesktop.admit(sequence: header.sequence, isIDR: verified,
-                                                            decoder: decoder.currentSessionGeneration) {
+                let decoderGeneration = decoder.currentSessionGeneration
+                switch remoteSecureDesktop.admit(sequence: header.sequence, isIDR: verified, decoder: decoderGeneration) {
+                case .invalid:
                     handleStreamError("Invalid secure desktop first picture.")
+                case .barrier:
+                    // No drawable exists in standby. Offer a fresh pair when the slot is selected again.
+                    _ = remoteSecureDesktop.expirePresentation(sequence: header.sequence, decoder: decoderGeneration)
+                    publishRemoteSecureDesktopOnQueue()
+                case .drop, .pass: break
                 }
                 return
             }
@@ -8245,15 +8599,19 @@ public class NetworkManager: ObservableObject {
                 return
             case .barrier:
                 recordPhoneVideo("barrierIDR", generation: generation)
+                let presentation = SecurePresentation(revision: remoteSecureDesktop.revision, sequence: header.sequence,
+                                                      decoder: decoderGeneration, started: CACurrentMediaTime())
+                mirrorDecoderLock.lock()
+                secureOutput = SecureOutput(presentation: presentation, winlogon: remoteSecureDesktop.desktop == .winlogon)
+                mirrorDecoderLock.unlock()
+                recordDiagnosticLine(presentation.diagnostic(.admitted))
                 decoder.authorizeCaptureOutput(sequence: header.sequence, generation: decoderGeneration)
                 decoder.processInputData(payload, sequence: header.sequence, isIDR: true,
                                          isLengthPrefixed: lengthPrefixed, receivedAt: receivedAt,
                                          phoneCodec: remoteInputConnection && capabilities.family == .phone ? activeVideoCodec : nil)
-                let sequence = header.sequence
-                networkQueue.asyncAfter(deadline: .now() + 5) { [weak self] in
-                    guard let self, self.connectionGeneration == generation,
-                          self.remoteSecureDesktop.awaitsPresentation(sequence: sequence, decoder: decoderGeneration) else { return }
-                    self.handleStreamError("Secure desktop first picture was not presented.")
+                networkQueue.asyncAfter(deadline: .now() + SecurePresentation.timeout) { [weak self] in
+                    guard let self, self.connectionGeneration == generation else { return }
+                    self.expireSecurePresentationOnQueue(presentation)
                 }
                 return
             case .pass:
@@ -9509,6 +9867,16 @@ public class NetworkManager: ObservableObject {
         }
     }
     var phoneRxDiagnosticForTesting: ((String) -> Void)?
+    func expireSecureControlForTesting() {
+        networkQueue.sync { expireSecureControlOnQueue() }
+    }
+
+    func expireSecurePresentationForTesting() {
+        networkQueue.sync {
+            if let pending = securePresentation { expireSecurePresentationOnQueue(pending) }
+        }
+    }
+    func telemetryGenerationForTesting(_ decoder: UInt64) -> UInt64 { telemetryGeneration(forDecoder: decoder) }
     var phoneDesktopForTesting: RemoteSecureDesktopState { networkQueue.sync { remoteSecureDesktop } }
     func expirePhoneRxForTesting(generation: UInt64) {
         networkQueue.sync { summarizePhoneReceive(generation: generation) }
@@ -10249,6 +10617,7 @@ public class NetworkManager: ObservableObject {
     private func telemetryGeneration(forDecoder generation: UInt64) -> UInt64 {
         mirrorDecoderLock.lock()
         defer { mirrorDecoderLock.unlock() }
+        if let owner = secureDecoderOwner, owner.decoder == generation { return owner.network }
         if let owner = remoteUdpDecoderOwner, owner.decoder == generation { return owner.network }
         if let owner = connectionDecoder, owner.decoder == generation { return owner.network }
         if let owner = captureTargetDecoderOwner, owner.decoder == generation { return owner.generation }
@@ -11777,12 +12146,22 @@ public class NetworkManager: ObservableObject {
         return Data(bytes)
     }
 
-    // Device: positive drawable presentation time. Simulator: successful current
-    // present command completion (the Simulator SDK omits presentation handlers).
-    func recordCapturePresentation(sequence: UInt32, generation: UInt64, sourceSize: CGSize? = nil, focus: FocusBinding? = nil) {
+    // Secure frames require a positive device presentation time. The simulator
+    // completion proxy is confined to ordinary frames in Renderer.
+    func recordCapturePresentation(sequence: UInt32, generation: UInt64, sourceSize: CGSize? = nil,
+                                   focus: FocusBinding? = nil, surface: FocusSurfaceLifetime? = nil) {
         let presentedAt = CACurrentMediaTime()
         networkQueue.async { [weak self] in
-            guard let self, self.focusMediaBinding == focus, self.decoder.currentSessionGeneration == generation else { return }
+            guard let self else { return }
+            let pending = self.securePresentation
+            guard self.focusMediaBinding == focus else {
+                if let pending { self.recordDiagnosticLine(pending.diagnostic(.wrongFocus)) }
+                return
+            }
+            guard self.decoder.currentSessionGeneration == generation else {
+                if let pending { self.recordDiagnosticLine(pending.diagnostic(.wrongGeneration)) }
+                return
+            }
             if self.remoteFeatures.selectedAVC, self.isForegroundActive, !self.focusParked,
                !self.remoteSecureDesktop.restrictsFeatures,
                let config = self.remoteAVC.configuration, let sourceSize,
@@ -11807,12 +12186,32 @@ public class NetworkManager: ObservableObject {
                 self.displayRotationDiagnostic?.presentedAt = presentedAt
                 self.finishPresentedDisplayRotationIfReady()
             }
-            if let ack = self.remoteSecureDesktop.presented(sequence: sequence, decoder: generation) {
-                self.decoder.resetCaptureOutputFence()
-                self.updateRemoteAudioSuspensionOnQueue()
-                self.publishRemoteSecureDesktopOnQueue()
+            if let pending, self.remoteSecureDesktop.covered {
+                guard self.permitsSecurePresentation else {
+                    self.disableSecureControlOnQueue()
+                    return
+                }
+                guard pending.revision == self.remoteSecureDesktop.revision,
+                      pending.decoder == generation, pending.sequence == sequence else {
+                    self.recordDiagnosticLine(pending.diagnostic(.wrongSequence))
+                    return
+                }
+                guard self.secureControlSurfaceSelected else {
+                    self.recordDiagnosticLine(pending.diagnostic(.inactiveSurface))
+                    return
+                }
+                guard presentedAt < pending.started + SecurePresentation.timeout else {
+                    self.expireSecurePresentationOnQueue(pending)
+                    return
+                }
+                // Build the exact request on a copy. Commit the state transition
+                // only if this same presentation survives writer admission.
+                var remoteSecureDesktop = self.remoteSecureDesktop
+                guard let ack = remoteSecureDesktop.presented(sequence: sequence, decoder: generation),
+                      let surface, self.beginSecureAcknowledgmentOnQueue(pending, surface: surface) else { return }
+                self.recordDiagnosticLine(pending.diagnostic(.ackQueued))
+                // Keep the UI and decoder fenced until the writer rechecks consent.
                 self.sendRemoteSecureDesktopOnQueue(ack)
-                self.beginAdaptiveProbeOnQueue()
             }
             self.observeCaptureContinuationOnQueue(sequence: sequence, decoder: generation, decoded: false, presented: true)
             if !self.qualityBaselinePresented, self.qualityBaselineDecoder == generation,
@@ -11990,10 +12389,9 @@ public class NetworkManager: ObservableObject {
     }
     private func beginAdaptiveProbeOnQueue() {
         guard !remoteFeatures.blocksLegacyMedia else { return }
-        if remoteInputConnection && remoteSecureDesktopEnabled {
-            // Learn the desktop lane before creating a DS2 owner on a DS7 reconnect.
-            guard remoteFeatures.negotiationSettled, !remoteSecureDesktop.restrictsFeatures,
-                  !remoteSecureDesktop.supported || remoteSecureDesktop.sawStandardVideo else { return }
+        if remoteInputConnection {
+            guard remoteSecureDesktop.canProbeAdaptive,
+                  !remoteSecureDesktopEnabled || remoteFeatures.negotiationSettled else { return }
         }
         guard adaptiveQualityTransport, !connectionHandoffInProgress, !captureAvailability.inputBlocked,
               remoteInputConnection || qualityBaselinePresented, wireAuthenticatedGeneration == connectionGeneration,
@@ -12339,9 +12737,15 @@ public class NetworkManager: ObservableObject {
         mirrorDecoderLock.lock()
         let routeDecoder = connectionDecoder
         let udpOwner = remoteUdpDecoderOwner
+        let secureOwner = secureDecoderOwner
         let typed = captureTargetDecoderOwner
         let captured = mirrorDecoderOwner
         mirrorDecoderLock.unlock()
+        if let secureOwner, secureOwner.decoder == generation,
+           generation == decoder.currentSessionGeneration, secureOwner.network == connectionGenerationClock.current {
+            transportTelemetry.recordRenderCompletion(sequence: sequence, generation: secureOwner.network)
+            return
+        }
         if let routeDecoder, routeDecoder.decoder == generation {
             networkQueue.async { [weak self] in
                 guard let self, self.connectionGeneration == routeDecoder.network,

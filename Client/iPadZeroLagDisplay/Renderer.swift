@@ -609,6 +609,24 @@ enum RenderCommandCompletionPolicy {
     static func succeeded(_ status: MTLCommandBufferStatus) -> Bool { status == .completed }
 }
 
+extension SecurePresentation {
+    func canCommit(pending: SecurePresentation?, now: TimeInterval) -> Bool {
+        guard let pending else { return false }
+        return revision == pending.revision && sequence == pending.sequence &&
+            decoder == pending.decoder && started == pending.started && now < started + Self.timeout
+    }
+}
+
+enum SecureFrameAdmission {
+    case ordinary, blocked, protectedVideo
+    case barrier(SecurePresentation)
+
+    var pending: SecurePresentation? {
+        if case let .barrier(value) = self { return value }
+        return nil
+    }
+}
+
 public class Renderer: NSObject, MTKViewDelegate {
     private struct OfficeFrame {
         let pixelBuffer: CVPixelBuffer
@@ -622,6 +640,7 @@ public class Renderer: NSObject, MTKViewDelegate {
 
     private enum DrawKind: Equatable {
         case office
+        case secure
         case gameFresh
         case gameRepeated
     }
@@ -642,7 +661,9 @@ public class Renderer: NSObject, MTKViewDelegate {
     }
 
     func retireFocusPresentation() {
+        surfaceLifetime.retire()
         lock.lock()
+        secureFrame = nil
         focusRetired = true
         focusLive = false
         officeReadyFrame = nil
@@ -658,10 +679,12 @@ public class Renderer: NSObject, MTKViewDelegate {
         lock.unlock()
     }
 
-    private func notifyPresentation(_ identity: RenderFrameIdentity, frame: CVPixelBuffer, size: CGSize,
-                                    repeated: Bool, displayedSize: CGSize? = nil) {
+    private func notifyPresentation(_ identity: RenderFrameIdentity, frame: CVPixelBuffer?,
+                                    repeated: Bool, displayedSize: CGSize? = nil,
+                                    secure: SecurePresentation? = nil, deliver: () -> Void) {
         lock.lock()
-        let current = freshness.isCurrent(identity)
+        let current = freshness.isCurrent(identity) && presentationSurfaceActive &&
+            (secure == nil || secureFrame?.frame.identity == identity)
         var first: ((UInt64) -> Void)?
         let target = current && presentationSurfaceActive && !repeated && displayedSize != nil
             ? onRemoteTargetPresented : nil
@@ -675,10 +698,13 @@ public class Renderer: NSObject, MTKViewDelegate {
         }
         if current, adaptiveAwaitingPresentation == identity.sequence { adaptiveAwaitingPresentation = nil }
         lock.unlock()
-        guard current else { return }
+        guard current else {
+            if let secure { diagnosticSink?(secure.diagnostic(.staleFrame)) }
+            return
+        }
         if !repeated {
             if let displayedSize { target?(identity.sequence, identity.generation, displayedSize) }
-            onFramePresented?(identity.sequence, identity.generation, size)
+            deliver()
             first?(identity.generation)
         }
     }
@@ -695,6 +721,59 @@ public class Renderer: NSObject, MTKViewDelegate {
         guard let image = CIContext().createCGImage(scaled, from: bounds) else { return nil }
         return UIImage(cgImage: image).pngData()
     }
+    // A barrier has no next frame to drive recovery. Retain only its authorized
+    // buffer, outside both cadence queues, until acknowledgement or a fence.
+    private var secureFrame: (frame: GameFrame, presentation: SecurePresentation)?
+    private var reportedIneligible = false
+    var secureAdmission: ((UInt64, UInt32) -> SecureFrameAdmission)?
+
+    func releaseSecureFrame(_ presentation: SecurePresentation) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard secureFrame?.presentation.decoder == presentation.decoder,
+              secureFrame?.presentation.sequence == presentation.sequence else { return }
+        secureFrame = nil
+    }
+
+    // Caller holds the same lock through present and commit.
+    private func canSubmitSecureDraw(_ identity: RenderFrameIdentity, _ secure: SecurePresentation) -> Bool {
+        guard !focusRetired, presentationSurfaceActive, freshness.isCurrent(identity),
+              secureFrame?.frame.identity == identity else { return false }
+        return secure.canCommit(pending: secureAdmission?(identity.generation, identity.sequence)?.pending,
+                                now: CACurrentMediaTime())
+    }
+
+    #if targetEnvironment(simulator)
+    func presentOrdinaryFocusFrameForTesting() {
+        lock.lock()
+        let frame = takeCadenceFrame()?.0
+        lock.unlock()
+        guard let frame, case .ordinary = secureAdmission?(frame.identity.generation, frame.identity.sequence) ?? .ordinary else { return }
+        notifyPresentation(frame.identity, frame: frame.pixelBuffer, repeated: false) {}
+    }
+
+    func selectedSecureDrawForTesting() -> (() -> Bool)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let identity = secureFrame?.frame.identity, let presentation = secureFrame?.presentation else { return nil }
+        return { [weak self] in
+            guard let self else { return false }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            return self.canSubmitSecureDraw(identity, presentation)
+        }
+    }
+
+    var retainsFrameForTesting: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return secureFrame != nil || focusedFrame != nil || officeReadyFrame != nil ||
+            officeLookAheadFrame != nil || gameReadyFrame != nil || gameLookAheadFrame != nil ||
+            gameLastPresentedFrame != nil
+    }
+    #endif
+    var secureSurfaceEligible: (() -> Bool)?
+    var onSecureFramePresented: ((SecurePresentation, CGSize) -> Void)?
     var onFramePresented: ((UInt32, UInt64, CGSize) -> Void)?
     // Only a device drawable with positive presentation time can complete a target handshake.
     var onRemoteTargetPresented: ((UInt32, UInt64, CGSize) -> Void)?
@@ -737,12 +816,22 @@ public class Renderer: NSObject, MTKViewDelegate {
 
     private var lastDecodedFrameSize: CGSize?
     private var adaptiveMediaGeometry: AdaptiveMediaEffective?
+    let surfaceLifetime = FocusSurfaceLifetime()
     private var presentationSurfaceActive = true
     var isPresentationSurfaceActive: Bool {
         lock.lock(); defer { lock.unlock() }; return presentationSurfaceActive
     }
     func setPresentationSurfaceActive(_ active: Bool) {
-        lock.lock(); presentationSurfaceActive=active; lock.unlock()
+        if !active { surfaceLifetime.retire() }
+        lock.lock()
+        presentationSurfaceActive = active
+        if !active {
+            secureFrame = nil
+            focusedFrame = nil
+            focusedSequence = nil
+            gameLastPresentedFrame = nil
+        }
+        lock.unlock()
     }
     private var adaptiveAwaitingPresentation: UInt32?
     func setAdaptiveMediaGeometry(_ geometry: AdaptiveMediaEffective?) {
@@ -819,6 +908,7 @@ public class Renderer: NSObject, MTKViewDelegate {
         gameLastPresentedFrame = nil
         focusedSequence = nil
         focusedFrame = nil
+        secureFrame = nil
         freshness.beginSession(generation: generation)
         adaptiveAwaitingPresentation = nil
         cadenceCounters = RenderCadenceCounters()
@@ -862,6 +952,10 @@ public class Renderer: NSObject, MTKViewDelegate {
         lock.lock()
         defer { lock.unlock() }
         guard freshness.sessionGeneration == generation else { return }
+        secureFrame = nil
+        focusedFrame = nil
+        focusedSequence = nil
+        gameLastPresentedFrame = nil
         freshness.fenceCaptureContinuation()
         officeHandoff.reset(); officeReadyFrame = nil; officeLookAheadFrame = nil
         gameHandoff.reset(); gameReadyFrame = nil; gameLookAheadFrame = nil
@@ -954,10 +1048,21 @@ public class Renderer: NSObject, MTKViewDelegate {
         var replacedPending = false
         var gameOffer: GamePresentationOfferResult?
         lock.lock()
+        let admission = secureAdmission?(generation, sequence) ?? .ordinary
+        if case .blocked = admission { lock.unlock(); return }
+        guard !focusRetired, presentationSurfaceActive else { lock.unlock(); return }
         if let first = adaptiveAwaitingPresentation, sequence != first { lock.unlock(); onFrameDropped?(sequence,generation); return }
         let decision = freshness.offer(sequence, generation: generation)
         switch decision {
         case .accepted:
+            if let secure = admission.pending {
+                guard let identity = freshness.takePending() else { lock.unlock(); return }
+                secureFrame = (GameFrame(pixelBuffer: pixelBuffer, identity: identity), secure)
+                reportedIneligible = false
+                lock.unlock()
+                diagnosticSink?(secure.diagnostic(.offered))
+                return
+            }
             if presentationCadenceMode == .game,
                let identity = freshness.takePending() {
                 let frame = GameFrame(
@@ -1022,20 +1127,7 @@ public class Renderer: NSObject, MTKViewDelegate {
             force: true)
     }
 
-    public func draw(in view: MTKView) {
-        // An existing window can move to a different scene screen while active.
-        applyPresentationCadence(reason: "screen_refresh")
-        recordCadence(.drawCallback)
-        lock.lock()
-        guard !focusRetired else { lock.unlock(); return }
-        let ready = presentationCadenceMode == .game ? gameReadyFrame?.identity : officeReadyFrame?.identity
-        if let ready, let remotePresentationDeadline {
-            let now = CACurrentMediaTime()
-            if remotePresentationDeadline(ready.sequence, ready.generation, now) > now {
-                lock.unlock()
-                return
-            }
-        }
+    private func takeCadenceFrame() -> (GameFrame, DrawKind)? {
         let drawSelection: (GameFrame, DrawKind)?
         if presentationCadenceMode == .game,
            let generation = freshness.sessionGeneration {
@@ -1077,6 +1169,49 @@ public class Renderer: NSObject, MTKViewDelegate {
             }
             drawSelection = nil
         }
+        return drawSelection
+    }
+
+    public func draw(in view: MTKView) {
+        // An existing window can move to a different scene screen while active.
+        applyPresentationCadence(reason: "screen_refresh")
+        recordCadence(.drawCallback)
+        lock.lock()
+        guard !focusRetired else { lock.unlock(); return }
+        let ready = presentationCadenceMode == .game ? gameReadyFrame?.identity : officeReadyFrame?.identity
+        if let ready, let remotePresentationDeadline {
+            let now = CACurrentMediaTime()
+            if remotePresentationDeadline(ready.sequence, ready.generation, now) > now {
+                lock.unlock()
+                return
+            }
+        }
+        let drawSelection: (GameFrame, DrawKind)?
+        let secure: SecurePresentation?
+        if var retained = secureFrame {
+            guard presentationSurfaceActive, freshness.isCurrent(retained.frame.identity),
+                  retained.presentation.canCommit(
+                    pending: secureAdmission?(retained.presentation.decoder, retained.presentation.sequence)?.pending,
+                    now: CACurrentMediaTime()) else {
+                secureFrame = nil
+                lock.unlock()
+                return
+            }
+            let eligible = secureSurfaceEligible?() == true
+            guard retained.presentation.takeAttempt(now: CACurrentMediaTime(), eligible: eligible) else {
+                let report = !eligible && !reportedIneligible
+                if report { reportedIneligible = true }
+                lock.unlock()
+                if report { diagnosticSink?(retained.presentation.diagnostic(.ineligible)) }
+                return
+            }
+            secureFrame = retained
+            secure = retained.presentation
+            drawSelection = (retained.frame, .secure)
+        } else {
+            secure = nil
+            drawSelection = takeCadenceFrame()
+        }
         guard let (selectedFrame, drawKind) = drawSelection else {
             lock.unlock()
             recordCadence(.drawNoPending)
@@ -1092,8 +1227,9 @@ public class Renderer: NSObject, MTKViewDelegate {
               let pipelineState,
               let drawable = view.currentDrawable,
               let renderPassDescriptor = view.currentRenderPassDescriptor else {
+            if let secure { diagnosticSink?(secure.diagnostic(.noDrawable)) }
             lock.lock()
-            if adaptiveAwaitingPresentation == identity.sequence, freshness.isCurrent(identity) {
+            if secure == nil, adaptiveAwaitingPresentation == identity.sequence, freshness.isCurrent(identity) {
                 if presentationCadenceMode == .game { _ = gameHandoff.offer(identity); gameReadyFrame = selectedFrame }
                 else if presentationCadenceMode == .office { _ = officeHandoff.offer(identity); officeReadyFrame = OfficeFrame(pixelBuffer:pixelBuffer,identity:identity) }
                 lock.unlock(); return
@@ -1187,33 +1323,43 @@ public class Renderer: NSObject, MTKViewDelegate {
         // submit the drawable; its eventual callback checks identity separately.
         // On device, availability needs display evidence independently of GPU completion
         // telemetry. A dropped drawable reports zero presentedTime.
+        let trace = diagnosticSink
+        // The drawable callback may outlive the barrier. Never capture protected pixels for a preview.
+        let preview: CVPixelBuffer?
+        if secure == nil, case .ordinary = secureAdmission?(identity.generation, identity.sequence) ?? .ordinary {
+            preview = pixelBuffer
+        } else {
+            preview = nil
+        }
         drawable.addPresentedHandler { [weak self] (presented: MTLDrawable) in
-            guard let self, CapturePresentationPolicy.confirmed(time: presented.presentedTime) else { return }
-            self.notifyPresentation(identity, frame: pixelBuffer, size: sourceFrameSize,
-                                    repeated: drawKind == .gameRepeated, displayedSize: decodedFrameSize)
+            let confirmed = CapturePresentationPolicy.confirmed(time: presented.presentedTime)
+            if let secure { trace?(secure.diagnostic(confirmed ? .positiveTime : .invalidTime)) }
+            guard confirmed else { return }
+            guard let self else {
+                if let secure { trace?(secure.diagnostic(.retiredSurface)) }
+                return
+            }
+            self.notifyPresentation(identity, frame: preview, repeated: drawKind == .gameRepeated,
+                                    displayedSize: decodedFrameSize, secure: secure) {
+                if let secure {
+                    self.onSecureFramePresented?(secure, sourceFrameSize)
+                } else {
+                    self.onFramePresented?(identity.sequence, identity.generation, sourceFrameSize)
+                }
+            }
         }
         #endif
 
-        // Keep final authorization and CPU submission atomic with beginSession.
-        // Neither callback execution nor GPU completion is awaited under this lock.
-        lock.lock()
-        let commitDecision: RenderCommitDecision =
-            !focusRetired && freshness.isCurrent(identity) ? .commit : .superseded
-        guard commitDecision == .commit else {
-            lock.unlock()
-            recordCadence(
-                .precommitSuperseded,
-                generation: identity.generation)
-            return
-        }
-
-        commandBuffer.present(drawable)
         let retainedPixelBuffer = pixelBuffer
         commandBuffer.addCompletedHandler { [weak self] (completedBuffer: MTLCommandBuffer) in
             _ = yTextureRef
             _ = uvTextureRef
             _ = retainedPixelBuffer
             guard let self else { return }
+            if let secure {
+                let success = RenderCommandCompletionPolicy.succeeded(completedBuffer.status)
+                self.diagnosticSink?(secure.diagnostic(success ? .gpuCompleted : .gpuFailed))
+            }
             guard RenderCommandCompletionPolicy.succeeded(completedBuffer.status) else {
                 self.abandon(identity, reportFrameDrop: reportsFrameDrop)
                 return
@@ -1247,9 +1393,18 @@ public class Renderer: NSObject, MTKViewDelegate {
             #if targetEnvironment(simulator)
             // Simulator SDKs omit addPresentedHandler/presentedTime. Completion
             // after present is a proxy, not confirmation of physical display scanout.
-            if drawKind != .gameRepeated, CapturePresentationPolicy.simulatorCompleted(
+            // DS7 never treats command completion as presentation evidence.
+            if secure == nil, drawKind != .gameRepeated, CapturePresentationPolicy.simulatorCompleted(
                 succeeded: RenderCommandCompletionPolicy.succeeded(completedBuffer.status), current: isCurrent) {
-                self.notifyPresentation(identity, frame: pixelBuffer, size: sourceFrameSize, repeated: false)
+                let preview: CVPixelBuffer?
+                if case .ordinary = self.secureAdmission?(identity.generation, identity.sequence) ?? .ordinary {
+                    preview = pixelBuffer
+                } else {
+                    preview = nil
+                }
+                self.notifyPresentation(identity, frame: preview, repeated: false) {
+                    self.onFramePresented?(identity.sequence, identity.generation, sourceFrameSize)
+                }
             }
             #endif
             self.publishGeometrySnapshot(for: view, identity: identity,
@@ -1272,8 +1427,33 @@ public class Renderer: NSObject, MTKViewDelegate {
                 }
             }
         }
+
+        // Keep final authorization and CPU submission atomic with beginSession.
+        // Neither callback execution nor GPU completion is awaited under this lock.
+        lock.lock()
+        let canCommit: Bool
+        if let secure {
+            canCommit = secureSurfaceEligible?() == true && canSubmitSecureDraw(identity, secure)
+        } else {
+            switch secureAdmission?(identity.generation, identity.sequence) ?? .ordinary {
+            case .ordinary, .protectedVideo:
+                canCommit = !focusRetired && presentationSurfaceActive && freshness.isCurrent(identity)
+            case .blocked, .barrier: canCommit = false
+            }
+        }
+        guard canCommit else {
+            lock.unlock()
+            if let secure { diagnosticSink?(secure.diagnostic(.staleFrame)) }
+            recordCadence(
+                .precommitSuperseded,
+                generation: identity.generation)
+            return
+        }
+
+        commandBuffer.present(drawable)
         commandBuffer.commit()
         lock.unlock()
+        if let secure { diagnosticSink?(secure.diagnostic(.committed)) }
         recordCadence(.commandCommitted, generation: identity.generation)
         if drawKind != .gameRepeated {
             onDrawableCommitted?(identity.sequence, identity.generation)

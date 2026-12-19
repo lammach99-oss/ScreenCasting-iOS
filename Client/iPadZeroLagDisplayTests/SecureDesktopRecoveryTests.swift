@@ -1,6 +1,7 @@
 import XCTest
 import Network
 import UIKit
+import MetalKit
 @testable import iPadCasting
 
 final class SecureDesktopRecoveryTests: XCTestCase {
@@ -302,15 +303,113 @@ final class SecureDesktopRecoveryTests: XCTestCase {
         XCTAssertEqual(RemoteSecureDesktopProtocol.disconnectCode("arbitrary peer detail"), "stream_error")
     }
 
-    func testRemoteSecureDesktopReconnectsAdaptiveOwnerOrTimedVideo() {
+    func testOnlyTimedVideoReconnectsOnDesktopChange() {
         let hidden = remoteState(.winlogon, .hidden, revision: 2, epoch: 5, sequence: 0)
-        for (adaptive, timed) in [(true, false), (false, true), (false, false)] {
+        let cases: [(Bool, Bool, RemoteSecureDesktopState.Change)] = [
+            (true, false, .retireAdaptive), (false, true, .reconnect),
+            (true, true, .reconnect), (false, false, .fence)
+        ]
+        for (adaptive, timed, expected) in cases {
             var secure = RemoteSecureDesktopState()
             _ = secure.begin(accepted: 0x400, control: false)
-            XCTAssertEqual(secure.receive(hidden, adaptiveOwner: adaptive, timedVideo: timed),
-                adaptive || timed ? .reconnect : .fence)
+            XCTAssertEqual(secure.receive(hidden, adaptiveOwner: adaptive, timedVideo: timed), expected)
             XCTAssertEqual(secure.admit(sequence: 20, isIDR: true, decoder: 4), .drop)
+            _ = secure.begin(accepted: 0x400, control: false)
+            XCTAssertEqual(secure.observeDesktop(.winlogon, adaptiveOwner: adaptive, timedVideo: timed), expected)
         }
+    }
+
+    func testSourceHandoffRetiresAdaptiveProbeUntilNextConnection() throws {
+        var secure = RemoteSecureDesktopState()
+        _ = secure.begin(accepted: 0x400, control: false)
+        for epoch: UInt64 in [1, 2] {
+            let seq = UInt32(epoch)
+            let first = remoteState(.standard, .firstFrame, revision: epoch, epoch: epoch, sequence: seq)
+            XCTAssertEqual(secure.receive(first, adaptiveOwner: epoch == 2, timedVideo: false),
+                           epoch == 1 ? .fence : .retireAdaptive)
+            XCTAssertEqual(secure.admit(sequence: seq, isIDR: true, decoder: epoch), .barrier)
+            let ack = try XCTUnwrap(secure.presented(sequence: seq, decoder: epoch))
+            XCTAssertTrue(secure.admitRequest(ack))
+            XCTAssertEqual(secure.canProbeAdaptive, epoch == 1)
+        }
+        _ = secure.begin(accepted: 0x400, control: false)
+        XCTAssertEqual(secure.admit(sequence: 3, isIDR: true, decoder: 3), .pass)
+        XCTAssertTrue(secure.canProbeAdaptive)
+    }
+
+    func testSecureDrawableAttemptsWaitForEligibilityAndStopAtDeadline() {
+        var pending = SecurePresentation(revision: 7, sequence: 21, decoder: 4, started: 10)
+        XCTAssertFalse(pending.takeAttempt(now: 10, eligible: false))
+        XCTAssertTrue(pending.takeAttempt(now: 11, eligible: true))
+        XCTAssertFalse(pending.takeAttempt(now: 11.1, eligible: true))
+        XCTAssertTrue(pending.takeAttempt(now: 12, eligible: true))
+        XCTAssertTrue(pending.takeAttempt(now: 13, eligible: true))
+        XCTAssertFalse(pending.takeAttempt(now: 14, eligible: true))
+        var late = SecurePresentation(revision: 8, sequence: 22, decoder: 5, started: 10)
+        XCTAssertFalse(late.takeAttempt(now: 15, eligible: true))
+    }
+
+    func testSecurityCoverUsesNonRailAreaAndAccessibleColors() {
+        let portrait = PhoneRailLayout(size: CGSize(width: 390, height: 844), landscape: false,
+            video: CGSize(width: 2100, height: 900), keyboardInset: 0, collapsed: false)
+        XCTAssertEqual(portrait.area, CGRect(x: 0, y: 0, width: 390, height: 792))
+        XCTAssertTrue(portrait.area.contains(portrait.picture))
+        let landscape = PhoneRailLayout(size: CGSize(width: 844, height: 390), landscape: true,
+            video: CGSize(width: 900, height: 2100), keyboardInset: 0, collapsed: true)
+        XCTAssertEqual(landscape.area, CGRect(x: 0, y: 0, width: 800, height: 390))
+        XCTAssertTrue(landscape.area.contains(landscape.picture))
+        XCTAssertGreaterThanOrEqual(SessionInk.contrast(SessionInk.accent, SessionInk.onAccent), 4.5)
+        XCTAssertGreaterThanOrEqual(SessionInk.contrast(SessionInk.secondary, .black), 4.5)
+    }
+
+    func testDrawMustStillOwnExactUnexpiredBarrierAtCommit() {
+        var draw = SecurePresentation(revision: 7, sequence: 21, decoder: 4, started: 10)
+        let pending = draw
+        XCTAssertTrue(draw.takeAttempt(now: 14.9, eligible: true))
+        XCTAssertTrue(draw.canCommit(pending: pending, now: 14.99))
+        XCTAssertFalse(draw.canCommit(pending: pending, now: 15))
+        XCTAssertFalse(draw.canCommit(pending: nil, now: 14.99))
+        for replacement in [
+            SecurePresentation(revision: 8, sequence: 21, decoder: 4, started: 10),
+            SecurePresentation(revision: 7, sequence: 22, decoder: 4, started: 10),
+            SecurePresentation(revision: 7, sequence: 21, decoder: 5, started: 10),
+            SecurePresentation(revision: 7, sequence: 21, decoder: 4, started: 11)
+        ] {
+            XCTAssertFalse(draw.canCommit(pending: replacement, now: 14.99))
+        }
+    }
+
+    func testSecureTimeoutRejectsLatePresentationUntilFreshPair() {
+        var secure = RemoteSecureDesktopState()
+        _ = secure.begin(accepted: 0x400, control: true)
+        _ = secure.receive(remoteState(.winlogon, .firstFrame, revision: 7, epoch: 10, sequence: 21),
+                           adaptiveOwner: false, timedVideo: false)
+        XCTAssertEqual(secure.admit(sequence: 21, isIDR: true, decoder: 4), .barrier)
+        XCTAssertFalse(secure.expirePresentation(sequence: 21, decoder: 3))
+        XCTAssertTrue(secure.expirePresentation(sequence: 21, decoder: 4))
+        XCTAssertTrue(secure.covered)
+        XCTAssertFalse(secure.allowsScanAndPointer)
+        XCTAssertNil(secure.presented(sequence: 21, decoder: 4))
+        XCTAssertEqual(secure.coverStatus, .retry)
+        _ = secure.receive(remoteState(.standard, .firstFrame, revision: 8, epoch: 11, sequence: 21),
+                           adaptiveOwner: false, timedVideo: false)
+        XCTAssertEqual(secure.coverStatus, .resuming)
+        XCTAssertEqual(secure.admit(sequence: 21, isIDR: true, decoder: 5), .barrier)
+        XCTAssertNil(secure.presented(sequence: 21, decoder: 4))
+        XCTAssertNotNil(secure.presented(sequence: 21, decoder: 5))
+    }
+
+    func testCoverExplainsPolicyAndCaptureFailure() {
+        var secure = RemoteSecureDesktopState()
+        _ = secure.begin(accepted: 0x400, control: true)
+        _ = secure.receive(.state(desktop: .winlogon, phase: .hidden, backend: .none, permissions: .none,
+                                  reason: .policy, captureRevision: 1, sourceEpoch: 10, firstVideoSequence: 0),
+                           adaptiveOwner: false, timedVideo: false)
+        XCTAssertEqual(secure.coverStatus, .policy)
+        _ = secure.receive(.state(desktop: .winlogon, phase: .unavailable, backend: .none, permissions: .none,
+                                  reason: .captureFailed, captureRevision: 2, sourceEpoch: 10, firstVideoSequence: 0),
+                           adaptiveOwner: false, timedVideo: false)
+        XCTAssertEqual(secure.coverStatus, .captureFailed)
     }
 
     func testRemoteSecureDesktopUnrequestedGrantIsRejected() {
@@ -907,6 +1006,635 @@ final class SecureDesktopRecoveryTests: XCTestCase {
         network.networkQueueForTesting.sync {}
     }
 
+    @MainActor private func bindSurface(_ network: NetworkManager, focus: FocusBinding? = nil) throws -> Renderer {
+        let view = MTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
+        guard let renderer = Renderer(metalView: view) else { throw XCTSkip("Metal unavailable") }
+        renderer.bindSecurePresentation(to: network, view: view, focus: focus)
+        renderer.secureSurfaceEligible = { true }
+        return renderer
+    }
+
+    @MainActor func testPhoneAndPadSecureHandoffOnOneAuthenticatedConnection() async throws {
+        for family in [ClientDeviceCapabilities.Family.phone, .pad] {
+            let suite = UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set(true, forKey: RemoteSecureDesktopState.preferenceKey)
+            let network = NetworkManager(userDefaults: defaults, capabilities: .init(family: family))
+            defer { network.stopForTesting() }
+            var writes = [Data]()
+            network.controlSendForAudioTesting = { data, done in writes.append(data); done(nil) }
+            network.captureTargetDecodeForTesting = { _, _, _ in }
+            let peer = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+            network.beginTransferWriterForTesting()
+            network.beginRemoteMonitorForTesting(acceptedFeatures: 0x403, requestSecureDesktop: true)
+            func state(_ message: RemoteSecureDesktopProtocol.Message) throws {
+                network.receiveCaptureTargetWireForTesting(type: .remoteSecureDesktopState,
+                    payload: try XCTUnwrap(RemoteSecureDesktopProtocol.encode(message)),
+                    generation: peer.generation, connection: peer.connection)
+            }
+            func idr(_ sequence: UInt32) {
+                network.receiveCaptureTargetWireForTesting(type: .video, payload: Data([0, 0, 1, 38, 1, 0x80]),
+                    flags: WireProtocol.videoFlagIDR, sequence: sequence, generation: peer.generation, connection: peer.connection)
+            }
+            func requests() -> [RemoteSecureDesktopProtocol.Message] {
+                writes.compactMap { data in
+                    guard data.count >= WireProtocol.headerSize, data[5] == WireMessageType.remoteSecureDesktopRequest.rawValue else { return nil }
+                    return RemoteSecureDesktopProtocol.decode(type: .remoteSecureDesktopRequest,
+                                                              payload: Data(data.dropFirst(WireProtocol.headerSize)))
+                }
+            }
+            func probes() -> [Data] {
+                writes.filter { $0.count >= WireProtocol.headerSize && $0[5] == WireMessageType.ping.rawValue &&
+                    $0.loadLittleEndian(UInt16.self, at: 6) == AdaptiveMediaProtocol.probeFlag }
+            }
+
+            idr(20)
+            await drain(network)
+            let probe = try XCTUnwrap(probes().first)
+            network.receiveCaptureTargetWireForTesting(type: .pong, payload: Data(probe.suffix(16)),
+                flags: 0x0200, generation: peer.generation, connection: peer.connection)
+            await drain(network)
+            XCTAssertTrue(writes.contains { $0.count >= WireProtocol.headerSize && $0[5] == WireMessageType.qualityHello.rawValue })
+            try state(remoteState(.winlogon, .hidden, revision: 6, epoch: 10, sequence: 0))
+            await drain(network)
+            XCTAssertTrue(network.remoteSecureDesktopCovered)
+            XCTAssertEqual(network.remoteSecureCoverStatus, .noControl)
+            XCTAssertFalse(network.remoteSecureDesktopControl)
+            XCTAssertTrue(requests().isEmpty)
+            defaults.set(false, forKey: RemoteSecureDesktopState.preferenceKey)
+            network.setRemoteSecureControl(true)
+            await drain(network)
+            XCTAssertTrue(requests().isEmpty)
+            defaults.set(true, forKey: RemoteSecureDesktopState.preferenceKey)
+            network.setRemoteSecureControl(true)
+            await drain(network)
+            XCTAssertEqual(requests(), [.request(operation: .controlOn, videoSequence: 0, captureRevision: 0, sourceEpoch: 0)])
+            try state(remoteState(.winlogon, .preparing, revision: 7, epoch: 10, sequence: 0))
+            XCTAssertEqual(network.phoneDesktopForTesting.coverStatus, .opening)
+            try state(remoteState(.winlogon, .firstFrame, revision: 7, epoch: 10, sequence: 21))
+            let secureDecoder = network.decoder.currentSessionGeneration
+            idr(21)
+            network.recordRenderCompletion(sequence: 21, generation: secureDecoder)
+            XCTAssertEqual(network.telemetryForFocusTesting.makeFeedback().0, 21)
+            await drain(network)
+            XCTAssertTrue(network.remoteSecureDesktopCovered)
+            XCTAssertFalse(network.phoneDesktopForTesting.allowsScanAndPointer)
+            XCTAssertEqual(requests().count, 1)
+            let renderer = try bindSurface(network)
+            defer { withExtendedLifetime(renderer) {} }
+            network.recordCapturePresentation(sequence: 21, generation: secureDecoder, surface: renderer.surfaceLifetime)
+            await drain(network)
+            XCTAssertEqual(requests().last, .request(operation: .presented, videoSequence: 21, captureRevision: 7, sourceEpoch: 10))
+            XCTAssertTrue(network.phoneDesktopForTesting.allowsScanAndPointer)
+            XCTAssertFalse(network.remoteSecureDesktopCovered)
+
+            try state(remoteState(.standard, .firstFrame, revision: 8, epoch: 11, sequence: 22))
+            let resumed = network.decoder.currentSessionGeneration
+            XCTAssertNotEqual(resumed, secureDecoder)
+            idr(22)
+            network.recordCapturePresentation(sequence: 22, generation: secureDecoder, surface: renderer.surfaceLifetime)
+            await drain(network)
+            XCTAssertEqual(network.remoteSecureCoverStatus, .resuming)
+            XCTAssertTrue(network.remoteSecureDesktopCovered)
+            XCTAssertEqual(requests().count, 2)
+            network.recordCapturePresentation(sequence: 22, generation: resumed, surface: renderer.surfaceLifetime)
+            await drain(network)
+            XCTAssertEqual(requests().last, .request(operation: .presented, videoSequence: 22, captureRevision: 8, sourceEpoch: 11))
+            XCTAssertFalse(network.remoteSecureDesktopCovered)
+            network.beginAdaptiveMediaForTesting()
+            await drain(network)
+            XCTAssertEqual(probes().count, 1)
+            XCTAssertEqual(network.telemetryGenerationForTesting(resumed), peer.generation)
+        }
+    }
+
+    @MainActor func testSecureRendererRetiresSelectedDrawAndDropsLateDecode() async throws {
+        enum Outcome: CaseIterable { case disconnect, timeout, revoke, presented, replace, queuedReplace, queuedDismantle }
+        for outcome in Outcome.allCases {
+            let suite = UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set(true, forKey: RemoteSecureDesktopState.preferenceKey)
+            let network = NetworkManager(userDefaults: defaults)
+            defer { if outcome != .disconnect { network.stopForTesting() } }
+            var acknowledgments = 0
+            var resume: ((NWError?) -> Void)?
+            network.controlSendForAudioTesting = { bytes, done in
+                if bytes.count >= WireProtocol.headerSize, bytes[5] == WireMessageType.ping.rawValue {
+                    resume = done
+                    return
+                }
+                if bytes.count >= WireProtocol.headerSize, bytes[5] == WireMessageType.remoteSecureDesktopRequest.rawValue,
+                   case .request(.presented, _, _, _)? = RemoteSecureDesktopProtocol.decode(
+                    type: .remoteSecureDesktopRequest, payload: Data(bytes.dropFirst(WireProtocol.headerSize))) {
+                    acknowledgments += 1
+                }
+                done(nil)
+            }
+            let peer = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+            network.beginTransferWriterForTesting()
+            network.beginRemoteMonitorForTesting(acceptedFeatures: 0x403, requestSecureDesktop: true)
+            network.setRemoteSecureControl(true)
+            await drain(network)
+            let view = MTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
+            guard let renderer = Renderer(metalView: view) else { throw XCTSkip("Metal unavailable") }
+            renderer.bindSecurePresentation(to: network, view: view)
+            renderer.secureSurfaceEligible = { true }
+            renderer.installFocusPresentation { _ in }
+            network.decoder.onSessionBegan = { [weak renderer] in renderer?.beginSession(generation: $0) }
+            network.decoder.onCaptureFenced = { [weak renderer] in renderer?.fenceCaptureContinuation(generation: $0) }
+            let first = remoteState(.winlogon, .firstFrame, revision: 7, epoch: 10, sequence: 21)
+            network.receiveCaptureTargetWireForTesting(type: .remoteSecureDesktopState,
+                payload: try XCTUnwrap(RemoteSecureDesktopProtocol.encode(first)),
+                generation: peer.generation, connection: peer.connection)
+            network.receiveCaptureTargetWireForTesting(type: .video, payload: Data([0, 0, 1, 38, 1, 0x80]),
+                flags: WireProtocol.videoFlagIDR, sequence: 21, generation: peer.generation, connection: peer.connection)
+            let pending = try XCTUnwrap(network.securePresentation)
+            var buffer: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferCreate(nil, 16, 16, kCVPixelFormatType_32BGRA, nil, &buffer), kCVReturnSuccess)
+            let pixel = try XCTUnwrap(buffer)
+            renderer.updateFrame(pixel, sequence: 21, generation: pending.decoder)
+            XCTAssertTrue(renderer.retainsFrameForTesting)
+            let commit = try XCTUnwrap(renderer.selectedSecureDrawForTesting())
+            XCTAssertTrue(commit())
+            switch outcome {
+            case .disconnect:
+                // Surface replacement can detach the decoder callback mid-draw.
+                network.decoder.onCaptureFenced = nil
+                network.stopForTesting()
+            case .timeout: network.expireSecurePresentationForTesting()
+            case .revoke:
+                defaults.set(false, forKey: RemoteSecureDesktopState.preferenceKey)
+                XCTAssertFalse(commit())
+                network.recordCapturePresentation(sequence: 21, generation: pending.decoder, surface: renderer.surfaceLifetime)
+                await drain(network)
+                XCTAssertFalse(network.remoteSecureDesktopControl)
+                XCTAssertTrue(network.remoteSecureDesktopCovered)
+                XCTAssertFalse(network.phoneDesktopForTesting.allowsScanAndPointer)
+            case .presented:
+                network.recordCapturePresentation(sequence: 21, generation: pending.decoder, surface: renderer.surfaceLifetime)
+                await drain(network)
+                XCTAssertFalse(network.remoteSecureDesktopCovered)
+            case .queuedReplace, .queuedDismantle:
+                network.enqueueTransferWireForTesting(bulk: false) { _ in }
+                await drain(network)
+                let unblock = try XCTUnwrap(resume)
+                let presented = try XCTUnwrap(renderer.onSecureFramePresented)
+                presented(pending, CGSize(width: 16, height: 16))
+                await drain(network)
+                XCTAssertFalse(commit()) // Evidence consumed, writer still stalled.
+                XCTAssertTrue(network.remoteSecureDesktopCovered)
+                var replacement: Renderer?
+                if outcome == .queuedReplace { replacement = try bindSurface(network) }
+                else { renderer.setPresentationSurfaceActive(false) }
+                defer { withExtendedLifetime(replacement) {} }
+                unblock(nil)
+                await drain(network)
+                XCTAssertTrue(network.remoteSecureDesktopCovered)
+                XCTAssertFalse(network.phoneDesktopForTesting.allowsScanAndPointer)
+            case .replace:
+                let replacement = try XCTUnwrap(Renderer(metalView: view))
+                network.bindSecureRenderer(replacement)
+            }
+            XCTAssertFalse(commit())
+            XCTAssertFalse(renderer.retainsFrameForTesting)
+            XCTAssertNil(renderer.focusThumbnail())
+            renderer.updateFrame(pixel, sequence: 21, generation: pending.decoder)
+            XCTAssertFalse(renderer.retainsFrameForTesting)
+            XCTAssertEqual(acknowledgments, outcome == .presented ? 1 : 0)
+        }
+    }
+
+    @MainActor func testPreferenceRevokesQueuedControlOnAcrossManagersEvenAfterReenable() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: RemoteSecureDesktopState.preferenceKey)
+        let managers = [NetworkManager(userDefaults: defaults), NetworkManager(userDefaults: defaults, role: .secondaryRemote)]
+        defer { for manager in managers { manager.stopForTesting() } }
+        final class Writes {
+            var resume: ((NWError?) -> Void)?
+            var requests = [RemoteSecureDesktopProtocol.Operation]()
+        }
+        let writers = [Writes(), Writes()]
+        for (manager, writer) in zip(managers, writers) {
+            manager.controlSendForAudioTesting = { data, done in
+                if data.count >= WireProtocol.headerSize, data[5] == WireMessageType.ping.rawValue {
+                    writer.resume = done
+                    return
+                }
+                if data.count >= WireProtocol.headerSize, data[5] == WireMessageType.remoteSecureDesktopRequest.rawValue,
+                   case let .request(op, _, _, _)? = RemoteSecureDesktopProtocol.decode(
+                    type: .remoteSecureDesktopRequest, payload: Data(data.dropFirst(WireProtocol.headerSize))) {
+                    writer.requests.append(op)
+                }
+                done(nil)
+            }
+            _ = manager.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+            manager.beginTransferWriterForTesting()
+            manager.beginRemoteMonitorForTesting(acceptedFeatures: 0x403, requestSecureDesktop: true)
+            manager.enqueueTransferWireForTesting(bulk: false) { _ in }
+            manager.setRemoteSecureControl(true)
+            await drain(manager)
+            XCTAssertNotNil(writer.resume)
+            XCTAssertFalse(manager.remoteSecureDesktopControl) // ControlOn is still queued.
+            XCTAssertTrue(writer.requests.isEmpty)
+        }
+        defaults.set(false, forKey: RemoteSecureDesktopState.preferenceKey)
+        defaults.set(true, forKey: RemoteSecureDesktopState.preferenceKey)
+        for (manager, writer) in zip(managers, writers) {
+            await drain(manager)
+            XCTAssertFalse(manager.remoteSecureDesktopControl)
+            manager.setRemoteSecureControl(true)
+            await drain(manager)
+            writer.resume?(nil)
+            await drain(manager)
+            XCTAssertEqual(writer.requests, [.controlOff, .controlOn])
+        }
+    }
+
+    @MainActor func testRestoredControlWaitsForInstallAndRetriesAfterWriterRejectsParkedSlot() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: RemoteSecureDesktopState.preferenceKey)
+        let network = NetworkManager(userDefaults: defaults)
+        defer { network.stopForTesting() }
+        var requests = [RemoteSecureDesktopProtocol.Operation]()
+        var resume: ((NWError?) -> Void)?
+        network.controlSendForAudioTesting = { data, done in
+            if data.count >= WireProtocol.headerSize, data[5] == WireMessageType.ping.rawValue {
+                resume = done
+                return
+            }
+            if data.count >= WireProtocol.headerSize, data[5] == WireMessageType.remoteSecureDesktopRequest.rawValue,
+               case let .request(op, _, _, _)? = RemoteSecureDesktopProtocol.decode(
+                type: .remoteSecureDesktopRequest, payload: Data(data.dropFirst(WireProtocol.headerSize))) {
+                requests.append(op)
+            }
+            done(nil)
+        }
+        _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 0x2403, requestSecureDesktop: true)
+        network.setRemoteSecureControl(true)
+        await drain(network)
+        XCTAssertEqual(requests, [.controlOn])
+        XCTAssertTrue(network.remoteSecureDesktopControl)
+
+        network.enterFocusMode()
+        let peer = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 0x2403, requestSecureDesktop: true)
+        network.trackFocusTransport(peer.generation)
+        await drain(network)
+        XCTAssertFalse(network.remoteSecureDesktopControl)
+        XCTAssertEqual(requests, [.controlOn])
+
+        network.enqueueTransferWireForTesting(bulk: false) { _ in }
+        await drain(network)
+        let first = FocusBinding(ticket: .init(ordinal: .one, generation: 2, epoch: 1), transport: peer.generation)
+        network.installFocus(first, resume: true) {}
+        await drain(network)
+        XCTAssertFalse(network.remoteSecureDesktopControl)
+        network.detachFocus(first, park: true)
+        let unblock = try XCTUnwrap(resume)
+        unblock(nil)
+        await drain(network)
+        XCTAssertEqual(requests, [.controlOn])
+        XCTAssertFalse(network.remoteSecureDesktopControl)
+
+        let second = FocusBinding(ticket: .init(ordinal: .one, generation: 2, epoch: 2), transport: peer.generation)
+        network.installFocus(second, resume: true) {}
+        await drain(network)
+        XCTAssertEqual(requests, [.controlOn, .controlOn])
+        XCTAssertTrue(network.remoteSecureDesktopControl)
+        XCTAssertNil(network.focusInputTicket)
+    }
+
+    @MainActor func testActivePairedStandbyKeepsDirectFirstFrameAndCanLeaveCoverOrParkDefault() async throws {
+        enum Scenario: CaseIterable { case firstFrame, videoOnly, abandon, ordinary }
+        for scenario in Scenario.allCases {
+            let suite = UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            defaults.set(true, forKey: RemoteSecureDesktopState.preferenceKey)
+            let network = NetworkManager(userDefaults: defaults)
+            let focus = FocusCoordinator.forTesting(primary: network)
+            defer { network.stopForTesting(); focus.secondary.stopForTesting() }
+            network.controlSendForAudioTesting = { _, done in done(nil) }
+            let peer = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+            network.beginTransferWriterForTesting()
+            network.beginRemoteMonitorForTesting(acceptedFeatures: 0x2403, requestSecureDesktop: true)
+            network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: 1,
+                desktopEpoch: 1, left: 0, top: 0, width: 320, height: 192), keyframe: true)
+            let ticket = try XCTUnwrap(focus.connect(.one, route: .wifi))
+            XCTAssertTrue(focus.authenticate(ticket, transport: peer.generation,
+                peer: try XCTUnwrap(TrustedPeerReference(String(repeating: "1", count: 64)))))
+            focus.secondary.controlSendForAudioTesting = { _, done in done(nil) }
+            let second = focus.secondary.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+            focus.secondary.beginTransferWriterForTesting()
+            focus.secondary.beginRemoteMonitorForTesting(acceptedFeatures: 0x2403, requestSecureDesktop: true)
+            let other = try XCTUnwrap(focus.connect(.two, route: .wifi))
+            XCTAssertTrue(focus.authenticate(other, transport: second.generation,
+                peer: try XCTUnwrap(TrustedPeerReference(String(repeating: "2", count: 64)))))
+            focus.claimSurface("scene")
+            await drain(network)
+            XCTAssertTrue(network.videoStandby.negotiated)
+            let binding = try XCTUnwrap(focus.binding)
+            let renderer = try bindSurface(network, focus: binding)
+            network.decoder.installFocusRenderer(renderer, binding: binding)
+            renderer.installFocusPresentation { _ in }
+            network.focusSnapshot = { renderer.focusThumbnail() }
+            var retiredInput = false
+            network.retireFocusInput = { retiredInput = true }
+            network.retireFocusRenderer = { [weak network, weak focus] in
+                if scenario == .abandon { XCTAssertEqual(focus?.model.selected, .one) }
+                XCTAssertTrue(retiredInput)
+                XCTAssertNil(network?.focusInputTicket)
+                renderer.retireFocusPresentation()
+                network?.decoder.detachFocusRenderer(binding)
+            }
+            var buffer: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferCreate(nil, 16, 16, kCVPixelFormatType_32BGRA, nil, &buffer), kCVReturnSuccess)
+            let pixel = try XCTUnwrap(buffer)
+            renderer.updateFrame(pixel, sequence: 20, generation: network.decoder.currentSessionGeneration)
+            renderer.presentOrdinaryFocusFrameForTesting()
+            focus.presented(binding)
+            XCTAssertTrue(focus.ownsOutput(binding.ticket))
+            XCTAssertNotNil(network.takeFocusThumbnail(binding))
+
+            if scenario != .ordinary {
+                network.setRemoteSecureControl(true)
+                await drain(network)
+                let first = scenario == .videoOnly
+                    ? RemoteSecureDesktopProtocol.Message.state(desktop: .winlogon, phase: .firstFrame,
+                        backend: .dxgi, permissions: .video, reason: .none, captureRevision: 7,
+                        sourceEpoch: 10, firstVideoSequence: 21)
+                    : remoteState(.winlogon, .firstFrame, revision: 7, epoch: 10, sequence: 21)
+                network.receiveCaptureTargetWireForTesting(type: .remoteSecureDesktopState,
+                    payload: try XCTUnwrap(RemoteSecureDesktopProtocol.encode(first)),
+                    generation: peer.generation, connection: peer.connection)
+                network.receiveCaptureTargetWireForTesting(type: .video, payload: Data([0, 0, 1, 38, 1, 0x80]),
+                    flags: WireProtocol.videoFlagIDR, sequence: 21, generation: peer.generation, connection: peer.connection)
+                let pending = try XCTUnwrap(network.securePresentation)
+                // Deliver before main can process the authority publication.
+                renderer.updateFrame(pixel, sequence: 21, generation: pending.decoder)
+                await drain(network)
+                XCTAssertEqual(focus.binding, binding)
+                XCTAssertTrue(retiredInput)
+                XCTAssertNil(focus.outputLease)
+                XCTAssertFalse(network.acceptsFocusInput(binding.ticket))
+                XCTAssertNil(network.takeFocusThumbnail(binding))
+                let draw = try XCTUnwrap(renderer.selectedSecureDrawForTesting())
+                XCTAssertTrue(draw())
+                if scenario == .firstFrame || scenario == .videoOnly {
+                    let presented = try XCTUnwrap(renderer.onSecureFramePresented)
+                    presented(pending, CGSize(width: 16, height: 16))
+                    await drain(network)
+                    XCTAssertFalse(network.remoteSecureDesktopCovered)
+                    XCTAssertNil(focus.outputLease)
+                    if scenario == .videoOnly {
+                        XCTAssertEqual(focus.model[.one].phase, .active)
+                        XCTAssertFalse(focus.model.coveredRecovery)
+                        XCTAssertEqual(focus.model.viewOnly, binding.ticket)
+                        XCTAssertEqual(PairPanelModel.tapTarget(focus.model, scene: "scene"), .two)
+                    }
+                    network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 2, token: 2,
+                        desktopEpoch: 10, left: 0, top: 0, width: 320, height: 192), keyframe: false)
+                    await drain(network)
+                    if scenario == .firstFrame {
+                        XCTAssertFalse(renderer.isPresentationSurfaceActive)
+                        try verifyReinstalledFocus(focus, replacing: binding, previousDecoder: pending.decoder, peer: peer)
+                        continue
+                    }
+                    focus.presented(binding) // A later frame cannot activate input for this grant.
+                    // Fire both ordinary watchdog deadlines, including the six-second expiry.
+                    focus.watchdog(binding, expired: false)
+                    focus.watchdog(binding, expired: true)
+                    XCTAssertEqual(focus.binding, binding)
+                    XCTAssertEqual(focus.model[.one].phase, .active)
+                    XCTAssertFalse(focus.model[.one].retryRequested)
+                    XCTAssertFalse(network.remoteSecureDesktopCovered)
+                    XCTAssertTrue(renderer.isPresentationSurfaceActive)
+                    XCTAssertNil(focus.outputLease)
+                    XCTAssertFalse(network.acceptsFocusInput(binding.ticket))
+                    XCTAssertFalse(network.phoneDesktopForTesting.allowsScanAndPointer)
+                }
+            }
+            XCTAssertNil(PairPanelModel.tapTarget(focus.model, scene: "another"))
+            XCTAssertEqual(PairPanelModel.tapTarget(focus.model, scene: "scene"), .two)
+            focus.select(.two, scene: "scene")
+            XCTAssertEqual(focus.binding?.ticket.ordinal, .two)
+            XCTAssertEqual(focus.model[.one].phase, .parked)
+            XCTAssertFalse(renderer.isPresentationSurfaceActive)
+            XCTAssertFalse(network.acceptsFocusInput(binding.ticket))
+            XCTAssertEqual(focus.thumbnail(for: .one) != nil, scenario == .ordinary)
+            XCTAssertNil(focus.outputLease)
+        }
+    }
+
+    @MainActor private func verifyReinstalledFocus(_ focus: FocusCoordinator, replacing binding: FocusBinding,
+                                                   previousDecoder: UInt64, peer: (connection: NWConnection, generation: UInt64)) throws {
+        let network = focus.primary
+        let restored = try XCTUnwrap(focus.binding)
+        XCTAssertNotEqual(restored, binding)
+        XCTAssertNil(focus.outputLease)
+        XCTAssertTrue(network.focusContextReady(peer.generation))
+        let decoder = network.decoder.currentSessionGeneration
+        XCTAssertNotEqual(decoder, previousDecoder)
+        XCTAssertEqual(network.telemetryGenerationForTesting(decoder), peer.generation)
+        XCTAssertNotEqual(network.telemetryGenerationForTesting(previousDecoder), peer.generation)
+
+        // A submitted recovery IDR must reach the receiver through onDecodeCompleted.
+        let receiver = network.wifiMediaReceiverForTesting
+        network.networkQueueForTesting.sync {
+            receiver.simulateActivePacketSequenceForTesting(1, generation: peer.generation)
+            receiver.beginRecoveryEpisodeForTesting(at: ProcessInfo.processInfo.systemUptime)
+            receiver.simulateSubmittedRecoveryIDRForTesting(sequence: 22)
+            XCTAssertTrue(receiver.isRecovering(generation: peer.generation))
+        }
+        network.captureTargetDecodeForTesting = { [weak network] _, sequence, generation in
+            XCTAssertEqual(generation, decoder)
+            network?.decoder.onDecodeLatency?(sequence, generation, CACurrentMediaTime(), 1)
+            network?.decoder.onDecodeCompleted?(sequence, generation, true)
+        }
+        for sequence: UInt32 in [22, 23] {
+            network.receiveCaptureTargetWireForTesting(type: .video,
+                payload: Data([0, 0, 1, sequence == 22 ? 38 : 2, 1, 0x80]),
+                flags: sequence == 22 ? WireProtocol.videoFlagIDR : 0, sequence: sequence,
+                generation: peer.generation, connection: peer.connection)
+            network.networkQueueForTesting.sync {
+                XCTAssertFalse(receiver.isRecovering(generation: peer.generation))
+            }
+            network.recordRenderCompletion(sequence: sequence, generation: decoder)
+            let feedback = network.telemetryForFocusTesting.makeFeedback()
+            XCTAssertEqual(feedback.0, sequence)
+            XCTAssertEqual(feedback.1, sequence)
+        }
+        network.recordRenderCompletion(sequence: 21, generation: previousDecoder)
+        XCTAssertEqual(network.telemetryForFocusTesting.makeFeedback().0, 23)
+        XCTAssertNil(focus.outputLease)
+        network.focusPresented?()
+        focus.watchdog(restored, expired: true)
+        XCTAssertTrue(focus.ownsOutput(restored.ticket))
+        XCTAssertFalse(network.acceptsFocusInput(binding.ticket))
+        XCTAssertEqual(focus.model[.one].phase, .active)
+    }
+
+    @MainActor func testPairedControlRetryAndUnansweredRequestWithoutInputLease() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: RemoteSecureDesktopState.preferenceKey)
+        let network = NetworkManager(userDefaults: defaults, role: .secondaryRemote)
+        let focus = FocusCoordinator.forTesting(primary: network)
+        defer { network.stopForTesting(); focus.secondary.stopForTesting() }
+        var operations = [RemoteSecureDesktopProtocol.Operation]()
+        network.controlSendForAudioTesting = { bytes, done in
+            if bytes.count >= WireProtocol.headerSize, bytes[5] == WireMessageType.remoteSecureDesktopRequest.rawValue,
+               case let .request(op, _, _, _)? = RemoteSecureDesktopProtocol.decode(
+                type: .remoteSecureDesktopRequest, payload: Data(bytes.dropFirst(WireProtocol.headerSize))) {
+                operations.append(op)
+            }
+            done(nil)
+        }
+        let peer = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 0x403, requestSecureDesktop: true)
+        let ticket = try XCTUnwrap(focus.connect(.one, route: .wifi))
+        XCTAssertTrue(focus.authenticate(ticket, transport: peer.generation,
+            peer: try XCTUnwrap(TrustedPeerReference(String(repeating: "1", count: 64)))))
+        focus.claimSurface("scene")
+        func state(_ phase: RemoteSecureDesktopProtocol.Phase, _ revision: UInt64) throws {
+            let message = remoteState(.winlogon, phase, revision: revision, epoch: 10, sequence: phase == .firstFrame ? 21 : 0)
+            network.receiveCaptureTargetWireForTesting(type: .remoteSecureDesktopState,
+                payload: try XCTUnwrap(RemoteSecureDesktopProtocol.encode(message)),
+                generation: peer.generation, connection: peer.connection)
+        }
+        try state(.hidden, 6)
+        await drain(network)
+        let binding = try XCTUnwrap(focus.binding)
+        focus.watchdog(binding, expired: true)
+        XCTAssertEqual(focus.binding, binding)
+        XCTAssertNil(focus.outputLease)
+        network.setRemoteSecureControl(true)
+        await drain(network)
+        XCTAssertEqual(operations, [.controlOn])
+        XCTAssertEqual(network.remoteSecureCoverStatus, .opening)
+        try state(.hidden, 6) // Host may repeat or suppress the unchanged refusal.
+        network.expireSecureControlForTesting()
+        await drain(network)
+        XCTAssertEqual(network.remoteSecureCoverStatus, .noControl)
+        XCTAssertFalse(network.remoteSecureDesktopControl)
+        XCTAssertFalse(network.acceptsFocusInput(binding.ticket))
+        network.setRemoteSecureControl(true)
+        await drain(network)
+        let recovering = try XCTUnwrap(focus.binding)
+        try state(.firstFrame, 8)
+        await drain(network)
+        XCTAssertEqual(focus.binding, recovering)
+        network.receiveCaptureTargetWireForTesting(type: .video, payload: Data([0, 0, 1, 38, 1, 0x80]),
+            flags: WireProtocol.videoFlagIDR, sequence: 21, generation: peer.generation, connection: peer.connection)
+        network.expireSecurePresentationForTesting()
+        await drain(network)
+        XCTAssertEqual(network.remoteSecureCoverStatus, .retry)
+        network.retrySecurePresentation()
+        await drain(network)
+        XCTAssertEqual(operations, [.controlOn, .controlOff, .controlOn, .controlOff, .controlOn])
+        XCTAssertNil(focus.outputLease)
+        XCTAssertFalse(network.remoteInputReadyForTesting)
+        focus.releaseSurface("scene")
+        defaults.set(false, forKey: RemoteSecureDesktopState.preferenceKey)
+        await drain(network)
+        XCTAssertFalse(network.remoteSecureDesktopControl)
+        defaults.set(true, forKey: RemoteSecureDesktopState.preferenceKey)
+        network.setRemoteSecureControl(true)
+        await drain(network)
+        XCTAssertEqual(operations.last, .controlOff)
+    }
+
+    @MainActor func testWinlogonTimeoutStaysCoveredUntilExplicitRetryAndNewRevision() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: RemoteSecureDesktopState.preferenceKey)
+        let network = NetworkManager(userDefaults: defaults, capabilities: .init(family: .phone))
+        defer { network.stopForTesting() }
+        var operations = [RemoteSecureDesktopProtocol.Operation]()
+        network.controlSendForAudioTesting = { data, done in
+            if data.count >= WireProtocol.headerSize, data[5] == WireMessageType.remoteSecureDesktopRequest.rawValue,
+               case let .request(op, _, _, _)? = RemoteSecureDesktopProtocol.decode(
+                type: .remoteSecureDesktopRequest, payload: Data(data.dropFirst(WireProtocol.headerSize))) {
+                operations.append(op)
+            }
+            done(nil)
+        }
+        let peer = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 0x403, requestSecureDesktop: true)
+        network.setRemoteSecureControl(true)
+        await drain(network)
+        func pair(_ revision: UInt64) throws {
+            let first = remoteState(.winlogon, .firstFrame, revision: revision, epoch: 10, sequence: 21)
+            network.receiveCaptureTargetWireForTesting(type: .remoteSecureDesktopState,
+                payload: try XCTUnwrap(RemoteSecureDesktopProtocol.encode(first)),
+                generation: peer.generation, connection: peer.connection)
+            network.receiveCaptureTargetWireForTesting(type: .video, payload: Data([0, 0, 1, 38, 1, 0x80]),
+                flags: WireProtocol.videoFlagIDR, sequence: 21, generation: peer.generation, connection: peer.connection)
+        }
+        try pair(7)
+        let old = network.decoder.currentSessionGeneration
+        let renderer = try bindSurface(network)
+        defer { withExtendedLifetime(renderer) {} }
+        network.expireSecurePresentationForTesting()
+        network.recordCapturePresentation(sequence: 21, generation: old, surface: renderer.surfaceLifetime)
+        await drain(network)
+        XCTAssertEqual(network.remoteKeyboardGeneration, peer.generation)
+        XCTAssertEqual(network.remoteSecureCoverStatus, .retry)
+        XCTAssertTrue(network.remoteSecureDesktopCovered)
+        XCTAssertEqual(operations, [.controlOn])
+        network.retrySecurePresentation()
+        await drain(network)
+        XCTAssertEqual(operations, [.controlOn, .controlOff, .controlOn])
+        try pair(7)
+        XCTAssertNil(network.securePresentation)
+        try pair(9)
+        let current = network.decoder.currentSessionGeneration
+        XCTAssertNotEqual(current, old)
+        network.recordCapturePresentation(sequence: 21, generation: old, surface: renderer.surfaceLifetime)
+        await drain(network)
+        XCTAssertTrue(network.remoteSecureDesktopCovered)
+        network.recordCapturePresentation(sequence: 21, generation: current, surface: renderer.surfaceLifetime)
+        await drain(network)
+        XCTAssertFalse(network.remoteSecureDesktopCovered)
+        XCTAssertEqual(operations, [.controlOn, .controlOff, .controlOn, .presented])
+    }
+
+    @MainActor func testDefaultRetryRetiresTransportOnlyAfterExplicitAction() async throws {
+        let network = NetworkManager(role: .secondaryRemote)
+        defer { network.stopForTesting() }
+        network.controlSendForAudioTesting = { _, done in done(nil) }
+        let peer = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 0x403, requestSecureDesktop: true)
+        let first = remoteState(.standard, .firstFrame, revision: 3, epoch: 7, sequence: 21)
+        network.receiveCaptureTargetWireForTesting(type: .remoteSecureDesktopState,
+            payload: try XCTUnwrap(RemoteSecureDesktopProtocol.encode(first)),
+            generation: peer.generation, connection: peer.connection)
+        network.receiveCaptureTargetWireForTesting(type: .video, payload: Data([0, 0, 1, 38, 1, 0x80]),
+            flags: WireProtocol.videoFlagIDR, sequence: 21, generation: peer.generation, connection: peer.connection)
+        network.expireSecurePresentationForTesting()
+        await drain(network)
+        XCTAssertEqual(network.remoteSecureCoverStatus, .retry)
+        XCTAssertTrue(network.authenticatedRemoteIP(peer.generation))
+        network.retrySecurePresentation()
+        await drain(network)
+        XCTAssertFalse(network.authenticatedRemoteIP(peer.generation))
+        XCTAssertNil(network.wifiSessionSnapshotForTesting().committedGeneration)
+    }
+
     @MainActor func testPhoneFirstFrameDecisionStillRequiresExactPresentation() async throws {
         let network = NetworkManager(capabilities: .init(family: .phone))
         defer { network.stopForTesting() }
@@ -933,14 +1661,24 @@ final class SecureDesktopRecoveryTests: XCTestCase {
         XCTAssertEqual(lines.filter { $0.contains("desktop.rx") }.count, 1)
         XCTAssertTrue(lines.contains { $0.contains("origin=state covered=true expects_idr=true decoder=\(decoder)") })
         XCTAssertTrue(lines.contains { $0.contains("video.rx generation=\(owner.generation) decision=barrierIDR") })
-        network.recordCapturePresentation(sequence: 22, generation: decoder)
-        network.recordCapturePresentation(sequence: 21, generation: decoder &+ 1)
+        XCTAssertGreaterThanOrEqual(decoder, 0x8000_0000_0000_0000)
+        XCTAssertEqual(network.telemetryGenerationForTesting(decoder), owner.generation)
+        XCTAssertNotEqual(network.telemetryGenerationForTesting(decoder &+ 1), owner.generation)
+        network.recordRenderCompletion(sequence: 21, generation: decoder)
+        await drain(network)
+        XCTAssertTrue(network.phoneDesktopForTesting.covered)
+        XCTAssertFalse(network.phoneDesktopForTesting.allowsScanAndPointer)
+        XCTAssertTrue(requests.isEmpty)
+        let renderer = try bindSurface(network)
+        defer { withExtendedLifetime(renderer) {} }
+        network.recordCapturePresentation(sequence: 22, generation: decoder, surface: renderer.surfaceLifetime)
+        network.recordCapturePresentation(sequence: 21, generation: decoder &+ 1, surface: renderer.surfaceLifetime)
         await drain(network)
         XCTAssertTrue(network.phoneDesktopForTesting.covered)
         XCTAssertTrue(network.remoteSecureDesktopCovered)
         XCTAssertTrue(requests.isEmpty)
 
-        network.recordCapturePresentation(sequence: 21, generation: decoder)
+        network.recordCapturePresentation(sequence: 21, generation: decoder, surface: renderer.surfaceLifetime)
         await drain(network)
         XCTAssertFalse(network.phoneDesktopForTesting.covered)
         XCTAssertFalse(network.remoteSecureDesktopCovered)
@@ -950,7 +1688,7 @@ final class SecureDesktopRecoveryTests: XCTestCase {
         let expected = ConnectionControlProtocol.frame(type: WireMessageType.remoteSecureDesktopRequest.rawValue,
                                                        payload: payload)
         XCTAssertEqual(requests, [expected])
-        network.recordCapturePresentation(sequence: 21, generation: decoder)
+        network.recordCapturePresentation(sequence: 21, generation: decoder, surface: renderer.surfaceLifetime)
         await drain(network)
         XCTAssertEqual(requests, [expected])
     }

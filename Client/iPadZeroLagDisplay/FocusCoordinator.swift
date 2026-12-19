@@ -200,6 +200,12 @@ final class FocusSurfaceLifetime {
     }
     func select(_ slot: SlotOrdinal, scene: String) {
         guard sceneActive, model.surfaceOwner == scene else { return }
+        if model.coveredRecovery || model.viewOnly != nil {
+            guard slot == model.selected.alternate, model[slot].phase == .parked,
+                  let transport = transports[slot], manager(slot).authenticatedRemoteIP(transport) else { return }
+            model.abandonSecureFocus()
+            reconcile() // Retire the secure binding before selecting the parked PC.
+        }
         if model[slot].retryRequested { _ = retryRetainedSlot(slot) }
         _ = model.select(slot, scene: scene)
         reconcile()
@@ -218,14 +224,23 @@ final class FocusSurfaceLifetime {
         let network = manager(slot)
         if changed {
             thumbnails[slot] = nil
+            if let binding, binding.ticket.ordinal == slot, let state = network.keepSecureFocus(binding) {
+                if outputLease == binding.ticket { revokeOutput(binding) }
+                sawInputReady = false
+                sawPresentation = false
+                updateWatchdog(state)
+                objectWillChange.send()
+                return
+            }
             if (binding.map { $0.ticket.ordinal == slot && !network.focusAuthorityMatches($0) } ?? false) || model[slot].phase == .parked {
                 model.invalidateContext(model[slot].ticket)
                 reconcile()
             }
         }
-        if let binding, binding.ticket.ordinal == slot, network.focusContextReady(binding.transport) {
-            contextReady(binding)
-        }
+        guard let binding, binding.ticket.ordinal == slot else { return }
+        if network.focusContextReady(binding.transport) { contextReady(binding) }
+        updateWatchdog()
+        objectWillChange.send()
     }
 
     func presented(_ evidence: FocusBinding) {
@@ -249,28 +264,34 @@ final class FocusSurfaceLifetime {
         _ = model.contextReady(ticket)
     }
 
+    private func revokeOutput(_ old: FocusBinding) {
+        let network = manager(old.ticket.ordinal)
+        clipboardFocus.demote(slot: old.ticket.ordinal, epoch: old.ticket.epoch)
+        network.cancelFileSlotFocus(epoch: old.ticket.epoch)
+        network.retireFocusInput?()
+        network.setFocusOutput(nil)
+        outputLease = nil
+    }
+
     private func reconcile() {
         guard pairActive else { objectWillChange.send(); return }
-        let ticket = model.inFlight ?? model.outputLease
+        let ticket = model.mediaTicket
         if binding?.ticket != ticket {
             timer?.cancel()
+            timer = nil
             let old = binding
             if let old {
                 let network = manager(old.ticket.ordinal)
                 let previewEligible = outputLease == old.ticket
                 if let ticket, ticket.ordinal != old.ticket.ordinal { record(ticket, .tap) }
-                clipboardFocus.demote(slot: old.ticket.ordinal, epoch: old.ticket.epoch)
-                network.cancelFileSlotFocus(epoch: old.ticket.epoch)
-                network.retireFocusInput?()
-                network.setFocusOutput(nil)
-                outputLease = nil
+                revokeOutput(old)
                 let park = old.ticket.ordinal != ticket?.ordinal
                 if park {
-                    network.requestVideoStandby(park: true, expectedGeneration: old.transport)
                     if model[old.ticket.ordinal].phase == .parked { record(old.ticket, .parked) }
                     if sceneActive && previewEligible && model[old.ticket.ordinal].phase == .parked && model.surfaceOwner != nil {
                         thumbnails[old.ticket.ordinal] = network.takeFocusThumbnail(old)
                     }
+                    network.requestVideoStandby(park: true, expectedGeneration: old.transport)
                 }
                 network.detachFocus(old, park: park)
             }
@@ -286,20 +307,14 @@ final class FocusSurfaceLifetime {
             record(ticket, .resume)
             binding = next
             network.installFocus(next, resume: old?.ticket.ordinal != ticket.ordinal) { [weak self] in self?.presented(next) }
-            timer = Task { [weak self] in
-                do {
-                    try await Task.sleep(nanoseconds: 3_000_000_000)
-                    self?.watchdog(next, expired: false)
-                    try await Task.sleep(nanoseconds: 3_000_000_000)
-                    self?.watchdog(next, expired: true)
-                } catch {}
-            }
+            updateWatchdog()
             if network.focusContextReady(transport) { noteInputReady(ticket) }
         }
         if outputLease != model.outputLease {
             outputLease = model.outputLease
             if let outputLease {
                 timer?.cancel()
+                timer = nil
                 let network = manager(outputLease.ordinal)
                 network.setFocusOutput(outputLease)
                 record(outputLease, .outputGranted)
@@ -357,8 +372,30 @@ final class FocusSurfaceLifetime {
         objectWillChange.send()
     }
 
+    private func updateWatchdog(_ retainedState: SecureFocusState? = nil) {
+        guard let binding, outputLease != binding.ticket else { return }
+        let state = retainedState ?? manager(binding.ticket.ordinal).secureFocusState(for: binding)
+        model.setSecureFocus(state, for: binding.ticket)
+        if state != .ordinary {
+            timer?.cancel()
+            timer = nil
+            requestedRecovery = false
+            return
+        }
+        guard timer == nil else { return }
+        timer = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 3_000_000_000)
+                self?.watchdog(binding, expired: false)
+                try await Task.sleep(nanoseconds: 3_000_000_000)
+                self?.watchdog(binding, expired: true)
+            } catch {}
+        }
+    }
+
     func watchdog(_ expected: FocusBinding, expired: Bool) {
-        guard binding == expected, outputLease != expected.ticket else { return }
+        guard binding == expected, outputLease != expected.ticket,
+              manager(expected.ticket.ordinal).secureFocusState(for: expected) == .ordinary else { return }
         if expired {
             record(expected.ticket, .offline)
             if manager(expected.ticket.ordinal).authenticatedRemoteIP(expected.transport) {

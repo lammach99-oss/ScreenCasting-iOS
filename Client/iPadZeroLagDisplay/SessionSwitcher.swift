@@ -1,3 +1,5 @@
+enum SecureFocusState { case ordinary, covered, viewOnly }
+
 // One instance shared by all scenes. Each synchronous transition completes before
 // the caller dispatches transport, surface or output work for its resulting tickets.
 @MainActor final class SessionSwitcher {
@@ -13,6 +15,9 @@
     private(set) var surfaceOwner: String?
     private(set) var outputLease: SlotTicket?
     private(set) var inFlight: SlotTicket?
+    private(set) var coveredRecovery = false
+    private(set) var viewOnly: SlotTicket?
+    var mediaTicket: SlotTicket? { inFlight ?? outputLease ?? viewOnly }
     private var desired: SlotOrdinal?
     private var hasPresentation = false
     private var hasContext = false
@@ -99,6 +104,27 @@
         surfaceOwner = nil
     }
 
+    // Keep the media ticket across a desktop fence. Neither the old
+    // presentation nor the old context can grant output during recovery.
+    func setSecureFocus(_ state: SecureFocusState, for ticket: SlotTicket) {
+        guard ticket == mediaTicket else { return }
+        coveredRecovery = state == .covered
+        guard state != .ordinary || viewOnly != nil else { return }
+        outputLease = nil
+        viewOnly = state == .viewOnly ? ticket : nil
+        inFlight = viewOnly == nil ? ticket : nil
+        self[selected].phase = viewOnly == nil ? .resuming : .active
+        self[selected].preview = .placeholder
+        hasPresentation = false
+        hasContext = false
+    }
+
+    func abandonSecureFocus() {
+        guard coveredRecovery || viewOnly != nil else { return }
+        fence()
+        parkSelected()
+    }
+
     @discardableResult func select(_ ordinal: SlotOrdinal, scene: String) -> SwapEffect? {
         guard scene == surfaceOwner else { return nil }
         if inFlight != nil {
@@ -133,6 +159,8 @@
 
     private func fence() {
         focusEpoch += 1
+        coveredRecovery = false
+        viewOnly = nil
         outputLease = nil
         inFlight = nil
         desired = nil
@@ -155,7 +183,7 @@
     }
 
     private func finishIfReady(_ ticket: SlotTicket) -> SwapEffect? {
-        guard hasPresentation, hasContext, let scene = surfaceOwner else { return nil }
+        guard !coveredRecovery, hasPresentation, hasContext, let scene = surfaceOwner else { return nil }
         inFlight = nil
         self[selected].phase = .active
         if let next = desired, next != selected, self[next].phase == .parked {

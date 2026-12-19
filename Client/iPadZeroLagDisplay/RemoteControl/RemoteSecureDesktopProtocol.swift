@@ -201,13 +201,49 @@ enum SecureSoftwareKeyboard {
 
 }
 
+/// Only the renderer advances the attempt count, under its existing frame lock.
+struct SecurePresentation {
+    enum Event: String {
+        case admitted, offered, ineligible, noDrawable, committed, gpuCompleted, gpuFailed
+        case positiveTime, invalidTime, staleFrame, retiredSurface, inactiveSurface
+        case wrongFocus, wrongGeneration, wrongSequence, expired, ackQueued, ackAdmitted, ackWritten, ackFailed
+    }
+
+    static let timeout: TimeInterval = 5
+    let revision: UInt64
+    let sequence: UInt32
+    let decoder: UInt64
+    let started: TimeInterval
+    private(set) var attempts = 0
+    private var nextAttempt: TimeInterval = 0
+
+    init(revision: UInt64, sequence: UInt32, decoder: UInt64, started: TimeInterval) {
+        self.revision = revision
+        self.sequence = sequence
+        self.decoder = decoder
+        self.started = started
+    }
+
+    mutating func takeAttempt(now: TimeInterval, eligible: Bool) -> Bool {
+        guard eligible, attempts < 3, now >= nextAttempt, now < started + Self.timeout else { return false }
+        attempts += 1
+        nextAttempt = now + 1
+        return true
+    }
+
+    func diagnostic(_ event: Event) -> String {
+        let attempt = attempts > 0 ? " attempt=\(attempts)" : ""
+        return "[REMOTE] secure.presentation revision=\(revision) sequence=\(sequence) decoder=\(decoder) event=\(event.rawValue)\(attempt)"
+    }
+}
+
 /// Connection-scoped publication and input gate, owned by the network queue.
 struct RemoteSecureDesktopState {
     static let preferenceKey = "ScreenCasting.client.remoteSecureDesktop"
     typealias ProtocolMessage = RemoteSecureDesktopProtocol.Message
     typealias Desktop = RemoteSecureDesktopProtocol.Desktop
 
-    enum Change: Equatable { case unchanged, fence, reconnect }
+    enum Change: Equatable { case unchanged, fence, retireAdaptive, reconnect }
     enum VideoAdmission: Equatable { case pass, drop, barrier, invalid }
 
     private(set) var supported = false
@@ -218,15 +254,40 @@ struct RemoteSecureDesktopState {
     private(set) var desktop: Desktop = .standard
     private(set) var sawStandardVideo = false
     private var state: ProtocolMessage?
-    private var revision: UInt64 = 0
+    private(set) var revision: UInt64 = 0
     private var retiredRevision: UInt64 = 0
     private var sourceEpoch: UInt64 = 0
     private var nextIDR: UInt32?
     private var awaitingDecoder: UInt64?
+    private(set) var presentationFailed = false
+
+    enum CoverStatus: Equatable {
+        case hidden, noControl, policy, opening, captureFailed, resuming, retry
+    }
+
+    var coverStatus: CoverStatus {
+        guard covered else { return .hidden }
+        if presentationFailed { return .retry }
+        if desktop == .standard { return .resuming }
+        guard case let .state(current, phase, _, _, reason, _, _, _)? = state,
+              current == desktop, revision > retiredRevision else { return .hidden }
+        switch reason {
+        case .policy: return .policy
+        case .captureFailed: return .captureFailed
+        case .noControl: return control ? .opening : .noControl
+        default: return phase == .preparing || phase == .firstFrame ? .opening : .hidden
+        }
+    }
+
     private var discardPair = false
     private(set) var needsKeyframe = false
     private var pendingAck: ProtocolMessage?
     private var ackAdmitted = false
+
+    private var adaptiveRetired = false
+    var canProbeAdaptive: Bool {
+        !adaptiveRetired && !restrictsFeatures && (!supported || sawStandardVideo)
+    }
 
     var expectsIDR: Bool { nextIDR != nil }
     func awaitsWireIDR(sequence: UInt32) -> Bool { nextIDR == sequence }
@@ -274,7 +335,14 @@ struct RemoteSecureDesktopState {
         self.desktop = desktop
         retiredRevision = revision
         fence()
-        return adaptiveOwner || timedVideo ? .reconnect : .fence
+        return desktopChange(retireAdaptive: adaptiveOwner, timedVideo: timedVideo)
+    }
+
+    private mutating func desktopChange(retireAdaptive: Bool, timedVideo: Bool) -> Change {
+        if timedVideo { return .reconnect }
+        guard retireAdaptive else { return .fence }
+        adaptiveRetired = true
+        return .retireAdaptive
     }
 
     mutating func receive(_ message: ProtocolMessage, adaptiveOwner: Bool, timedVideo: Bool) -> Change {
@@ -294,7 +362,7 @@ struct RemoteSecureDesktopState {
         }
 
         let changedSource = sourceEpoch != 0 && epoch != sourceEpoch
-        let reconnect = timedVideo || (adaptiveOwner && (self.desktop != desktop || changedSource))
+        let retireAdaptive = adaptiveOwner && (self.desktop != desktop || changedSource)
         self.desktop = desktop
         self.revision = revision
         sourceEpoch = desktop == .unavailable && reason == .scopeLost ? 0 : max(sourceEpoch, epoch)
@@ -302,11 +370,12 @@ struct RemoteSecureDesktopState {
         fence()
         nextIDR = phase == .firstFrame ? sequence : nil
         discardPair = desktop == .winlogon && !control
-        return reconnect ? .reconnect : .fence
+        return desktopChange(retireAdaptive: retireAdaptive, timedVideo: timedVideo)
     }
 
     private mutating func fence() {
         covered = true
+        presentationFailed = false
         discardPair = true
         awaitingDecoder = nil
         pendingAck = nil
@@ -339,6 +408,13 @@ struct RemoteSecureDesktopState {
         guard awaitingDecoder == decoder,
               case let .state(_, .firstFrame, _, _, _, _, _, expected)? = state else { return false }
         return sequence == expected
+    }
+
+    mutating func expirePresentation(sequence: UInt32, decoder: UInt64) -> Bool {
+        guard awaitsPresentation(sequence: sequence, decoder: decoder) else { return false }
+        awaitingDecoder = nil
+        presentationFailed = true
+        return true
     }
 
     mutating func presented(sequence: UInt32, decoder: UInt64) -> ProtocolMessage? {

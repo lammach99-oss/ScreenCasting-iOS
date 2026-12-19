@@ -1226,7 +1226,8 @@ struct SessionConnectionPresentation {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            SecureControlToggle(network: owner.networkManager)
+            SecureControlToggle(network: owner.networkManager,
+                                captionColor: Color(ink: SessionInk.secondary), close: owner.close)
             if !owner.session.reconnecting {
                 SessionActionLayout(accessibility: owner.typeSize.isAccessibilitySize) {
                     if owner.networkManager.remoteSecureDesktopCanSas {
@@ -1711,15 +1712,34 @@ struct CaptureAvailabilityNotice: View {
 
 private struct SecureControlToggle: View {
     @ObservedObject var network: NetworkManager
+    @AppStorage(RemoteSecureDesktopState.preferenceKey) private var allowed = false
+    let captionColor: Color
+    let close: () -> Void
 
     var body: some View {
         if network.remoteSecureDesktopSupported {
-            Toggle("Control Windows security screens", isOn: Binding(
-                get: { network.remoteSecureDesktopControl },
-                set: { network.setRemoteSecureControl($0) }))
-                .font(.subheadline)
-                .tint(Color(ink: SessionInk.accent))
-                .frame(minHeight: 44)
+            let disabled = !allowed && !network.remoteSecureDesktopControl
+            let guidance = "In Settings, turn on Allow Windows security screens."
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Control Windows security screens", isOn: Binding(
+                    get: { network.remoteSecureDesktopControl },
+                    set: { enabled in
+                        network.setRemoteSecureControl(enabled)
+                        if enabled && network.remoteSecureDesktopCovered { close() }
+                    }))
+                    .disabled(disabled)
+                    .font(.subheadline)
+                    .tint(Color(ink: SessionInk.accent))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: 44)
+                    .accessibilityHint(disabled ? guidance : "")
+                if disabled {
+                    Text(guidance)
+                        .font(.footnote)
+                        .foregroundStyle(captionColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
     }
 }
@@ -1737,6 +1757,7 @@ struct PhoneSheetActions {
 }
 
 struct PhoneRailLayout {
+    let area: CGRect
     let picture: CGRect
     let rail: CGRect
 
@@ -1744,7 +1765,6 @@ struct PhoneRailLayout {
         let width = max(0, size.width)
         let height = max(0, size.height - keyboardInset)
         let thickness: CGFloat = landscape && collapsed ? 44 : 52
-        let area: CGRect
         if landscape {
             let reserved = min(width, thickness)
             rail = CGRect(x: width - reserved, y: 0, width: reserved, height: height)
@@ -2003,9 +2023,9 @@ enum PhonePanelSection: String, CaseIterable {
                                          keyboardInset: keyboardSpace.bottom, collapsed: collapsed)
             ZStack(alignment: .topLeading) {
                 videoSurface
-                    .overlay { SecureDesktopCover(covered: network.remoteSecureDesktopCovered) }
+                    .accessibilityHidden(network.remoteSecureDesktopCovered)
                     .overlay(alignment: .top) {
-                        if paused {
+                        if paused && !network.remoteSecureDesktopCovered {
                             Label("Control paused by the PC", systemImage: "eye")
                                 .font(.subheadline).padding(6).background(.regularMaterial)
                                 .accessibilityValue("View only").allowsHitTesting(false)
@@ -2014,6 +2034,10 @@ enum PhonePanelSection: String, CaseIterable {
                     .frame(width: layout.picture.width, height: layout.picture.height)
                     .clipped()
                     .position(x: layout.picture.midX, y: layout.picture.midY)
+                SecureDesktopCover(networkManager: network)
+                    .frame(width: layout.area.width, height: layout.area.height)
+                    .clipped()
+                    .position(x: layout.area.midX, y: layout.area.midY)
                 controls(landscape: landscape, length: landscape ? layout.rail.height : layout.rail.width)
                     .frame(width: layout.rail.width, height: layout.rail.height)
                     .background {
@@ -2362,7 +2386,7 @@ enum PhonePanelSection: String, CaseIterable {
             }
         case .actions:
             Section(section.rawValue) {
-                SecureControlToggle(network: network)
+                SecureControlToggle(network: network, captionColor: .primary) { panel = false }
                 if actions.secureAttention {
                     Button("Ctrl+Alt+Del") { network.sendRemoteCommand(.secureAttention) }.disabled(paused)
                 }
@@ -2380,7 +2404,9 @@ enum PhonePanelSection: String, CaseIterable {
                 Section {
                     Label(host.isEmpty ? "Connected PC" : host, systemImage: "desktopcomputer")
                     PhoneConnectionQuality(network: network)
-                    if paused { Text("Control paused by the PC").accessibilityValue("View only") }
+                    if paused && !network.remoteSecureDesktopCovered {
+                        Text("Control paused by the PC").accessibilityValue("View only")
+                    }
                 }
                 ForEach(PhonePanelSection.allCases, id: \.self) { section in
                     panelSection(section)

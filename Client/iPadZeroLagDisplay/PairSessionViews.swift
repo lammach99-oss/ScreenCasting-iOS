@@ -25,7 +25,7 @@ import SwiftUI
                         Text(name)
                         Text(PairPanelModel.label(slot.phase)).font(.caption)
                     }
-                    if focus.model.inFlight != nil { ProgressView() }
+                    if focus.model.inFlight != nil && !focus.model.coveredRecovery { ProgressView() }
                 }.frame(minHeight: 44)
             }
             .accessibilityLabel(PairPanelModel.switchLabel(name))

@@ -28,7 +28,7 @@ enum PairPanelModel {
 
     @MainActor static func tapTarget(_ model: SessionSwitcher, scene: String) -> SlotOrdinal? {
         let other = model.selected.alternate
-        guard model.surfaceOwner == scene, model.inFlight == nil, model[other].phase == .parked else { return nil }
+        guard model.surfaceOwner == scene, model.inFlight == nil || model.coveredRecovery, model[other].phase == .parked else { return nil }
         return other
     }
 

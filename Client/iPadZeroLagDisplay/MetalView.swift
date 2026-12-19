@@ -39,6 +39,39 @@ public struct PresentationSurfaceGeometry: Equatable {
     let safeAreaInsets: UIEdgeInsets
 }
 
+extension Renderer {
+    func bindSecurePresentation(to network: NetworkManager, view: MTKView, focus: FocusBinding? = nil) {
+        network.bindSecureRenderer(self)
+        // Both the MTKView draw pass and the final UIKit check run on main.
+        secureSurfaceEligible = { [weak view] in
+            guard let view, let window = view.window, !view.bounds.isEmpty,
+                  window.windowScene?.activationState == .foregroundActive,
+                  UIApplication.shared.applicationState == .active else { return false }
+            var ancestor: UIView? = view
+            while let current = ancestor {
+                guard !current.isHidden, current.alpha > 0 else { return false }
+                ancestor = current.superview
+            }
+            return true
+        }
+        onSecureFramePresented = { [weak self, weak network] presentation, size in
+            DispatchQueue.main.async {
+                guard let network else { return }
+                guard let self, self.isPresentationSurfaceActive, self.surfaceLifetime.isLive else {
+                    network.recordDiagnosticLine(presentation.diagnostic(.retiredSurface))
+                    return
+                }
+                guard self.secureSurfaceEligible?() == true else {
+                    network.recordDiagnosticLine(presentation.diagnostic(.inactiveSurface))
+                    return
+                }
+                network.recordCapturePresentation(sequence: presentation.sequence, generation: presentation.decoder,
+                                                  sourceSize: size, focus: focus, surface: self.surfaceLifetime)
+            }
+        }
+    }
+}
+
 public struct MetalView: UIViewRepresentable {
     @ObservedObject var networkManager: NetworkManager
     public var onFrameRendered: (() -> Void)?
@@ -78,6 +111,7 @@ public struct MetalView: UIViewRepresentable {
             }
             renderer.beginSession(
                 generation: networkManager.decoder.currentSessionGeneration)
+            renderer.bindSecurePresentation(to: networkManager, view: metalView)
             renderer.onFramePresented = { [weak networkManager] sequence, generation, size in
                 networkManager?.recordCapturePresentation(sequence: sequence, generation: generation, sourceSize: size)
             }
@@ -1255,7 +1289,7 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
         if localZoomEnabled { metalView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1) }
         coordinator.renderer?.setPresentationSurfaceActive(false)
         coordinator.focusBinding = focus
-        let lifetime = focus.map { _ in FocusSurfaceLifetime() }
+        let lifetime = focus.map { _ in renderer.surfaceLifetime }
         coordinator.renderer = renderer
         coordinator.touchView = touchView
         renderer.diagnosticSink = { [weak networkManager] line in
@@ -1279,6 +1313,7 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
                 }
             }
         }
+        renderer.bindSecurePresentation(to: networkManager, view: metalView, focus: focus)
         renderer.onFramePresented = { [weak networkManager] sequence, generation, size in
             guard lifetime?.isLive != false else { return }
             networkManager?.recordCapturePresentation(sequence: sequence, generation: generation, sourceSize: size, focus: focus)
