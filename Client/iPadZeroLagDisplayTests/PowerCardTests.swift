@@ -330,7 +330,7 @@ final class PowerCardTests: XCTestCase {
         XCTAssertTrue(serviceReplies.isEmpty, "every probe slot is busy")
         addressReplies[0](nil)
         XCTAssertEqual(serviceReplies.count, 1, "verification takes the first free slot")
-        serviceReplies[0](pin)
+        try XCTUnwrap(serviceReplies.first)(pin)
         XCTAssertEqual(model.state, .online(justWoke: true))
         model.cancel()
         await task.value
