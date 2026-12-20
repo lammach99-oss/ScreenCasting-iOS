@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import Foundation
 import os
@@ -1550,6 +1551,12 @@ struct DashboardPCDisplay: Equatable {
                 )
         }
 
+        private var wakeCandidates: [RemoteHostAddress] {
+            RemoteWakeTarget.relayCandidates(history: owner.recentRemoteHosts, paired: owner.pairedVPNHosts,
+                                             resume: savedTarget?.host,
+                                             discovered: owner.discoveryManager.remoteSightings.map { $0.address.host })
+        }
+
         private var currentCards: [PhonePCCard] {
             let mode = owner.dashboardTab
             let directory = TrustedHostFingerprintStore()
@@ -1605,9 +1612,9 @@ struct DashboardPCDisplay: Equatable {
             ))
             .modifier(PresenceTracking(
                 monitor: remotePresence,
-                hosts: remoteTrackedHosts,
-                enabled: owner.focus == nil && owner.dashboardTab == .remoteControl && !owner.isConnectBusy,
-                sightings: owner.discoveryManager.remoteRows.compactMap { RemoteHostAddress.parse($0.target.host) }
+                hosts: owner.dashboardTab == .remoteControl ? remoteTrackedHosts + wakeCandidates : wakeCandidates,
+                enabled: owner.focus == nil && !owner.isConnectBusy,
+                sightings: owner.discoveryManager.remoteSightings
             ))
             .modifier(PadDashboardOverlays(
                 owner: owner,
@@ -1644,7 +1651,8 @@ struct DashboardPCDisplay: Equatable {
                     discoveryStatus: owner.discoveryManager.status,
                     presence: activePresence,
                     canChooseHost: !owner.isConnectBusy,
-                    wakeCandidates: owner.dashboardTab == .remoteControl ? remoteTrackedHosts : [],
+                    wakeCandidates: wakeCandidates,
+                    relayPresence: remotePresence,
                     onConnect: { owner.connectPadCard($0, explicitLive: $1) },
                     onRename: { owner.beginRename(pin: $0.pin, currentTitle: $0.title) },
                     onShowInfo: { owner.padInfoCard = $0 },
@@ -1954,6 +1962,7 @@ struct DashboardPCDisplay: Equatable {
     @ObservedObject var presence: HostPresenceMonitor
     let canChooseHost: Bool
     let wakeCandidates: [RemoteHostAddress]
+    let relayPresence: HostPresenceMonitor
     let onConnect: (PhonePCCard, Bool) -> Void
     let onRename: (PhonePCCard) -> Void
     let onShowInfo: (PhonePCCard) -> Void
@@ -1974,12 +1983,13 @@ struct DashboardPCDisplay: Equatable {
                     onRetryDiscovery: onRetryDiscovery
                 )
             } else {
-                ForEach(cards) { card in
+                ForEach(cards, id: \.wakeViewID) { card in
                     PhonePCCardView(
                         card: card,
                         presence: presence,
                         canChooseHost: canChooseHost,
                         wakeCandidates: wakeCandidates,
+                        relayPresence: relayPresence,
                         onConnect: { onConnect(card, $0) },
                         onRename: { onRename(card) },
                         onShowInfo: { onShowInfo(card) },
@@ -2406,6 +2416,11 @@ struct SecureDesktopCover: View {
         return nil
     }
 
+    private var wakeCandidates: [RemoteHostAddress] {
+        RemoteWakeTarget.relayCandidates(history: history, paired: [], resume: resumeHost,
+                                         discovered: discovery.remoteSightings.map { $0.address.host })
+    }
+
     private var connectScreen: some View {
         TabView(selection: $selectedTab) {
             tabContent(for: .lan)
@@ -2422,9 +2437,9 @@ struct SecureDesktopCover: View {
         }
         .modifier(PresenceTracking(
             monitor: presence,
-            hosts: history.compactMap(\.presenceAddress) + [resumeHost.flatMap(RemoteHostAddress.parse)].compactMap { $0 },
+            hosts: history.compactMap(\.presenceAddress) + [resumeHost.flatMap(RemoteHostAddress.parse)].compactMap { $0 } + wakeCandidates,
             enabled: canChooseHost,
-            sightings: discovery.remoteRows.compactMap { RemoteHostAddress.parse($0.target.host) }
+            sightings: discovery.remoteSightings
         ))
         .modifier(PhonePCRenameAlert(pin: $renamePin, draft: $renameDraft, canChooseHost: { canChooseHost }) {
             customNames = PhonePCNameStore().all
@@ -2477,7 +2492,7 @@ struct SecureDesktopCover: View {
                 network: network,
                 shownName: shownName,
                 canChooseHost: canChooseHost,
-                wakeCandidates: model.recentHosts.compactMap(\.presenceAddress),
+                wakeCandidates: wakeCandidates,
                 onConnect: { connect($0, model: model, explicitLive: $1) },
                 onRename: { beginRename(pin: $0.pin, title: $0.title) },
                 onShowInfo: { infoCard = $0 },
@@ -2572,12 +2587,13 @@ struct SecureDesktopCover: View {
                             )
                         } else {
                             VStack(spacing: 12) {
-                                ForEach(cards) { card in
+                                ForEach(cards, id: \.wakeViewID) { card in
                                     PhonePCCardView(
                                         card: card,
                                         presence: presence,
                                         canChooseHost: canChooseHost,
                                         wakeCandidates: wakeCandidates,
+                                        relayPresence: presence,
                                         onConnect: { onConnect(card, $0) },
                                         onRename: { onRename(card) },
                                         onShowInfo: { onShowInfo(card) },
@@ -2827,15 +2843,19 @@ private extension View {
     @ObservedObject var presence: HostPresenceMonitor
     let canChooseHost: Bool
     let wakeCandidates: [RemoteHostAddress]
+    let relayPresence: HostPresenceMonitor
     let onConnect: (Bool) -> Void
     let onRename: () -> Void
     let onShowInfo: () -> Void
     let onForget: () -> Void
 
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var checkingSeconds: TimeInterval = 0
-    @State private var wakeStatus = ""
-    @State private var wakeTask: Task<Void, Never>?
+    @StateObject private var power = PowerCardModel()
+    @State private var wakePort: UInt16?
+    @State private var editingWake = false
 
     private var hostState: HostPresence { card.presence(in: presence.states) }
 
@@ -2848,16 +2868,11 @@ private extension View {
         PhoneStatusBadge(hostState, checkingSeconds: checkingSeconds, probing: isActivelyProbing)
     }
 
-    private var wakeTarget: (address: RemoteHostAddress, target: RemoteWakeTarget)? {
-        guard card.mode == .remoteControl,
-              hostState == .offline,
-              let address = RemoteHostAddress.parse(card.host),
-              let target = RemoteWakeTarget(address) else { return nil }
-        return (address, target)
+    private var wake: WakeCardOptions {
+        WakeCardOptions(pin: card.pin, presence: hostState, port: wakePort)
     }
 
     var body: some View {
-        let wake = wakeTarget
         VStack(alignment: .leading, spacing: 10) {
             if typeSize >= .xLarge {
                 VStack(alignment: .leading, spacing: 12) {
@@ -2865,7 +2880,7 @@ private extension View {
                     HStack(spacing: 8) {
                         connectButton
                         Spacer(minLength: 8)
-                        moreMenu(wake: wake)
+                        moreMenu
                     }
                 }
             } else {
@@ -2873,20 +2888,11 @@ private extension View {
                     headerInfo
                     HStack(spacing: 2) {
                         connectButton
-                        moreMenu(wake: wake)
+                        moreMenu
                     }
                 }
             }
-            if !wakeStatus.isEmpty {
-                HStack(spacing: 6) {
-                    if wakeTask != nil { ProgressView().controlSize(.mini) }
-                    Text(wakeStatus)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
+            wakeDetails
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -2894,15 +2900,201 @@ private extension View {
             Color(uiColor: .secondarySystemGroupedBackground),
             in: RoundedRectangle(cornerRadius: 16, style: .continuous)
         )
-        .contextMenu { cardMenuItems(wake: wake) }
+        .contextMenu { cardMenuItems }
         .task(id: hostState) {
             checkingSeconds = 0
-            if hostState == .online { wakeTask?.cancel(); wakeTask = nil; wakeStatus = "" }
+            power.update(PhonePresence(hostState, checkingSeconds: 0), fresh: false)
             guard hostState == .checking else { return }
             do { try await Task.sleep(nanoseconds: UInt64(PhonePresence.timeout * 1_000_000_000)) } catch { return }
             checkingSeconds = PhonePresence.timeout
         }
-        .onDisappear { wakeTask?.cancel(); wakeTask = nil; wakeStatus = "" }
+        .onChange(of: card.presenceAddresses) { _, addresses in
+            power.updateWakeAliases(addresses, monitor: presence)
+        }
+        .onChange(of: card.discoveredCastingHost?.endpoint) { _, endpoint in
+            power.updateWakeService(endpoint, monitor: presence)
+        }
+        .onChange(of: card.pin, initial: true) { _, pin in
+            power.cancel()
+            editingWake = false
+            wakePort = pin.flatMap { RemoteWakeStore().internet(for: $0)?.port }
+        }
+        .onChange(of: power.state) { previous, state in
+            if state.shouldAnnounce(after: previous) {
+                let message = power.failureHint.map { "\(power.status). \($0)" } ?? power.status
+                UIAccessibility.post(notification: .announcement, argument: "\(card.title), \(message)")
+            }
+            if state == .failed(reason: .noRoute), wakePort == nil { editingWake = true }
+        }
+        .onChange(of: canChooseHost) { _, enabled in
+            if !enabled { power.cancel(); editingWake = false }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: RemoteWakeStore.changed).receive(on: DispatchQueue.main)) { note in
+            guard let pin = card.pin, note.object as? String == pin else { return }
+            wakePort = RemoteWakeStore().internet(for: pin)?.port
+            if case .failed = power.state { power.cancel() }
+        }
+        .sheet(isPresented: $editingWake) {
+            if let pin = card.pin {
+                InternetWakeSheet(name: card.title, fingerprint: pin,
+                                  isCurrent: { isCurrent(pin) }, onWake: { startWake(pin) })
+                    .modifier(PhonePrivacyCover())
+                    .id(pin)
+            }
+        }
+        .onDisappear { power.cancel() }
+    }
+
+    private var wakeWarningColor: Color {
+        if colorScheme == .dark {
+            return contrast == .increased ? Color(red: 1.0, green: 0.72, blue: 0.28) : .orange
+        }
+        return contrast == .increased
+            ? Color(red: 0.50, green: 0.23, blue: 0.0)
+            : Color(red: 0.66, green: 0.33, blue: 0.0)
+    }
+
+    @ViewBuilder private var wakeDetails: some View {
+        let showsStatus = power.busy || power.failureHint != nil || power.state == .online(justWoke: true)
+        let showsHint = wake.hint != nil && (wake.showsSettings || card.isSaved)
+        if showsStatus || showsHint {
+            VStack(alignment: .leading, spacing: 6) {
+                Divider()
+                if power.busy {
+                    wakeBusyRow
+                } else if let failure = power.failureHint {
+                    wakeFailureRow(failure)
+                } else if power.state == .online(justWoke: true) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(.green)
+                            .accessibilityHidden(true)
+                        Text(power.status)
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.top, 2)
+                    .accessibilityElement(children: .combine)
+                }
+                if let hint = wake.hint {
+                    wakeHintRow(hint)
+                }
+            }
+        }
+    }
+
+    private var wakeBusyStatus: some View {
+        HStack(alignment: .center, spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+            Text(power.status)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
+        }
+    }
+
+    private var wakeCancelButton: some View {
+        Button { power.cancel() } label: {
+            Text("Cancel")
+                .font(.subheadline.weight(.medium))
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel("Cancel wake for \(card.title)")
+    }
+
+    @ViewBuilder private var wakeBusyRow: some View {
+        if typeSize >= .xLarge {
+            VStack(alignment: .leading, spacing: 2) {
+                wakeBusyStatus
+                    .padding(.top, 2)
+                wakeCancelButton
+            }
+        } else {
+            HStack(alignment: .center, spacing: 8) {
+                wakeBusyStatus
+                Spacer(minLength: 8)
+                wakeCancelButton
+            }
+        }
+    }
+
+    private func wakeFailureRow(_ message: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.footnote)
+                .foregroundStyle(wakeWarningColor)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(wakeWarningColor)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            Color.orange.opacity(contrast == .increased ? 0.18 : 0.12),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(
+                    wakeWarningColor.opacity(contrast == .increased ? 0.5 : 0),
+                    lineWidth: 1
+                )
+        )
+        .padding(.top, 2)
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder private func wakeHintRow(_ hint: String) -> some View {
+        if wake.showsSettings {
+            Button { editingWake = true } label: {
+                if wakePort == nil {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "info.circle")
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                        Text(hint)
+                            .foregroundStyle(canChooseHost ? Color.accentColor : Color.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .multilineTextAlignment(.leading)
+                    }
+                    .font(.caption.weight(.medium))
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+                } else {
+                    Text(hint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+            }
+            .buttonStyle(.borderless)
+            .disabled(!canChooseHost)
+        } else if card.isSaved {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(systemName: "info.circle")
+                    .accessibilityHidden(true)
+                Text(hint)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.top, 2)
+            .accessibilityElement(children: .combine)
+        }
     }
 
     private var headerInfo: some View {
@@ -2954,9 +3146,9 @@ private extension View {
         .accessibilityLabel(card.actionAccessibilityLabel(status: statusBadge))
     }
 
-    private func moreMenu(wake: (address: RemoteHostAddress, target: RemoteWakeTarget)?) -> some View {
+    private var moreMenu: some View {
         Menu {
-            cardMenuItems(wake: wake)
+            cardMenuItems
         } label: {
             Image(systemName: "ellipsis.circle")
                 .font(.title3)
@@ -2969,7 +3161,7 @@ private extension View {
         .accessibilityLabel("More actions for \(card.title)")
     }
 
-    @ViewBuilder private func cardMenuItems(wake: (address: RemoteHostAddress, target: RemoteWakeTarget)?) -> some View {
+    @ViewBuilder private var cardMenuItems: some View {
         if card.usesResume && card.seen {
             Button("Connect via discovery") { onConnect(true) }
                 .disabled(!canChooseHost)
@@ -2983,13 +3175,20 @@ private extension View {
         Button(action: onShowInfo) {
             Label("PC info", systemImage: "info.circle")
         }
-        if let wake {
-            Button {
-                startWake(address: wake.address, target: wake.target)
-            } label: {
-                Label("Wake PC", systemImage: "power")
+        Divider()
+        if wake.showsSettings, let pin = card.pin {
+            if wake.showsWake {
+                Button { startWake(pin) } label: {
+                    Label("Wake PC", systemImage: "power")
+                }
+                .disabled(!canChooseHost || power.busy)
             }
-            .disabled(!canChooseHost || wakeTask != nil)
+            Button { editingWake = true } label: {
+                Label("Wake settings...", systemImage: "slider.horizontal.3")
+            }
+            .disabled(!canChooseHost)
+        } else {
+            Text(WakeCardOptions.pairingHint)
         }
         if card.canForget {
             Divider()
@@ -3000,38 +3199,20 @@ private extension View {
         }
     }
 
-    private func startWake(address: RemoteHostAddress, target: RemoteWakeTarget) {
-        let relays = wakeCandidates.filter { $0 != address }.compactMap { candidate -> RemoteWakeTarget? in
-            guard presence.states[candidate] == .online else { return nil }
-            return RemoteWakeTarget(candidate)
+    private func isCurrent(_ pin: String) -> Bool {
+        guard canChooseHost, card.pin == pin, !pin.isEmpty else { return false }
+        if let address = RemoteHostAddress.parse(card.host) {
+            return RemoteWakeTarget.matches(pin, address: address, port: card.mode.port)
         }
-        guard let index = RemoteWakeInfo.relayIndex(
-            for: target.info,
-            excluding: target.credential.fingerprint,
-            candidates: relays.map { ($0.credential.fingerprint, true, $0.info) }
-        ) else {
-            wakeStatus = RemoteWakeResult.notSameLan.message(card.title)
-            return
-        }
+        guard let endpoint = card.savedPeer?.endpoint ?? card.discoveredCastingHost?.endpoint else { return false }
+        return TrustedHostFingerprintStore().load(endpoint: endpoint) == pin
+    }
 
-        wakeStatus = RemoteWakeResult.sent.message(card.title)
-        wakeTask = Task {
-            defer { if !Task.isCancelled { wakeTask = nil } }
-            let result = await RemoteWakeClient.request(target.info, via: relays[index])
-            guard !Task.isCancelled else { return }
-            guard result == .sent else { wakeStatus = result.message(card.title); return }
-            let deadline = ProcessInfo.processInfo.systemUptime + 60
-            while !Task.isCancelled {
-                if presence.states[address] == .online { wakeStatus = ""; return }
-                let remaining = deadline - ProcessInfo.processInfo.systemUptime
-                if remaining <= 0 {
-                    wakeStatus = "\(card.title) didn't wake up. Wi-Fi PCs usually wake only from Sleep, not from Shut down or Hibernate."
-                    return
-                }
-                presence.probeNow(address)
-                do { try await Task.sleep(nanoseconds: UInt64(min(remaining, 2) * 1_000_000_000)) } catch { return }
-            }
-        }
+    private func startWake(_ pin: String) {
+        guard isCurrent(pin) else { return }
+        power.wake(pin: pin, aliases: card.presenceAddresses, port: card.mode.port,
+                   candidates: wakeCandidates, monitor: presence, relayPresence: relayPresence)
+        if power.state == .failed(reason: .noMac) { editingWake = true }
     }
 }
 

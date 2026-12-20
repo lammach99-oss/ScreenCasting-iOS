@@ -207,7 +207,6 @@ struct SessionConnectionPresentation {
     var pairFocus: FocusCoordinator? = nil
     var pairScene: String = ""
     @State private var addingSecondPC = false
-    @State private var restartTicket: SlotTicket?
     @State private var moreInputExpanded = false
     @State private var inputBarVisible = false
     @State private var specialKeysRequest = 0
@@ -221,7 +220,6 @@ struct SessionConnectionPresentation {
     @State private var failedSelection = false
     @State private var controlPermissionAsked = false
     @State private var lastInteraction = Date()
-    @State private var confirmRestart = false
     @State private var dragOffset: CGFloat = 0
     @State private var disconnectArming = DisconnectArming()
     @State private var disconnectTick = 0
@@ -1209,6 +1207,27 @@ struct SessionConnectionPresentation {
 
     @MainActor private struct RemoteActionsSection: View {
         let owner: SessionPanelOverlay
+        private var network: NetworkManager { owner.networkManager }
+        private var focus: FocusCoordinator? { owner.pairFocus }
+        private struct Request {
+            let command: RemoteHostCommand
+            let fingerprint: String?
+            let generation: UInt64
+            let ticket: SlotTicket?
+        }
+        @State private var pending: Request?
+
+        private var canControl: Bool {
+            guard let focus else { return true }
+            guard focus.model.surfaceOwner == owner.pairScene, let lease = focus.outputLease else { return false }
+            return focus.manager(lease.ordinal) === network && focus.ownsOutput(lease)
+        }
+
+        private func request(_ command: RemoteHostCommand) {
+            pending = Request(command: command, fingerprint: network.hostFingerprint,
+                              generation: network.remoteKeyboardGeneration, ticket: focus?.outputLease)
+        }
+
         var body: some View {
             RemoteVideoPicker(network: owner.networkManager)
             RemoteClipboardSection(manager: owner.networkManager, pasteboard: owner.networkManager.remoteClipboardPasteboard)
@@ -1240,21 +1259,30 @@ struct SessionConnectionPresentation {
                         owner.lastInteraction = Date()
                         owner.networkManager.sendRemoteCommand(.lock)
                     }
-                    owner.actionButton("Restart PC", icon: "arrow.clockwise") {
-                        owner.restartTicket = owner.pairFocus?.outputLease
-                        owner.confirmRestart = true
+                    owner.actionButton("Restart PC", icon: "arrow.clockwise") { request(.restart) }
+                        .disabled(!canControl)
+                    if PowerCardModel.showShutdown(live: network.connectionState == .streaming && network.isRemoteControlSession,
+                                                   features: network.remoteInputFeatures) {
+                        owner.actionButton("Shut down PC", icon: "power") { request(.shutdown) }
+                            .disabled(!canControl)
                     }
                 }
-                .confirmationDialog("Restart the PC?", isPresented: owner.$confirmRestart, titleVisibility: .visible) {
-                    Button("Restart", role: .destructive) {
-                        if let focus = owner.pairFocus {
-                            guard focus.model.surfaceOwner == owner.pairScene, let ticket = owner.restartTicket else { return }
-                            focus.performInput(ticket) { $0.sendRemoteCommand(.restart, confirmed: true) }
-                        } else { owner.networkManager.sendRemoteCommand(.restart, confirmed: true) }
+                .modifier(ShutdownFailureAlert(network: network))
+                .confirmationDialog(pending?.command == .shutdown ? "Shut down the PC?" : "Restart the PC?",
+                                    isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
+                                    titleVisibility: .visible, presenting: pending) { request in
+                    Button(request.command == .shutdown ? "Shut down" : "Restart", role: .destructive) {
+                        guard network.hostFingerprint == request.fingerprint,
+                              network.remoteKeyboardGeneration == request.generation, canControl else { return }
+                        if let focus {
+                            guard let ticket = request.ticket, focus.manager(ticket.ordinal) === network else { return }
+                            focus.performInput(ticket) { $0.sendRemoteCommand(request.command, confirmed: true) }
+                        } else { network.sendRemoteCommand(request.command, confirmed: true) }
                     }
                     Button("Cancel", role: .cancel) {}
-                } message: {
-                    Text("Unsaved work on the PC may ask to be saved. The iPad reconnects when the PC is back.")
+                } message: { request in
+                    if request.command == .shutdown { Text(RemoteHostCommand.shutdownWarning) }
+                    else { Text("Unsaved work on the PC may ask to be saved. The iPad reconnects when the PC is back.") }
                 }
             }
         }
@@ -1710,6 +1738,20 @@ struct CaptureAvailabilityNotice: View {
 }
 
 
+private struct ShutdownFailureAlert: ViewModifier {
+    @ObservedObject var network: NetworkManager
+
+    func body(content: Content) -> some View {
+        content.alert("Shut down", isPresented: Binding(
+            get: { network.shutdownFailure != nil },
+            set: { if !$0 { network.shutdownFailure = nil } })) {
+                Button("OK") { network.shutdownFailure = nil }
+            } message: {
+                Text(network.shutdownFailure ?? "")
+            }
+    }
+}
+
 private struct SecureControlToggle: View {
     @ObservedObject var network: NetworkManager
     @AppStorage(RemoteSecureDesktopState.preferenceKey) private var allowed = false
@@ -1971,8 +2013,9 @@ enum PhonePanelSection: String, CaseIterable {
     private enum PanelAction { case keyboard, rightClick, middleClick }
     @State private var keyboardSpace = SessionKeyboardSpace()
     @State private var command: PCAction?
+    @State private var shutdownGeneration: UInt64?
 
-    private enum PCAction: String { case lock = "Lock PC", restart = "Restart PC", disconnect = "Disconnect" }
+    private enum PCAction: String { case lock = "Lock PC", restart = "Restart PC", shutdown = "Shut down PC", disconnect = "Disconnect" }
 
     private var configuration: RemoteSessionInputConfiguration {
         .init(remote: network.isRemoteControlSession, connected: network.connectionState == .streaming,
@@ -2392,6 +2435,13 @@ enum PhonePanelSection: String, CaseIterable {
                 }
                 Button("Lock PC") { command = .lock }.disabled(paused)
                 Button("Restart PC") { command = .restart }.disabled(paused)
+                if PowerCardModel.showShutdown(live: network.connectionState == .streaming && network.isRemoteControlSession,
+                                               features: network.remoteInputFeatures) {
+                    Button("Shut down PC") {
+                        shutdownGeneration = network.remoteKeyboardGeneration
+                        command = .shutdown
+                    }.disabled(paused)
+                }
                 NavigationLink("Settings") { SettingsView(networkManager: network) }
                 Button("Disconnect", role: .destructive) { command = .disconnect }
             }
@@ -2416,18 +2466,24 @@ enum PhonePanelSection: String, CaseIterable {
             .navigationTitle("Session")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { panel = false } }
-            .confirmationDialog(command?.rawValue ?? "", isPresented: Binding(
+            .modifier(ShutdownFailureAlert(network: network))
+            .confirmationDialog(command == .shutdown ? "Shut down the PC?" : (command?.rawValue ?? ""), isPresented: Binding(
                 get: { command != nil }, set: { if !$0 { command = nil } }), titleVisibility: .visible,
                 presenting: command) { action in
-                    Button(action.rawValue, role: .destructive) {
+                    Button(action == .shutdown ? "Shut down" : action.rawValue, role: .destructive) {
                         guard foreground, !paused || action == .disconnect else { return }
                         switch action {
                         case .lock: network.sendRemoteCommand(.lock)
+                        case .shutdown:
+                            guard network.remoteKeyboardGeneration == shutdownGeneration else { return }
+                            network.sendRemoteCommand(.shutdown, confirmed: true)
                         case .restart: network.sendRemoteCommand(.restart, confirmed: true)
                         case .disconnect: network.stop()
                         }
                     }
                     Button("Cancel", role: .cancel) {}
+                } message: { action in
+                    if action == .shutdown { Text(RemoteHostCommand.shutdownWarning) }
                 }
         }
     }

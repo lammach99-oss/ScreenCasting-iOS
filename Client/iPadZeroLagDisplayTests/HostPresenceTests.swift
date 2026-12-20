@@ -22,8 +22,9 @@ final class HostPresenceTests: XCTestCase {
         let fake = Fake()
         let casting = HostPresenceMonitor(port: 27015, prober: fake.probe)
         let remote = HostPresenceMonitor(prober: fake.probe)
+        casting.track([host, host]) // Recent and the casting directory share one probe.
+        remote.track([host])
         for monitor in [casting, remote] {
-            monitor.track([host])
             monitor.start()
             monitor.stop()
         }
@@ -129,10 +130,10 @@ final class HostPresenceTests: XCTestCase {
         defer { monitor.stop() }
         fake.replies[0](false)
         XCTAssertEqual(monitor.states[hosts[0]], .checking)
-        // A list change cancels the pending quick retry and probes again at once;
-        // that early failure must count as the first miss, not the second.
+        // Adding a different host preserves the scheduled quick retry.
         monitor.track(hosts)
-        XCTAssertEqual(fake.calls, [hosts[0], hosts[0], hosts[1]])
+        monitor.tick()
+        XCTAssertEqual(fake.calls, hosts)
         fake.replies[1](false)
         XCTAssertEqual(monitor.states[hosts[0]], .checking)
     }
@@ -149,15 +150,16 @@ final class HostPresenceTests: XCTestCase {
         fake.replies[0](true)
         XCTAssertEqual(fake.calls.last, hosts[5])
         monitor.track([hosts[2]])
+        XCTAssertEqual(fake.cancellations, 3)
+        XCTAssertEqual(fake.calls.count, 5)
+        fake.replies[2](true)
+        XCTAssertNil(monitor.states[hosts[3]])
+        monitor.stop()
         XCTAssertEqual(fake.cancellations, 4)
+        monitor.start()
         fake.replies[1](true)
         XCTAssertEqual(monitor.states[hosts[2]], .checking)
-        monitor.stop()
-        XCTAssertEqual(fake.cancellations, 5)
-        monitor.start()
         fake.replies[5](true)
-        XCTAssertEqual(monitor.states[hosts[2]], .checking)
-        fake.replies[6](true)
         XCTAssertEqual(monitor.states[hosts[2]], .online)
         monitor.stop()
     }

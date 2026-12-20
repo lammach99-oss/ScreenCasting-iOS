@@ -924,6 +924,66 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         await drain(pad)
     }
 
+    @MainActor func testBrowserReadyReplayCannotCompleteWakeWithoutNewResolution() async throws {
+        let browser = PhoneBrowser()
+        var resolutions = 0
+        let host = try XCTUnwrap(RemoteHostAddress.parse("pc.example.net"))
+        let discovery = DiscoveryManager(capabilities: .init(family: .phone), browserForType: { _ in browser },
+                                        resolveService: { _, _, _, reply in
+            resolutions += 1
+            reply(.init(host: host.host, port: 27020, addresses: []))
+            return {}
+        })
+        let endpoint = NWEndpoint.service(name: "PC", type: "_sc-remote._tcp", domain: "local.", interface: nil)
+        discovery.startBrowsing()
+        defer { discovery.stopBrowsing() }
+        browser.changeState?(.ready)
+        browser.publish([endpoint])
+        try await awaitFixtureCondition("first resolution") { discovery.remoteSightings.count == 1 }
+        let original = discovery.remoteSightings
+        browser.changeState?(.waiting(.posix(.ENETDOWN)))
+        try await awaitFixtureCondition("waiting clears resolved rows") { discovery.status == .failed }
+        XCTAssertTrue(discovery.remoteRows.isEmpty)
+
+        var probes = 0
+        var cancellations = 0
+        var verified: (@MainActor (String?) -> Void)?
+        let pin = UUID().uuidString
+        let monitor = HostPresenceMonitor(prober: { _, _, _ in
+            probes += 1
+            return { cancellations += 1 }
+        }, pinnedProber: { _, _, reply in
+            verified = reply
+            probes += 1
+            return { cancellations += 1 }
+        })
+        monitor.track([host])
+        monitor.start()
+        let model = PowerCardModel()
+        defer { model.cancel(); monitor.stop() }
+        let task = model.start(pin: pin, hasMAC: true, relay: { _ in .sent },
+                               internet: nil, followUp: (monitor, [host], { $0 == host }))
+        try await awaitFixtureCondition("post-delivery probe") { probes == 2 }
+        browser.changeState?(.ready)
+        try await awaitFixtureCondition("ready without a fresh result") { discovery.status == .empty }
+        XCTAssertTrue(discovery.remoteSightings.isEmpty)
+        XCTAssertEqual(resolutions, 1)
+        // A delayed view update can still deliver the pre-wake snapshot.
+        monitor.applySightings(original, replacing: [])
+        XCTAssertEqual(cancellations, 1)
+        XCTAssertEqual(model.status, "Waiting for PC")
+
+        browser.publish([endpoint])
+        try await awaitFixtureCondition("new resolution") { discovery.remoteSightings.count == 1 }
+        XCTAssertEqual(resolutions, 2)
+        monitor.applySightings(discovery.remoteSightings, replacing: original)
+        XCTAssertTrue(model.busy)
+        verified?(pin)
+        XCTAssertEqual(model.state, .online(justWoke: true))
+        model.cancel()
+        await task.value
+    }
+
     @MainActor func testPhoneDiscoveryAdmitsOnlyLiveRemoteResults() async throws {
         let browser = PhoneBrowser()
         var completions: [String: (RemoteServiceRecord?) -> Void] = [:]

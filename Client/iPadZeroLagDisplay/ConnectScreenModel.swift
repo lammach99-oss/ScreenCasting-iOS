@@ -1311,9 +1311,13 @@ struct PhonePCCard: Identifiable {
         actionAccessibilityLabel(status: status)
     }
 
+    var presenceAddresses: [RemoteHostAddress] {
+        (mergedHosts.isEmpty ? [host] : mergedHosts).compactMap(RemoteHostAddress.parse)
+    }
+
     func presence(in states: [RemoteHostAddress: HostPresence]) -> HostPresence {
         if seen { return .online }
-        let addresses = (mergedHosts.isEmpty ? [host] : mergedHosts).compactMap(RemoteHostAddress.parse)
+        let addresses = presenceAddresses
         if addresses.isEmpty { return .offline }
         if addresses.contains(where: { states[$0] == .online }) { return .online }
         return addresses.allSatisfy { states[$0] == .offline } ? .offline : .checking

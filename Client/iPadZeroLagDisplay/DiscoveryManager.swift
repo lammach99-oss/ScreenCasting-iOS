@@ -336,6 +336,7 @@ public class DiscoveryManager: ObservableObject {
     struct RemoteRow: Identifiable {
         let displayName: String
         let target: RemoteIntent.Target
+        var resolvedAt: DispatchTime = .now()
         // Admission fixes the port for every destination.
         var id: String { "\(target.host)@\(target.discoveryLink?.index ?? 0)" }
         var intent: RemoteIntent { .discovered(serviceType: RemoteSessionPolicy.remoteServiceType, resolved: target) }
@@ -343,6 +344,18 @@ public class DiscoveryManager: ObservableObject {
     @Published private(set) var isBrowsing = false
     @Published private(set) var status: Status = .browsing
     @Published private(set) var remoteRows: [RemoteRow] = []
+    struct RemoteSighting: Equatable {
+        let address: RemoteHostAddress
+        let resolvedAt: DispatchTime
+    }
+
+    var remoteSightings: [RemoteSighting] {
+        guard status == .browsing else { return [] }
+        return remoteRows.compactMap { row in
+            RemoteHostAddress.parse(row.target.host).map { RemoteSighting(address: $0, resolvedAt: row.resolvedAt) }
+        }
+    }
+
     var discoveredRemoteIntents: [RemoteIntent] {
         status == .browsing ? remoteRows.map(\.intent) : []
     }
@@ -467,6 +480,8 @@ public class DiscoveryManager: ObservableObject {
             let key = advertisement.key
             let id = UUID()
             let cancel = resolveService(name, domain, key.interfaceIndex) { [weak self] record in
+                // Timestamp the result before dispatch. Browser recovery can republish this same row.
+                let resolvedAt = DispatchTime.now()
                 DispatchQueue.main.async {
                     guard let self, self.browseGeneration == generation, self.resolutions[key]?.id == id else { return }
                     self.resolutions[key]?.cancel()
@@ -475,7 +490,8 @@ public class DiscoveryManager: ObservableObject {
                     if let record, var target = record.admittedTarget(type: type, capabilities: self.capabilities,
                                                                       interfaceIndex: key.interfaceIndex) {
                         target.discoveryLink = RemoteDiscoveryLink(advertisement)
-                        self.resolved[key] = .init(displayName: record.displayName(instance: name), target: target)
+                        self.resolved[key] = .init(displayName: record.displayName(instance: name),
+                                                   target: target, resolvedAt: resolvedAt)
                     } else if attempt < 3 {
                         let timer = DispatchSource.makeTimerSource(queue: .main)
                         timer.schedule(deadline: .now() + .seconds(1 << (attempt - 1)))

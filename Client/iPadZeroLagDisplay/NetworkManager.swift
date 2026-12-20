@@ -859,6 +859,8 @@ public class NetworkManager: ObservableObject {
     private var remoteMonitorAdmission: (requestId: UInt64, inputRevision: UInt64, controlRevision: UInt64)?
     private let remoteMonitorPublicationClock = ConnectionGenerationClock()
     @Published public private(set) var remoteMonitorState = RemoteMonitorState()
+    @Published var shutdownFailure: String?
+    private var shutdownFailureGeneration: UInt64?
     @Published public private(set) var remoteInputFeatures: UInt64 = 0
     @Published public private(set) var remoteInputReady = false
     @Published public private(set) var remoteInputContext: RemoteInputContextCommand?
@@ -1510,6 +1512,7 @@ public class NetworkManager: ObservableObject {
                 }
             }
         }
+        for pin in trustedHostCleanup.keys { RemoteWakeAttempts.shared.beginCleanup(pin) }
         if let pcConfirmed = trustedHostCleanup.values.first {
             trustedHostForgetOutcome = .cleanupIncomplete(pcConfirmed: pcConfirmed)
         }
@@ -2333,14 +2336,15 @@ public class NetworkManager: ObservableObject {
         }
     }
 
-    /// Ctrl+Alt+Del, Lock or Restart on the PC (remote control sessions only). Restart must be confirmed by the user first.
+    /// Remote control only. Recheck the negotiated capability on the active transport before sending.
     public func sendRemoteCommand(_ command: RemoteHostCommand, confirmed: Bool = false) {
         guard isRemoteControlSession else { return }
         let requestedGeneration = connectionGenerationClock.current
         networkQueue.async { [weak self] in
             guard let self, requestedGeneration == self.connectionGeneration,
                   self.transportState == .streaming,
-                  self.committedTransportGeneration == requestedGeneration else { return }
+                  self.committedTransportGeneration == requestedGeneration,
+                  command.allowed(features: self.remoteFeatures.accepted, confirmed: confirmed) else { return }
             self.sendWireMessage(type: .remoteCommand, payload: command.encode(confirmed: confirmed), sequence: 0)
         }
     }
@@ -2649,7 +2653,13 @@ public class NetworkManager: ObservableObject {
         remoteMonitors.receiveContext(context, session: remoteMonitors.session)
         publishRemoteMonitorsOnQueue()
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.connectionGenerationClock.current == generation else { return }
+            guard let self else { return }
+            // Teardown may have advanced the clock before this reset reaches the main queue.
+            if self.shutdownFailureGeneration == generation && !RemoteFeatureNegotiation.supportsShutdown(features) {
+                self.shutdownFailureGeneration = nil
+                self.shutdownFailure = nil
+            }
+            guard self.connectionGenerationClock.current == generation else { return }
             if remote { self.cursorOwnershipState = owner }
             self.remoteInputContext = context; self.remoteInputFeatures = features; self.remoteInputReady = ready
             if contextChanged { self.remoteInputRevision &+= 1 }
@@ -4501,6 +4511,7 @@ public class NetworkManager: ObservableObject {
                 self.publishTrustedHostForgetOutcome(removed ? .savedTargetRemoved : .noSavedPairing)
                 return
             }
+            RemoteWakeAttempts.shared.cancel(fingerprint)
 
             let generation = self.connectionGeneration
             guard self.transportState == .streaming, self.wireAuthenticatedGeneration == generation,
@@ -4559,6 +4570,7 @@ public class NetworkManager: ObservableObject {
         trustedHostCleanup.removeValue(forKey: fingerprint)
         saveTrustedHostCleanup()
         streamSettingsDefaults.removeObject(forKey: Self.trustedHostCleanupKey + "." + fingerprint)
+        RemoteWakeAttempts.shared.finishCleanup(fingerprint)
     }
 
     private func saveTrustedHostCleanup() {
@@ -4609,6 +4621,7 @@ public class NetworkManager: ObservableObject {
 
     private func removeLocalTrust(_ fingerprint: String, endpoint: NWEndpoint?, confirmed: Bool, closeSession: Bool,
                                   confirmedSaved: DashboardPeer? = nil) {
+        RemoteWakeAttempts.shared.beginCleanup(fingerprint)
         let ownsSelectedEndpoint = expectedWifiReconnectFingerprint == fingerprint ||
             connectionSelectedEndpoint.flatMap { trustedHostFingerprintStore.load(endpoint: $0) } == fingerprint
         let ownsSession = ownsTrustedHostSession(fingerprint) ||
@@ -5877,6 +5890,7 @@ public class NetworkManager: ObservableObject {
         guard credential.deviceID == (trustedCredential?.deviceID ?? trustedDeviceID) else {
             handleStreamError("Pairing credential does not match this device."); return
         }
+        let previousPin = trustedHostFingerprintStore.load(endpoint: endpoint)
         let isNewPairing = trustedCredential?.hostID != credential.hostID
         var credentialSaved: Bool?
         let pinsSaved = trustedHostFingerprintStore.save(fingerprint, endpoint: endpoint, hostID: credential.hostID) {
@@ -5900,6 +5914,7 @@ public class NetworkManager: ObservableObject {
             }
             ClientStreamSettingsStore.saveRemoteVideo(nil, hostID: credential.hostID, defaults: streamSettingsDefaults)
         }
+        RemoteWakeAttempts.shared.resetTrust(previous: previousPin, current: fingerprint)
         trustedCredential = credential
         if isNewPairing {
             ClientStreamSettingsStore.initializeCastingBitrateForNewPairing(hostID: credential.hostID,
@@ -7902,7 +7917,8 @@ public class NetworkManager: ObservableObject {
                                                      requestRemoteAudio: audioPreferred,
                                                      requestWake: pairedControlGeneration == generation,
                                                      requestClipboard: clipboardProbe && wantsRemoteClipboard,
-                                                     requestRealtimeVideo: remoteUdpRequested && activeTransportKind == .wifi) {
+                                                     requestRealtimeVideo: remoteUdpRequested && activeTransportKind == .wifi,
+                                                     requestShutdown: pairedControlGeneration == generation) {
                     remoteAudioRequested = audioPreferred && !pending
                     sendWireMessage(type: .remoteFeaturesRequest, payload: request, sequence: 0)
                 } else if targetOnQueue != nil {
@@ -8314,8 +8330,16 @@ public class NetworkManager: ObservableObject {
             handleStreamError("Unexpected client-direction remote monitor command.")
         case .remoteFeaturesRequest, .remoteScanKey, .remotePointer, .remoteInputReset, .remoteCommittedText:
             handleStreamError("Unexpected client-direction remote input.")
-        case .remoteCommandResult, .sessionInfo:
-            return   // remote host replies; the toolbar does not show them yet
+        case .remoteCommandResult:
+            guard header.flags == 0, RemoteFeatureNegotiation.supportsShutdown(remoteFeatures.accepted),
+                  let message = RemoteHostCommand.shutdownFeedback(payload) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.connectionGenerationClock.current == generation else { return }
+                self.shutdownFailureGeneration = generation
+                self.shutdownFailure = message
+            }
+        case .sessionInfo:
+            return
         case .remoteUdpLane:
             receiveRemoteUdpControlOnQueue(payload, flags: header.flags, generation: generation)
         case .remoteCommand, .sessionInfoRequest:
@@ -9900,7 +9924,8 @@ public class NetworkManager: ObservableObject {
             }
             _ = remoteFeatures.pong(flags: 0x4000, now: now, requestRemoteFiles: requestRemoteFiles,
                                     requestSecureDesktop: requestSecureDesktop, requestRemoteAudio: requestRemoteAudio,
-                                    requestRealtimeVideo: remoteUdpRequested)
+                                    requestRealtimeVideo: remoteUdpRequested,
+                                    requestShutdown: RemoteFeatureNegotiation.supportsShutdown(acceptedFeatures))
             let payload = RemoteFeaturesMessage(features: acceptedFeatures).encode()
             handleWireMessage(WireMessage(header: WireHeader(type: .remoteFeaturesResult, flags: 0,
                 payloadLength: payload.count, sequence: 0), payload: payload, firstByteAt: 0), generation: connectionGeneration)

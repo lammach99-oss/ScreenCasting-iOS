@@ -84,7 +84,22 @@ enum WireMessageType: UInt8 {
 
 /// Toolbar actions the remote host runs on the PC. Payload: [version 1, command, flags(bit0 confirm)].
 public enum RemoteHostCommand: UInt8 {
-    case secureAttention = 1, lock = 2, restart = 3
+    case secureAttention = 1, lock = 2, restart = 3, shutdown = 4
+
+    static let shutdownWarning = "Unsaved work may be lost. Wake can turn it back on only if Wake on LAN works from shut down on that PC."
+
+    static func shutdownFeedback(_ payload: Data) -> String? {
+        guard payload.count == 3, payload.starts(with: [1, shutdown.rawValue]) else { return nil }
+        switch payload.last {
+        case 1: return "The PC refused to shut down."
+        case 2: return "The PC couldn't shut down."
+        default: return nil
+        }
+    }
+
+    func allowed(features: UInt64, confirmed: Bool) -> Bool {
+        self != .shutdown || (confirmed && RemoteFeatureNegotiation.supportsShutdown(features))
+    }
 
     func encode(confirmed: Bool) -> Data { Data([1, rawValue, confirmed ? 1 : 0]) }
 }

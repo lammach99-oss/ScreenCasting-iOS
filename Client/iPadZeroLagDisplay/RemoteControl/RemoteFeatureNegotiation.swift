@@ -129,7 +129,11 @@ struct RemoteFeatureNegotiation {
     static let remoteSasAvailabilityFeature: UInt64 = 0x800
     static let phaseAFeatures = remoteFileFeature | remoteAudioFeature | remoteSecureDesktopFeature | remoteSasAvailabilityFeature
     static let videoSelection: UInt64 = 1 << 26
-    static let knownFeatures: UInt64 = videoSelection | 0x1f | realtimeFeatures | remoteVideoStandby | RemoteWakeInfo.feature | phaseAFeatures | RemoteClipboardProtocol.features
+    static let shutdownFeature: UInt64 = 0x02000000
+
+    static func supportsShutdown(_ features: UInt64) -> Bool { features & shutdownFeature != 0 }
+
+    static let knownFeatures: UInt64 = videoSelection | shutdownFeature | 0x1f | realtimeFeatures | remoteVideoStandby | RemoteWakeInfo.feature | phaseAFeatures | RemoteClipboardProtocol.features
     private var requestedFeatures: UInt64
     static let trackpadFeatures: UInt64 = 0x17
     static func trackpadSession() -> Self {
@@ -226,7 +230,7 @@ struct RemoteFeatureNegotiation {
     }
     mutating func pong(flags: UInt16, now: TimeInterval, requestRemoteFiles: Bool = false,
                        requestSecureDesktop: Bool = false, requestRemoteAudio: Bool = false, requestWake: Bool = false, requestClipboard: Bool = false,
-                       requestRealtimeVideo: Bool = false) -> Data? {
+                       requestRealtimeVideo: Bool = false, requestShutdown: Bool = false) -> Data? {
         guard phase == .pong else { return nil }
         guard now < deadline, flags & Self.supportedFlag != 0 else { lockLegacyVideo(); phase = .legacy; return nil }
         if staged {
@@ -239,13 +243,14 @@ struct RemoteFeatureNegotiation {
         if requestSecureDesktop { requestedFeatures |= Self.remoteSecureDesktopFeature | Self.remoteSasAvailabilityFeature }
         if requestRemoteAudio { requestedFeatures |= Self.remoteAudioFeature }
         if requestRealtimeVideo { requestedFeatures |= Self.realtimeFeatures }
+        if requestShutdown { requestedFeatures |= Self.shutdownFeature }
         if requestWake { requestedFeatures |= RemoteWakeInfo.feature }
         if requestClipboard, flags & RemoteClipboardProtocol.marker == RemoteClipboardProtocol.marker, requestedFeatures & 3 == 3 {
             requestedFeatures |= RemoteClipboardProtocol.features
         }
         if offeringAVC {
-            // Only pointer, direct touch, keyboard, files, clipboard and wake can coexist with ordered AVC.
-            requestedFeatures &= 0x1b | Self.remoteFileFeature | RemoteClipboardProtocol.features | RemoteWakeInfo.feature
+            // Keep negotiated power commands alongside ordered AVC.
+            requestedFeatures &= 0x1b | Self.remoteFileFeature | RemoteClipboardProtocol.features | RemoteWakeInfo.feature | Self.shutdownFeature
             requestedFeatures |= Self.videoSelection
             deadline = now + (requestRemoteFiles ? 5 : 2)
         }

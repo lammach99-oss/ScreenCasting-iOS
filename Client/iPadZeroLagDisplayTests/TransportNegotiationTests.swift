@@ -647,6 +647,49 @@ final class PairingReconnectRegressionTests: XCTestCase {
         XCTAssertEqual(fixture.network.trustedHostForgetOutcome, .localOnly)
     }
 
+    @MainActor func testDashboardForgetCancelsLookupAndBlocksWakeOnUnreadableIndex() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let fixture = Fixture(defaults: defaults)
+        let endpoint = try XCTUnwrap(DashboardPeer.endpoint("pc.example.net", port: 27020))
+        let pin = fixture.pair(endpoint, identity: 43).fingerprint
+        let request = DashboardForget(peer: .init(endpoint: endpoint, pin: pin))
+        let settings = try XCTUnwrap(InternetWake(host: "wake.example.net", port: 53009))
+        let resolved = try XCTUnwrap(IPv4Address("192.0.2.1"))
+        let model = PowerCardModel()
+        let network = fixture.network
+        var sends = 0
+        fixture.pins.rejectRead = { $0 == "index." + pin }
+        let attempt = model.start(pin: pin, hasMAC: true, relay: nil, internet: { id in
+            await RemoteWakeClient.internet(mac: Data([2, 0, 0, 0, 0, 2]), settings: settings,
+                isCurrent: { RemoteWakeAttempts.shared.owns(pin, id: id) },
+                resolve: { _ in
+                    network.forgetTrustedHost(request)
+                    network.networkQueueForTesting.sync {}
+                    XCTAssertFalse(RemoteWakeAttempts.shared.owns(pin, id: id))
+                    return resolved
+                }, sendPacket: { _, _, _ in sends += 1; return false })
+        })
+        await attempt.value
+        await drainMainQueue()
+        XCTAssertEqual(network.trustedHostForgetOutcome, .cleanupIncomplete(pcConfirmed: false))
+        XCTAssertTrue(attempt.isCancelled)
+        XCTAssertFalse(model.busy)
+        XCTAssertEqual(sends, 0)
+        let blocked = model.start(pin: pin, hasMAC: true, relay: { _ in
+            XCTFail("Pending cleanup admitted another wake")
+            return .unsupported
+        }, internet: nil)
+        await blocked.value
+        XCTAssertTrue(blocked.isCancelled)
+        network.networkQueueForTesting.sync { fixture.pins.rejectRead = { _ in false } }
+        network.retryTrustedHostCleanup()
+        network.networkQueueForTesting.sync {}
+        await drainMainQueue()
+        XCTAssertEqual(network.trustedHostForgetOutcome, .localOnly)
+    }
+
     @MainActor func testDashboardForgetOneIdentityPreservesMetadataUntilSuccess() async throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
