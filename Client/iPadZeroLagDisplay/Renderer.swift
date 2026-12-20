@@ -739,7 +739,7 @@ public class Renderer: NSObject, MTKViewDelegate {
     private func canSubmitSecureDraw(_ identity: RenderFrameIdentity, _ secure: SecurePresentation) -> Bool {
         guard !focusRetired, presentationSurfaceActive, freshness.isCurrent(identity),
               secureFrame?.frame.identity == identity else { return false }
-        return secure.canCommit(pending: secureAdmission?(identity.generation, identity.sequence)?.pending,
+        return secure.canCommit(pending: secureAdmission?(identity.generation, identity.sequence).pending,
                                 now: CACurrentMediaTime())
     }
 
@@ -1191,7 +1191,7 @@ public class Renderer: NSObject, MTKViewDelegate {
         if var retained = secureFrame {
             guard presentationSurfaceActive, freshness.isCurrent(retained.frame.identity),
                   retained.presentation.canCommit(
-                    pending: secureAdmission?(retained.presentation.decoder, retained.presentation.sequence)?.pending,
+                    pending: secureAdmission?(retained.presentation.decoder, retained.presentation.sequence).pending,
                     now: CACurrentMediaTime()) else {
                 secureFrame = nil
                 lock.unlock()
