@@ -39,6 +39,8 @@ enum HostPresence: Equatable {
         var pollingSince: DispatchTime?
         var service: NWEndpoint?
         var serviceProbe: (id: UUID, cancel: () -> Void)?
+        // Set when verification was due but every probe slot was busy; drain starts it first.
+        var serviceDue = false
     }
     private var wakeWatches: [UUID: WakeWatch] = [:]
     private var refresh: Task<Void, Never>?
@@ -152,6 +154,7 @@ enum HostPresence: Equatable {
         wakeWatches[id]?.serviceProbe = nil
         old?.cancel()
         wakeWatches[id]?.service = endpoint
+        wakeWatches[id]?.serviceDue = false
         probeService(id: id)
         drain()
     }
@@ -162,8 +165,10 @@ enum HostPresence: Equatable {
 
     private func probeService(id: UUID) {
         guard let watch = wakeWatches[id], watch.pollingSince != nil,
-              let endpoint = watch.service, watch.serviceProbe == nil, hasProbeCapacity else { return }
+              let endpoint = watch.service, watch.serviceProbe == nil else { return }
+        guard hasProbeCapacity else { wakeWatches[id]?.serviceDue = true; return }
         let probeID = UUID()
+        wakeWatches[id]?.serviceDue = false
         wakeWatches[id]?.serviceProbe = (probeID, {})
         let cancel = pinnedProber(endpoint, watch.pin) { [weak self] peer in
             guard let self, self.wakeWatches[id]?.serviceProbe?.id == probeID else { return }
@@ -181,8 +186,9 @@ enum HostPresence: Equatable {
             wakeWatches[id]?.pollingSince = .now()
             for host in watch.aliases { discardProbe(host) }
         }
-        for host in watch.aliases { probeNow(host) }
+        // Identity verification goes ahead of address probes so offline aliases cannot starve it.
         probeService(id: id)
+        for host in watch.aliases { probeNow(host) }
     }
 
     func endWake(id: UUID) {
@@ -253,6 +259,10 @@ enum HostPresence: Equatable {
 
     private func drain() {
         let epoch = generation
+        for id in Array(wakeWatches.keys) where wakeWatches[id]?.serviceDue == true {
+            guard refresh != nil, hasProbeCapacity else { break }
+            probeService(id: id)
+        }
         while refresh != nil, hasProbeCapacity, !pending.isEmpty {
             let host = pending.removeFirst()
             checkingRetries.removeValue(forKey: host)?.cancel()

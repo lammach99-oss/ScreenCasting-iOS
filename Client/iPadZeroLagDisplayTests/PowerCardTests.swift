@@ -309,6 +309,33 @@ final class PowerCardTests: XCTestCase {
         await task.value
     }
 
+    @MainActor func testCastingServiceVerificationRunsWhenProbeSlotsAreBusy() async throws {
+        let pin = UUID().uuidString
+        let service = NWEndpoint.service(name: "PC", type: "_screencasting._tcp", domain: "local.", interface: nil)
+        let aliases = try ["a", "b", "c", "d"].map { try XCTUnwrap(RemoteHostAddress.parse("\($0).example.net")) }
+        var addressReplies: [@MainActor (String?) -> Void] = []
+        var serviceReplies: [@MainActor (String?) -> Void] = []
+        let monitor = HostPresenceMonitor(port: 27015, prober: { _, _, _ in {} }, pinnedProber: { endpoint, _, reply in
+            if endpoint == service { serviceReplies.append(reply) } else { addressReplies.append(reply) }
+            return {}
+        })
+        monitor.track(aliases)
+        monitor.start()
+        let model = PowerCardModel()
+        defer { model.cancel(); monitor.stop() }
+        let task = model.start(pin: pin, hasMAC: true, relay: { _ in .sent }, internet: nil,
+                               followUp: (monitor, aliases, { _ in true }))
+        try await awaitFixtureCondition("four held alias probes") { addressReplies.count >= 4 }
+        model.updateWakeService(service, monitor: monitor)
+        XCTAssertTrue(serviceReplies.isEmpty, "every probe slot is busy")
+        addressReplies[0](nil)
+        XCTAssertEqual(serviceReplies.count, 1, "verification takes the first free slot")
+        serviceReplies[0](pin)
+        XCTAssertEqual(model.state, .online(justWoke: true))
+        model.cancel()
+        await task.value
+    }
+
     @MainActor func testWakeFollowsFreshVerifiedAliasAfterPrimaryChanges() async throws {
         let primary = try XCTUnwrap(RemoteHostAddress.parse("first.example.net"))
         let alias = try XCTUnwrap(RemoteHostAddress.parse("second.example.net"))
