@@ -245,7 +245,7 @@ final class RemoteUdpLane {
     enum JournalState: String { case offered, probing, active, fallback, aborted, failed }
     enum Reason: String {
         case offer, accept, idr, peer, timeout, socket, crypto, writer, background, interface
-        case standby, desktop, context, disconnect, timed, codec
+        case standby, desktop, context, disconnect, timed, codec, preference
     }
     static let preferenceKey = "ScreenCasting.client.remoteFasterVideoUDP"
     static func preferred(in defaults: UserDefaults) -> Bool {
@@ -276,7 +276,7 @@ final class RemoteUdpLane {
         mutating func admit(_ payload: Data, offer: RemoteUdpProtocol.Offer, previous: RemoteUdpLane?) -> Bool {
             let now = clock()
             let hostSlot = hasHostSlot(after: previous, at: now)
-            guard (hostSlot || countedLanes < 3), lanes.isEmpty || previous?.retryAccepted == true,
+            guard (hostSlot || countedLanes < 3), lanes.isEmpty || previous?.canReceiveReplacement == true,
                   !lanes.contains(offer.laneID), payload.count == 128 else { return false }
             let d = Data(payload)
             let host = Data(SHA256.hash(data: d[64..<80]))
@@ -290,14 +290,16 @@ final class RemoteUdpLane {
             }
             keys.insert(host)
             keys.insert(viewer)
+            previous?.replacementPermitted = false
             lanes.insert(offer.laneID)
             return true
         }
     }
 
-    private var offer: RemoteUdpProtocol.Offer
-    private let peer: NWEndpoint
-    private let transport: RemoteUdpTransport
+    private let header: Data
+    private var pendingOffer: RemoteUdpProtocol.Offer?
+    private let peer: NWEndpoint?
+    private let transport: RemoteUdpTransport?
     private let requiresCaptureTime: Bool
     private let clock: () -> TimeInterval
     private let authorized: () -> Bool
@@ -308,12 +310,43 @@ final class RemoteUdpLane {
     private var receiver: RemoteUdpHevcReceiver?
     private var proof = false, prepare = false, accepted = false, windows = false
     private(set) var state: State = .probing
-    private(set) var retryAccepted = false
+    private enum RetryGrant { case none, scheduled, queued, written }
+    private var grant: RetryGrant = .none
+    var retryAccepted: Bool { grant == .queued || grant == .written }
+    private var prefersUDP = true
+    private enum PreferenceWrite { case initial, offPending, offQueued, offSending, offWritten, onQueued, onWritten, onFailed }
+    private var preferenceWrite: PreferenceWrite = .initial
+    private var pendingRetirement: Op?
+    // An admitted On or RetryAccepted can already have produced an offer on TLS.
+    // Changing preference or losing authority cannot recall that offer.
+    private var replacementPermitted = false
+    private var preferenceDeadline: TimeInterval?
+    private(set) var preferenceFailed = false
+    private let retryAuthorized: () -> Bool
+    private(set) var startedSocket = false
+
+    private var recovered: Bool { state == .aborted || state == .tcpLocked }
+    private var canReceiveReplacement: Bool { recovered && replacementPermitted }
+
+    var retryPending: Bool {
+        prefersUDP && recovered && !preferenceFailed && (grant != .none || preferenceWrite != .initial)
+    }
     private var endedByPeer = false
-    private var retryEligible = false, retryScheduled = false, peerFallback = false
+    private var retryEligible = false, peerFallback = false
     private var deadline: TimeInterval = 0
     private var seen: UInt32 = 0, windowID: UInt32 = 0
     private var nextReport: TimeInterval = 0
+    private var nextRecovery: TimeInterval?
+    var recoveryDue: Bool {
+        guard let nextRecovery, pendingRetirement == nil else { return false }
+        return clock() >= nextRecovery
+    }
+
+    func recoveryEnqueued() {
+        // The host throttles key frames to one per second. A probe abort needs only one request.
+        nextRecovery = state == .fallbackPending || state == .waitingForIDR ? clock() + 1 : nil
+    }
+
     private var nextIdr: TimeInterval = 0, needsIdr = false
     private var nacksSent = 0, replays = 0
     private var idrRequests = 0
@@ -321,33 +354,39 @@ final class RemoteUdpLane {
     private var transit: (stamp: UInt32, arrival: TimeInterval)?
     private var jitter: Double = 0, trend: Double = 0
 
-    init(offer: RemoteUdpProtocol.Offer, peer: NWEndpoint, transport: RemoteUdpTransport, requiresCaptureTime: Bool = false,
+    init(offer: RemoteUdpProtocol.Offer, peer: NWEndpoint?, transport: RemoteUdpTransport?, requiresCaptureTime: Bool = false,
          clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-         authorized: @escaping () -> Bool = { true }, post: @escaping (Data) -> Bool, deliver: @escaping (RemoteUdpHevcReceiver.AccessUnit) -> Void,
+         authorized: @escaping () -> Bool = { true }, retryAuthorized: (() -> Bool)? = nil,
+         post: @escaping (Data) -> Bool, deliver: @escaping (RemoteUdpHevcReceiver.AccessUnit) -> Void,
          report: @escaping (JournalState, Reason, String) -> Void) {
-        self.offer = offer
+        header = offer.header
+        pendingOffer = offer
         self.peer = peer
         self.transport = transport
         self.requiresCaptureTime = requiresCaptureTime
         self.clock = clock
         self.authorized = authorized
+        self.retryAuthorized = retryAuthorized ?? authorized
         self.post = post
         self.deliver = deliver
         self.report = report
     }
 
     func start() {
+        guard let peer, let transport, var offer = pendingOffer else { return }
+        pendingOffer = nil
+        defer { offer.eraseSecrets() }
         note(.offered, .offer)
         do { crypto = try RemoteUdpCrypto(offer: offer, clock: clock) }
         catch { abort(.crypto); return }
-        offer.eraseSecrets()
         receiver = RemoteUdpHevcReceiver(ssrc: offer.hostSSRC, requiresCaptureTime: requiresCaptureTime, clock: clock)
         deadline = clock() + 3
+        startedSocket = true
         transport.start(peer: peer) { [weak self] event in self?.socketEvent(event) }
     }
 
     private func socketEvent(_ event: RemoteUdpSocketEvent) {
-        guard let crypto else { return }
+        guard let crypto, let peer, let transport else { return }
         guard authorized() else { retire(.context); return }
         switch event {
         case .interfaceChanged: retire(.interface)
@@ -375,11 +414,11 @@ final class RemoteUdpLane {
 
     @discardableResult private func send(_ op: Op, _ value: UInt32 = 0) -> Bool {
         guard let control = RemoteUdpProtocol.Control(op, value: value) else { return false }
-        return post(control.encode(for: offer))
+        return post(control.encode(header: header))
     }
 
     func control(_ bytes: Data, mayRetry: Bool = true) {
-        guard let control = RemoteUdpProtocol.Control(bytes, for: offer) else { return }
+        guard let control = RemoteUdpProtocol.Control(bytes, header: header) else { return }
         if !authorized() { retire(.context) }
         switch control.opcode {
         case .prepare where state == .probing && accepted:
@@ -391,7 +430,7 @@ final class RemoteUdpLane {
             receiver?.enableRepair(rttMs: Int(control.value >> 8)) { [weak self] first, mask, budget in
                 guard let self, self.authorized(), let crypto = self.crypto,
                       let wire = try? crypto.nack(first: first, mask: mask, budgetMs: budget) else { return }
-                self.transport.send(wire)
+                self.transport?.send(wire)
                 self.nacksSent += 1
             }
         case .commit where state == .switchPending:
@@ -406,34 +445,135 @@ final class RemoteUdpLane {
                 if state != .aborted && state != .fallbackPending { endedByPeer = true }
                 fallback(.peer)
                 peerFallback = true
-                retryEligible = true
             }
-            send(.restored)
+            if !send(.restored) { pendingRetirement = .restored }
         case .restored:
             guard state != .waitingForIDR && state != .tcpLocked && state != .aborted else { return }
             fallback(.peer)
-            retryEligible = true
             state = .waitingForIDR
         case .retryScheduled where mayRetry && retryEligible:
-            retryScheduled = true
+            if grant == .none { grant = .scheduled }
+            // The host can still give up after scheduling, for example on a new route.
+            if preferenceWrite == .onWritten {
+                preferenceDeadline = clock() + 40
+                preferenceFailed = false
+            }
             acceptRetryIfReady()
         default: break
         }
     }
 
+    func setPreferred(_ enabled: Bool) {
+        guard prefersUDP != enabled else { return }
+        prefersUDP = enabled
+        preferenceDeadline = nil
+        preferenceFailed = false
+        if grant != .none { grant = .scheduled }
+        if !enabled {
+            // Off must reach TLS even if On races a full writer. Close the socket immediately.
+            if preferenceWrite != .offQueued && preferenceWrite != .offSending { preferenceWrite = .offPending }
+            switch state {
+            case .probing:
+                pendingRetirement = .abort
+                if startedSocket { nextRecovery = clock() }
+                abort(.preference, notify: false)
+            case .active, .switchPending, .committed:
+                pendingRetirement = .fallback
+                fallback(.preference)
+            default: break
+            }
+        }
+        flushPreference()
+    }
+
+    private func flushPreference() {
+        // enqueue can synchronously enter permitsWrite, or leave the packet behind other controls.
+        if preferenceWrite == .offPending {
+            preferenceWrite = .offQueued
+            guard send(.preference, 0) else { preferenceWrite = .offPending; return }
+        }
+        if let pendingRetirement {
+            guard send(pendingRetirement) else { return }
+            self.pendingRetirement = nil
+            if state == .fallbackPending { deadline = clock() + 1 }
+        }
+        if prefersUDP, preferenceWrite == .offWritten, recovered, retryAuthorized() {
+            preferenceWrite = .onQueued
+            if !send(.preference, 1) { preferenceWrite = .offWritten }
+        }
+    }
+
+    private var canGrantRetry: Bool {
+        prefersUDP && recovered && (preferenceWrite == .initial || preferenceWrite == .onWritten) && retryAuthorized()
+    }
+
     private func acceptRetryIfReady() {
-        guard retryScheduled, !retryAccepted, authorized(), state == .aborted || state == .tcpLocked else { return }
-        retryAccepted = send(.retryAccepted)
+        guard grant == .scheduled, canGrantRetry else { return }
+        grant = .queued
+        if !send(.retryAccepted) { grant = .scheduled }
     }
 
     // The shared TLS writer can have an older control queued across an authority change.
     func permitsWrite(_ bytes: Data) -> Bool {
-        guard bytes.count >= 44, bytes[4..<20] == offer.sessionID, bytes[20..<36] == offer.laneID,
+        guard bytes.count >= 44, bytes[4..<36] == header[4..<36],
               let op = Op(rawValue: bytes[1]) else { return false }
         switch op {
         case .fallback, .restored, .abort: return true
-        case .retryAccepted: return authorized() && retryScheduled && (state == .aborted || state == .tcpLocked)
+        case .preference:
+            guard let control = RemoteUdpProtocol.Control(bytes, header: header) else { return false }
+            if control.value == 0 {
+                guard preferenceWrite == .offQueued else { return false }
+                preferenceWrite = .offSending
+                return true
+            }
+            guard preferenceWrite == .onQueued, prefersUDP else { return false }
+            guard recovered, retryAuthorized() else { preferenceWrite = .offWritten; return false }
+            // The host grants one fresh offer directly on On, even without RetryScheduled.
+            preferenceWrite = .onWritten
+            replacementPermitted = true
+            preferenceDeadline = clock() + 40
+            return true
+        case .retryAccepted:
+            guard grant == .queued else { return false }
+            guard canGrantRetry else {
+                grant = .scheduled
+                return false
+            }
+            grant = .written
+            replacementPermitted = true
+            return true
         default: return authorized() && (state == .probing || state == .switchPending || state == .committed || state == .active)
+        }
+    }
+
+    // Discarding pending work can settle with nil without entering permitsWrite.
+    func writeCompleted(_ bytes: Data, failed: Bool) {
+        guard let control = RemoteUdpProtocol.Control(bytes, header: header) else {
+            if failed { retire(.writer) }
+            return
+        }
+        switch control.opcode {
+        case .preference where control.value == 0:
+            if failed || preferenceWrite == .offQueued {
+                preferenceWrite = .offPending
+                preferenceFailed = true
+                preferenceDeadline = nil
+            } else if preferenceWrite == .offSending {
+                preferenceWrite = .offWritten
+                preferenceFailed = false
+            }
+        case .preference:
+            if preferenceWrite == .onQueued || (failed && preferenceWrite == .onWritten) {
+                preferenceWrite = .onFailed
+                preferenceFailed = true
+                preferenceDeadline = nil
+            }
+        case .retryAccepted:
+            if failed || grant == .queued { grant = .scheduled }
+        case .abort, .fallback, .restored:
+            if failed { pendingRetirement = control.opcode }
+        default:
+            if failed { retire(.writer) }
         }
     }
 
@@ -479,9 +619,20 @@ final class RemoteUdpLane {
         transit = (stamp, now)
     }
 
+    var waitingOnlyForPreference: Bool {
+        preferenceDeadline != nil && nextRecovery == nil && pendingRetirement == nil && recovered
+    }
+
+    var needsControlTimer: Bool {
+        pendingRetirement != nil || preferenceWrite == .offPending || preferenceDeadline != nil
+    }
+
     var needsTimer: Bool {
+        if nextRecovery != nil || needsControlTimer { return true }
+        if recovered && prefersUDP && preferenceWrite == .offWritten && retryAuthorized() { return true }
         switch state {
-        case .aborted, .tcpLocked: return retryScheduled && !retryAccepted && authorized()
+        case .aborted, .tcpLocked:
+            return grant == .scheduled && canGrantRetry
         case .waitingForIDR: return false
         default: return true
         }
@@ -494,11 +645,16 @@ final class RemoteUdpLane {
     }
 
     func tick() {
+        flushPreference()
         if !authorized() { retire(.context) }
         acceptRetryIfReady()
         let now = clock()
+        if let limit = preferenceDeadline, now >= limit {
+            preferenceDeadline = nil
+            preferenceFailed = true
+        }
         if expireCutover(at: now) { return }
-        if state == .fallbackPending, now >= deadline {
+        if state == .fallbackPending, now >= deadline, preferenceWrite != .offPending, pendingRetirement == nil {
             send(peerFallback ? .restored : .fallback)
             deadline = now + 1
         }
@@ -516,7 +672,7 @@ final class RemoteUdpLane {
             reordered: UInt32(clamping: receiver.reordered - baseline.reordered),
             maxReorderDepth: UInt32(clamping: receiver.maxReorderDepth),
             jitterUs: UInt32(clamping: Int64(jitter)), transitTrendUs: Int32(clamping: Int64(trend)))
-        if post(window.encode(for: offer)) {
+        if post(window.encode(header: header)) {
             nextReport = now + 0.2
             windowID &+= 1
             baseline = (receiver.received, receiver.lost, receiver.late, receiver.reordered)
@@ -527,11 +683,16 @@ final class RemoteUdpLane {
     func admitTCP(_ bytes: Data, flags: UInt16, codec: VideoDecoderCodec = .hevc) -> Bool {
         switch state {
         case .active, .fallbackPending: return false
+        case .aborted:
+            if flags & WireProtocol.videoFlagIDR != 0 { nextRecovery = nil }
+            return true
         case .waitingForIDR:
             guard flags & WireProtocol.videoFlagIDR != 0 else { return false }
             let prefixed = flags & WireProtocol.videoFlagLengthPrefixed != 0
             guard Self.restoresDecoder(bytes, prefixed: prefixed, codec: codec) else { return false }
             state = .tcpLocked
+            nextRecovery = nil
+            flushPreference()
             acceptRetryIfReady()
             return true
         default: return true
@@ -567,11 +728,12 @@ final class RemoteUdpLane {
     }
 
     func retire(_ reason: Reason) {
+        if reason == .disconnect { nextRecovery = nil }
         switch state {
         case .probing: abort(reason)
         case .active, .switchPending, .committed:
             fallback(reason)
-            send(.fallback)
+            if !send(.fallback) { pendingRetirement = .fallback }
         default: break
         }
     }
@@ -579,34 +741,39 @@ final class RemoteUdpLane {
     private func fallback(_ reason: Reason) {
         guard state != .fallbackPending else { return }
         state = .fallbackPending
+        if reason != .disconnect, nextRecovery == nil { nextRecovery = clock() }
+        // A schedule can cross Off. Accept it only after Restored and the TCP IDR.
+        retryEligible = true
         deadline = clock() + 1
         note(.fallback, reason)
         release()
     }
 
     private func abort(_ reason: Reason, notify: Bool = true) {
-        retryEligible = reason == .timeout || reason == .peer || reason == .socket
+        retryEligible = reason == .timeout || reason == .peer || reason == .socket || reason == .preference ||
+            reason == .background || reason == .context || reason == .desktop || reason == .standby
         state = .aborted
-        if notify { send(.abort) }
+        if notify && !send(.abort) { pendingRetirement = .abort }
         note(reason == .socket || reason == .crypto || reason == .writer ? .failed : .aborted, reason)
         release()
     }
 
     private func release() {
-        offer.eraseSecrets()
+        pendingOffer?.eraseSecrets()
+        pendingOffer = nil
         crypto = nil
         receiver = nil
-        transport.close()
+        transport?.close()
     }
 
     var diagnostic: String {
         ConnectionJournal.udpCounters(packets: receiver?.received ?? 0, lost: receiver?.lost ?? 0,
             late: receiver?.late ?? 0, reordered: receiver?.reordered ?? 0, idrRequests: idrRequests) +
             " repaired=\(receiver?.repaired ?? 0) nack_sent=\(nacksSent) dup=\(replays + (receiver?.duplicates ?? 0))" +
-            " rx_drop=\(transport.rxDropped) rx_peak=\(transport.rxPeak)"
+            " rx_drop=\(transport?.rxDropped ?? 0) rx_peak=\(transport?.rxPeak ?? 0)"
     }
 
     private func note(_ state: JournalState, _ reason: Reason) { report(state, reason, diagnostic) }
 
-    deinit { transport.close() }
+    deinit { transport?.close() }
 }

@@ -225,20 +225,78 @@ final class RemoteWakeTests: XCTestCase {
     }
 
     func testShutdownFeedback() {
-        XCTAssertEqual(RemoteHostCommand.shutdownFeedback(Data([1, 4, 1])), "The PC refused to shut down.")
-        XCTAssertEqual(RemoteHostCommand.shutdownFeedback(Data([1, 4, 2])), "The PC couldn't shut down.")
-        for payload in [[1, 4, 0], [1, 3, 1], [1, 4], [2, 4, 1], [1, 4, 1, 0]] as [[UInt8]] {
-            XCTAssertNil(RemoteHostCommand.shutdownFeedback(Data(payload)))
-        }
+        let features = RemoteFeatureNegotiation.shutdownFeature
+        XCTAssertEqual(RemoteHostCommand.failure(Data([1, 4, 1]), features: features)?.message, "The PC refused to shut down.")
+        XCTAssertEqual(RemoteHostCommand.failure(Data([1, 4, 2]), features: features)?.message, "The PC couldn't shut down.")
+        XCTAssertNil(RemoteHostCommand.failure(Data([1, 4, 0]), features: features))
     }
 
     #if targetEnvironment(simulator)
-    @MainActor func testShutdownFeedbackClearsAfterDeferredTeardown() async {
-        func drainMain() async {
-            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-                DispatchQueue.main.async { done.resume() }
+    @MainActor private func drainMain() async {
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { done.resume() }
+        }
+    }
+
+    @MainActor func testCommandFailuresWithoutShutdownSupport() async {
+        let network = NetworkManager()
+        defer { network.stopForTesting() }
+        network.controlSendForAudioTesting = { _, done in done(nil) }
+        let peer = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 3)
+        let cases: [(UInt8, String, String)] = [
+            (1, "Ctrl+Alt+Del", "Ctrl+Alt+Del is unavailable."),
+            (2, "Lock", "The PC refused Lock."),
+            (3, "Restart", "The PC refused Restart.")
+        ]
+        for (id, title, refused) in cases {
+            for code in UInt8(0)...2 {
+                network.commandFailure = nil
+                network.receiveIdentityWireForTesting(type: .remoteCommandResult, payload: Data([1, id, code]))
+                await drainMain()
+                XCTAssertEqual(network.commandFailure?.title, code == 0 ? nil : title)
+                XCTAssertEqual(network.commandFailure?.message,
+                               code == 0 ? nil : code == 1 ? refused : "\(title) didn't run on the PC.")
             }
         }
+        network.commandFailure = nil
+        for bytes in [[1, 2], [1, 2, 1, 0], [2, 2, 1], [1, 5, 1], [1, 3, 3], [1, 4, 1]] as [[UInt8]] {
+            network.receiveIdentityWireForTesting(type: .remoteCommandResult, payload: Data(bytes))
+        }
+        network.receiveIdentityWireForTesting(type: .remoteCommandResult, payload: Data([1, 2, 1]), flags: 1)
+        await drainMain()
+        XCTAssertNil(network.commandFailure)
+        network.receiveMirrorWireForTesting(type: .remoteCommandResult, payload: Data([1, 2, 1]),
+                                            generation: peer.generation, connection: peer.connection)
+        // Advance the clock before the old result can reach the main queue.
+        _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        await drainMain()
+        XCTAssertNil(network.commandFailure)
+    }
+
+    @MainActor func testCommandFailureSurvivesPanelCloseAndRejectsStaleDismissal() async throws {
+        let network = NetworkManager()
+        defer { network.stopForTesting() }
+        network.controlSendForAudioTesting = { _, done in done(nil) }
+        let peer = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 3)
+        network.receiveIdentityWireForTesting(type: .remoteCommandResult, payload: Data([1, 3, 1]))
+        await drainMain()
+        let restart = try XCTUnwrap(network.commandFailure)
+        XCTAssertEqual(restart.generation, peer.generation)
+        XCTAssertNil(restart.presentable(generation: peer.generation, enabled: false))
+        XCTAssertEqual(restart.presentable(generation: peer.generation, enabled: true)?.title, "Restart")
+        XCTAssertNil(restart.presentable(generation: peer.generation &+ 1, enabled: true))
+        network.receiveIdentityWireForTesting(type: .remoteCommandResult, payload: Data([1, 2, 1]))
+        await drainMain()
+        network.dismissCommandFailure(restart.id)
+        XCTAssertEqual(network.commandFailure?.title, "Lock")
+        network.dismissCommandFailure(try XCTUnwrap(network.commandFailure?.id))
+        XCTAssertNil(network.commandFailure)
+        XCTAssertEqual(restart.title, "Restart")
+    }
+
+    @MainActor func testShutdownFeedbackClearsAfterDeferredTeardown() async {
         for stop in [true, false] {
             let network = NetworkManager()
             defer { network.stopForTesting() }
@@ -248,12 +306,12 @@ final class RemoteWakeTests: XCTestCase {
             network.receiveMirrorWireForTesting(type: .remoteCommandResult, payload: Data([1, 4, 1]),
                 generation: peer.generation, connection: peer.connection)
             await drainMain()
-            XCTAssertEqual(network.shutdownFailure, "The PC refused to shut down.")
+            XCTAssertEqual(network.commandFailure?.message, "The PC refused to shut down.")
             // Both paths synchronously advance the clock while the main queue is occupied.
             if stop { network.stopForTesting() }
             else { network.simulateWifiControlReceiveErrorForTesting(generation: peer.generation, connection: peer.connection) }
             await drainMain()
-            XCTAssertNil(network.shutdownFailure)
+            XCTAssertNil(network.commandFailure)
         }
     }
     #endif

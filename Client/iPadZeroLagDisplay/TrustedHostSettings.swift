@@ -510,7 +510,7 @@ struct ClientStreamSettingsPreference: Equatable {
     let audioEnabled: Bool
     let adaptiveBitrateEnabled: Bool
 
-    static let remoteUnsupportedReason = "PC audio is not available in remote sessions."
+    static let remoteUnsupportedReason = "H.264 on iPad has no PC audio."
     static func supportsAudioAndAuto(remote: Bool) -> Bool { !remote }
 
     func forSession(remote: Bool, manualFallback: Bool = false) -> ClientStreamSettingsPreference {
@@ -550,7 +550,23 @@ enum RemoteVideoPreference: String {
     }
 }
 
+struct RemoteVideoSettings {
+    let codec: RemoteVideoPreference
+    let prefersUDP: Bool
+    var usesUDP: Bool { codec == .automatic && prefersUDP }
+}
+
 enum ClientStreamSettingsStore {
+    static func remoteVideoSettings(hostID: Data, defaults: UserDefaults = .standard) -> RemoteVideoSettings {
+        let key = hostSettingKey("VideoUDP", hostID: hostID, remote: true)
+        let udp = defaults.object(forKey: key) as? Bool ?? RemoteUdpLane.preferred(in: defaults)
+        return RemoteVideoSettings(codec: remoteVideo(hostID: hostID, defaults: defaults), prefersUDP: udp)
+    }
+
+    static func saveRemoteUDP(_ enabled: Bool, hostID: Data, defaults: UserDefaults = .standard) {
+        defaults.set(enabled, forKey: hostSettingKey("VideoUDP", hostID: hostID, remote: true))
+    }
+
     static func remoteVideo(hostID: Data, defaults: UserDefaults = .standard) -> RemoteVideoPreference {
         let key = hostSettingKey("VideoCodec", hostID: hostID, remote: true)
         return defaults.string(forKey: key).flatMap(RemoteVideoPreference.init(rawValue:)) ?? .automatic
@@ -558,6 +574,9 @@ enum ClientStreamSettingsStore {
 
     static func saveRemoteVideo(_ value: RemoteVideoPreference?, hostID: Data, defaults: UserDefaults = .standard) {
         defaults.set(value?.rawValue, forKey: hostSettingKey("VideoCodec", hostID: hostID, remote: true))
+        if value == nil {
+            defaults.removeObject(forKey: hostSettingKey("VideoUDP", hostID: hostID, remote: true))
+        }
     }
 
     private static let bitrateKey =

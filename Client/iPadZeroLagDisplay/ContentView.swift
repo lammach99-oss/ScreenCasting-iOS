@@ -2033,9 +2033,8 @@ struct DashboardPCDisplay: Equatable {
                 if let savedTarget, !isConnectBusy {
                     SavedRemoteVideoPicker(network: networkManager, target: savedTarget)
                         .id(savedTarget)
-                    Divider()
                 }
-                SecurityScreenPreference()
+                SecurityScreenPreference(network: networkManager)
                     .disabled(isConnectBusy)
                 Divider()
             }
@@ -2121,15 +2120,19 @@ struct DashboardPCDisplay: Equatable {
 }
 
 
-struct SecurityScreenPreference: View {
+@MainActor struct SecurityScreenPreference: View {
+    @ObservedObject var network: NetworkManager
     @AppStorage(RemoteSecureDesktopState.preferenceKey) private var remoteSecureDesktopEnabled = false
     var body: some View {
         Toggle("Allow Windows security screens", isOn: $remoteSecureDesktopEnabled)
             .font(.subheadline)
-            .tint(Color.inkAccent)
+            .tint(Color(uiColor: .systemBlue)) // Readable on the light dashboard and the dark cover.
             .fixedSize(horizontal: false, vertical: true)
             .frame(minHeight: 44)
             .accessibilityHint("Applies to whole-PC connections. The PC must grant permission.")
+        if remoteSecureDesktopEnabled {
+            RemoteReconnectHint(network: network, feature: RemoteFeatureNegotiation.remoteSecureDesktopFeature)
+        }
     }
 }
 
@@ -2184,7 +2187,7 @@ struct SecureDesktopCover: View {
                     .accessibilityHint("Requests security screen control from the PC for this session.")
             } else if showPreference {
                 VStack(alignment: .leading, spacing: 8) {
-                    SecurityScreenPreference()
+                    SecurityScreenPreference(network: networkManager)
                     Text("After allowing security screens, turn on control for this session.")
                         .font(.footnote)
                         .foregroundStyle(Color.inkSecondary)

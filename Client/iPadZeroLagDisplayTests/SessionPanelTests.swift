@@ -5,6 +5,24 @@ import SwiftUI
 
 /// The session pill is the one visible handle for every session: what it says, and how Disconnect is confirmed.
 final class SessionPanelTests: XCTestCase {
+    @MainActor func testSharedRemoteColorsFollowDeviceAndAudioHintsStayOnToggles() throws {
+        let phone = ClientDeviceCapabilities(family: .phone)
+        let pad = ClientDeviceCapabilities(family: .pad)
+        XCTAssertEqual(phone.remoteCaption, Color.secondary)
+        XCTAssertEqual(phone.remoteTint, Color(uiColor: .systemBlue))
+        XCTAssertEqual(pad.remoteCaption, Color(uiColor: SessionInk.secondary))
+        XCTAssertEqual(pad.remoteTint, Color(uiColor: SessionInk.accent))
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("iPadZeroLagDisplay")
+        let panel = try String(contentsOf: root.appendingPathComponent("SessionPanelOverlay.swift"), encoding: .utf8)
+        let settings = try String(contentsOf: root.appendingPathComponent("SettingsView.swift"), encoding: .utf8)
+        XCTAssertEqual(panel.components(separatedBy: ".accessibilityHint(status)").count - 1, 2)
+        XCTAssertEqual(settings.components(separatedBy: ".accessibilityHint(status)").count - 1, 1)
+        let audio = try XCTUnwrap(panel.components(separatedBy: "case .audio:").last?.components(separatedBy: "case .actions:").first)
+        XCTAssertTrue(audio.contains("if !status.isEmpty"))
+        XCTAssertTrue(audio.contains(".foregroundStyle(.secondary)"))
+    }
+
     func testPhonePanelOnlyOffersRemoteTools() {
         XCTAssertEqual(PhonePanelSection.allCases.map(\.rawValue),
                        ["Input", "PC monitors", "Clipboard", "Audio", "PC actions"])
@@ -513,6 +531,32 @@ final class SessionPanelTests: XCTestCase {
         let retired = events
         input.releaseAll()
         XCTAssertEqual(events, retired, "Panel retirement must remain idempotent")
+    }
+
+    @MainActor func testVideoPickersGrowVerticallyAtNarrowAndAccessibilitySizes() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let network = NetworkManager(userDefaults: defaults, capabilities: .init(family: .pad))
+        defer { network.stopForTesting() }
+        network.controlSendForAudioTesting = { _, done in done(nil) }
+        _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 3, requestRemoteAudio: true)
+        await drainPanelPublications(network)
+        XCTAssertNotNil(network.remoteVideo)
+        func height(_ width: CGFloat, _ size: DynamicTypeSize) -> CGFloat {
+            let controller = UIHostingController(rootView: VStack(alignment: .leading, spacing: 6) {
+                RemoteVideoPicker(network: network)
+            }.environment(\.dynamicTypeSize, size))
+            let fit = controller.sizeThatFits(in: CGSize(width: width, height: 2000))
+            XCTAssertLessThanOrEqual(fit.width, width + 1)
+            return fit.height
+        }
+        let wide = height(600, .large)
+        XCTAssertGreaterThanOrEqual(wide, 88)
+        XCTAssertGreaterThan(height(268, .large), wide)
+        XCTAssertGreaterThan(height(268, .accessibility5), height(268, .large))
     }
 
     @MainActor func testCastStillUsesCursorOwnershipMessages() async {

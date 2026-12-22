@@ -31,6 +31,7 @@ final class ControlChannelWriter {
         let generation: UInt64
         let diagnostic: DiagnosticContext?
         let ready: (() -> Bool)?
+        var notifyDiscard = false
         let completion: (NWError?) -> Void
     }
 
@@ -50,10 +51,17 @@ final class ControlChannelWriter {
 
     func begin(generation: UInt64) {
         dispatchPrecondition(condition: .onQueue(queue))
+        let discarded = self.generation == generation ? pending.filter { $0.notifyDiscard } : []
         self.generation = generation
         pending.removeAll(keepingCapacity: true)
+        // Only opted-in controls need to retry on a same-connection reset.
+        for item in discarded { item.completion(.posix(.ECANCELED)) }
         if !sending { drain() }
     }
+
+    var isIdle: Bool { !sending && pending.isEmpty }
+
+    var canEnqueueReliable: Bool { reliableCount < Self.reliableCapacity }
 
     /// Returns false only when reliable backpressure reaches the fixed bound.
     /// State transitions therefore remain visible to the caller instead of being
@@ -62,10 +70,11 @@ final class ControlChannelWriter {
     func enqueue(
         _ data: Data,
         diagnostic: DiagnosticContext? = nil,
+        notifyDiscard: Bool = false,
         completion: @escaping (NWError?) -> Void = { _ in }
     ) -> Bool {
         dispatchPrecondition(condition: .onQueue(queue))
-        guard reliableCount < Self.reliableCapacity else {
+        guard canEnqueueReliable else {
             return false
         }
         pending.append(Pending(
@@ -74,6 +83,7 @@ final class ControlChannelWriter {
             generation: generation,
             diagnostic: diagnostic,
             ready: nil,
+            notifyDiscard: notifyDiscard,
             completion: completion))
         drain()
         return true

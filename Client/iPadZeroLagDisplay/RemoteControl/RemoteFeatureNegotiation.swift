@@ -135,6 +135,25 @@ struct RemoteFeatureNegotiation {
 
     static let knownFeatures: UInt64 = videoSelection | shutdownFeature | 0x1f | realtimeFeatures | remoteVideoStandby | RemoteWakeInfo.feature | phaseAFeatures | RemoteClipboardProtocol.features
     private var requestedFeatures: UInt64
+    private(set) var reconnectFeatures: UInt64 = 0
+    static let enhancedInput: UInt64 = 3
+    // After the five-second result deadline. The host can hold an offer for two windows of seven seconds.
+    private static let controlHold: TimeInterval = 10
+    private(set) var controlResumeAt: TimeInterval?
+    private var receivedLateResult = false
+    // Legacy pictures can arrive before the host has left its AVC selection window.
+    var blocksLegacyControls: Bool {
+        blocksLegacyMedia || (phase == .result && offeredAVC) || controlResumeAt != nil
+    }
+    var offeredAVC: Bool { requestedFeatures & Self.videoSelection != 0 }
+    var declinedUDP: Bool {
+        phase == .complete && requestedFeatures & Self.realtimeVideo != 0 && accepted & Self.realtimeVideo == 0
+    }
+    var declinedFeatures: UInt64 {
+        guard phase == .complete else { return 0 }
+        let options = RemoteClipboardProtocol.features | (offeredAVC ? 0 : Self.remoteSecureDesktopFeature)
+        return options & ~reconnectFeatures & ~accepted
+    }
     static let trackpadFeatures: UInt64 = 0x17
     static func trackpadSession() -> Self {
         Self(requestedFeatures: trackpadFeatures | remoteVideoStandby)
@@ -166,15 +185,21 @@ struct RemoteFeatureNegotiation {
         let deferred = RemoteClipboardProtocol.features | Self.realtimeFeatures | Self.videoSelection
         self.requestedFeatures = requestedFeatures & ~(Self.phaseAFeaturesEnabled ? deferred : deferred | Self.phaseAFeatures)
     }
-    private enum Phase { case initial, pong, result, legacy, complete }
+    private enum Phase { case initial, pong, result, timedOut, legacy, complete }
     private var phase: Phase = .initial
-    var negotiationSettled: Bool { phase == .complete || phase == .legacy }
+    var resultTimedOut: Bool { phase == .timedOut }
+    // Parser permission only. A timed-out request never changes accepted.
+    func discardLate(_ feature: UInt64) -> Bool {
+        resultTimedOut && requestedFeatures & feature == feature
+    }
+    var negotiationSettled: Bool { phase == .complete || phase == .legacy || resultTimedOut }
+    private var resultDeadline: TimeInterval = 0
     private var retryAt: TimeInterval = 0
     private var deadline: TimeInterval = 0
     private var retried = false
     private var probeChallenges: [Data: Bool] = [:]
     var nextPongDeadline: TimeInterval? {
-        if phase == .result && offeringAVC { return deadline }
+        if phase == .result { return offeringAVC ? deadline : resultDeadline }
         guard phase == .pong else { return nil }
         return retried ? deadline : retryAt
     }
@@ -216,7 +241,14 @@ struct RemoteFeatureNegotiation {
 
     // True requests one retry. Either outstanding pong can finish the probe before the deadline.
     mutating func expire(now: TimeInterval) -> Bool {
-        if phase == .result && offeringAVC && now >= deadline { lockLegacyVideo() }
+        if phase == .result {
+            if now >= deadline { lockLegacyVideo() }
+            if now >= resultDeadline {
+                phase = .timedOut
+                if offeredAVC { controlResumeAt = resultDeadline + Self.controlHold }
+            }
+        }
+        if let resume = controlResumeAt, now >= resume { controlResumeAt = nil }
         guard phase == .pong else { return false }
         if now >= deadline {
             lockLegacyVideo()
@@ -233,12 +265,16 @@ struct RemoteFeatureNegotiation {
                        requestRealtimeVideo: Bool = false, requestShutdown: Bool = false) -> Data? {
         guard phase == .pong else { return nil }
         guard now < deadline, flags & Self.supportedFlag != 0 else { lockLegacyVideo(); phase = .legacy; return nil }
+        resultDeadline = now + 5
         if staged {
             // Older target hosts reject bit 3 before intersecting their capabilities.
             if flags & RemoteTargetProtocol.stagedTouchPong == 0 { requestedFeatures &= ~UInt64(8) }
             phase = .result
             return RemoteFeaturesMessage(features: requestedFeatures).encode()
         }
+        // Remember skipped options separately from a missing clipboard marker or a refused grant.
+        if !requestClipboard { reconnectFeatures |= RemoteClipboardProtocol.features }
+        if !requestSecureDesktop && !offeringAVC { reconnectFeatures |= Self.remoteSecureDesktopFeature }
         if requestRemoteFiles, requestedFeatures & 3 == 3 { requestedFeatures |= Self.remoteFileFeature }
         if requestSecureDesktop { requestedFeatures |= Self.remoteSecureDesktopFeature | Self.remoteSasAvailabilityFeature }
         if requestRemoteAudio { requestedFeatures |= Self.remoteAudioFeature }
@@ -256,16 +292,28 @@ struct RemoteFeatureNegotiation {
         }
         phase = .result; return RemoteFeaturesMessage(features: requestedFeatures).encode()
     }
-    mutating func result(flags: UInt16, payload: Data, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
-        guard phase == .result else { return false }; phase = .legacy
+    mutating func result(flags: UInt16, payload: Data, now: TimeInterval? = nil) -> Bool {
+        guard phase == .result || (resultTimedOut && !receivedLateResult) else { return false }
+        if let now { _ = expire(now: now) }
+        if !resultTimedOut { phase = .legacy }
         guard flags == 0, let message = RemoteFeaturesMessage.decode(payload),
               staged ? RemoteTargetProtocol.validFeatures(message.features) : message.features & ~Self.knownFeatures == 0,
               message.features & ~requestedFeatures == 0,
               message.features & Self.realtimeTimedVideo == 0 || message.features & Self.realtimeVideo != 0,
               message.features & Self.remoteSasAvailabilityFeature == 0 || message.features & Self.remoteSecureDesktopFeature != 0,
               message.features & (4 | Self.remoteFileFeature) == 0 || message.features & 3 == 3 else { return false }
+        if resultTimedOut {
+            // A late grant is evidence of the host's input mode, never local authority.
+            receivedLateResult = true
+            if offeredAVC { controlResumeAt = (now ?? resultDeadline) + Self.controlHold }
+            if message.features & Self.enhancedInput != 0 { reconnectFeatures |= Self.enhancedInput }
+            return false
+        }
+        if offeredAVC && !offeringAVC && message.features & Self.videoSelection != 0 {
+            controlResumeAt = (now ?? resultDeadline) + Self.controlHold
+        }
         accepted = message.features
-        if !offeringAVC || now >= deadline { accepted &= ~Self.videoSelection }
+        if !offeringAVC { accepted &= ~Self.videoSelection }
         offeringAVC = false
         if accepted & (RemoteClipboardProtocol.features | 3) != (RemoteClipboardProtocol.features | 3) {
             accepted &= ~RemoteClipboardProtocol.features

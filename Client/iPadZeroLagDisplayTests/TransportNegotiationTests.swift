@@ -88,23 +88,198 @@ final class PairingReconnectRegressionTests: XCTestCase {
         let pc = fixture.pair(endpoint, identity: 1)
         let other = fixture.pair(service("B"), identity: 2)
         ClientStreamSettingsStore.saveRemoteVideo(.compatibility, hostID: other.hostID, defaults: fixture.defaults)
-        func check(_ expected: RemoteVideoPreference?, setting: RemoteVideoPreference? = nil) async {
+        fixture.defaults.set(false, forKey: RemoteUdpLane.preferenceKey)
+        func check(_ expected: RemoteVideoPreference?, setting: RemoteVideoPreference? = nil,
+                   udp: Bool? = nil, showsUDP: Bool = false) async {
             let read = expectation(description: "Saved video mode")
-            network.savedRemoteVideo(for: endpoint, setting: setting) { actual in
-                XCTAssertEqual(actual, expected)
+            network.savedRemoteVideo(for: endpoint, setting: setting, udp: udp) { actual in
+                XCTAssertEqual(actual?.codec, expected)
+                XCTAssertEqual(actual?.usesUDP, expected == nil ? nil : showsUDP)
                 read.fulfill()
             }
             await fulfillment(of: [read], timeout: 2)
         }
+        await check(.automatic)
+        await check(.automatic, udp: true, showsUDP: true)
         await check(.compatibility, setting: .compatibility)
-        await check(.compatibility)
-        await check(.automatic, setting: .automatic)
+        await check(.compatibility, udp: false)
+        await check(.automatic, setting: .automatic, showsUDP: true)
+        XCTAssertFalse(RemoteUdpLane.preferred(in: fixture.defaults))
+        XCTAssertFalse(ClientStreamSettingsStore.remoteVideoSettings(hostID: other.hostID, defaults: fixture.defaults).prefersUDP)
         XCTAssertEqual(ClientStreamSettingsStore.remoteVideo(hostID: other.hostID, defaults: fixture.defaults), .compatibility)
         XCTAssertEqual(network.connectionState, .idle)
         await check(.compatibility, setting: .compatibility)
         network.forgetTrustedHost(endpoint: endpoint)
-        await check(nil, setting: .compatibility)
+        await check(nil, setting: .compatibility, udp: true)
+        XCTAssertFalse(ClientStreamSettingsStore.remoteVideoSettings(hostID: pc.hostID, defaults: fixture.defaults).prefersUDP)
         XCTAssertEqual(ClientStreamSettingsStore.remoteVideo(hostID: pc.hostID, defaults: fixture.defaults), .automatic)
+    }
+
+    @MainActor func testTransportWithoutNegotiationPersistsWithoutRedialAndRejectsStaleEdits() async throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network, endpoint = videoEndpoint
+        let pc = fixture.pair(endpoint, identity: 1)
+        ClientStreamSettingsStore.saveRemoteUDP(false, hostID: pc.hostID, defaults: fixture.defaults)
+        network.dialForTesting = { _, _ in XCTFail("Transport must not reconnect") }
+        let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.setPairedHostForTesting(endpoint: endpoint, credential: pc)
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 3, requestUDP: true)
+        await drainMainQueue()
+        XCTAssertEqual(network.remoteVideo?.settings.usesUDP, false)
+        XCTAssertEqual(network.remoteVideo?.status, "HEVC over TCP")
+        network.setRemoteUDP(true, generation: owner.generation)
+        network.networkQueueForTesting.sync {}
+        await drainMainQueue()
+        XCTAssertEqual(network.remoteVideo?.status, "UDP applies at the next connection.")
+        XCTAssertEqual(network.remoteVideo?.liveUDP, false)
+        XCTAssertEqual(network.remoteVideo?.transportHint, "Applies at the next connection.")
+        XCTAssertEqual(network.remoteKeyboardGeneration, owner.generation)
+        network.stopForTesting()
+        await drainMainQueue()
+        XCTAssertNil(network.remoteVideo)
+
+        let other = fixture.pair(endpoint, identity: 2)
+        _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.setPairedHostForTesting(endpoint: endpoint, credential: other)
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 3, requestUDP: true)
+        network.setRemoteUDP(false, generation: owner.generation)
+        network.networkQueueForTesting.sync {}
+        await drainMainQueue()
+        XCTAssertEqual(network.remoteVideo?.settings.usesUDP, true)
+        XCTAssertEqual(network.remoteVideo?.status, "UDP is unavailable on this PC. Using TCP.")
+        XCTAssertEqual(network.remoteVideo?.transportHint, network.remoteVideo?.status)
+        for id in [pc.hostID, other.hostID] {
+            XCTAssertTrue(ClientStreamSettingsStore.remoteVideoSettings(hostID: id, defaults: fixture.defaults).usesUDP)
+        }
+    }
+
+    @MainActor func testLateInputGrantReconnectRequiresUserAndCurrentVerifiedPC() async throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network, endpoint = videoEndpoint
+        let pc = fixture.pair(endpoint, identity: 1)
+        let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: nil)
+        network.setPairedHostForTesting(endpoint: endpoint, credential: pc)
+        network.dialForTesting = { _, _ in XCTFail("Unexpected automatic reconnect") }
+        network.expireRemoteFeaturesForTesting(generation: owner.generation)
+        network.receiveIdentityWireForTesting(type: .remoteFeaturesResult, payload: RemoteFeaturesMessage(features: 1).encode())
+        let controls = RemoteFeatureNegotiation.enhancedInput
+        network.reconnectForFeature(controls, generation: owner.generation &+ 1) { XCTFail() }
+        network.networkQueueForTesting.sync {}
+        await drainMainQueue()
+        XCTAssertEqual((network.remoteFeatureOptions?.reconnect ?? 0) & controls, controls)
+        XCTAssertEqual(network.acceptedRemoteFeaturesForTesting, 0)
+        XCTAssertEqual(network.remoteKeyboardGeneration, owner.generation)
+        let dial = expectation(description: "Explicit controls reconnect")
+        network.dialForTesting = { target, pin in
+            XCTAssertEqual(target, endpoint)
+            XCTAssertEqual(pin, pc.fingerprint)
+            dial.fulfill()
+        }
+        network.reconnectForFeature(controls, generation: owner.generation) { XCTFail() }
+        await fulfillment(of: [dial], timeout: 2)
+    }
+
+    @MainActor func testClipboardAndSecurityReconnectOnlyForSkippedRequests() async throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network, endpoint = videoEndpoint
+        let pc = fixture.pair(endpoint, identity: 1)
+        let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.setPairedHostForTesting(endpoint: endpoint, credential: pc)
+        network.beginTransferWriterForTesting()
+        let clipboard = RemoteClipboardProtocol.features
+        let secure = RemoteFeatureNegotiation.remoteSecureDesktopFeature
+        network.dialForTesting = { _, _ in XCTFail("An edit or declined grant must not reconnect") }
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 3, requestSecureDesktop: true, requestClipboard: true)
+        network.setRemoteClipboardEnabled(true)
+        fixture.defaults.set(true, forKey: RemoteSecureDesktopState.preferenceKey)
+        await drainMainQueue()
+        XCTAssertEqual(network.remoteFeatureOptions?.declined, clipboard | secure)
+        XCTAssertEqual(network.remoteFeatureOptions?.reconnect, 0)
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 3 | clipboard | secure,
+                                             requestSecureDesktop: true, requestClipboard: true)
+        await drainMainQueue()
+        XCTAssertEqual(network.remoteFeatureOptions?.declined, 0)
+        XCTAssertEqual(network.remoteFeatureOptions?.reconnect, 0)
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 0x103, requestRemoteFiles: true)
+        network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: 1, desktopEpoch: 1,
+            left: 0, top: 0, width: 100, height: 100), keyframe: true)
+        await drainMainQueue()
+        XCTAssertEqual(network.remoteFeatureOptions?.reconnect, clipboard | secure)
+        XCTAssertEqual(network.remoteFeatureOptions?.declined, 0)
+        network.requestRemoteFiles(scope: network.transferActionScope)
+        network.networkQueueForTesting.sync {}
+        let confirm = expectation(description: "Confirm interrupted file request")
+        network.reconnectForFeature(clipboard, generation: owner.generation) { confirm.fulfill() }
+        await fulfillment(of: [confirm], timeout: 2)
+        XCTAssertEqual(network.remoteKeyboardGeneration, owner.generation)
+        let dial = expectation(description: "Reconnect to the verified PC")
+        network.dialForTesting = { target, pin in
+            XCTAssertEqual(target, endpoint)
+            XCTAssertEqual(pin, pc.fingerprint)
+            dial.fulfill()
+        }
+        network.reconnectForFeature(secure, generation: owner.generation, confirmed: true) { XCTFail() }
+        await fulfillment(of: [dial], timeout: 2)
+    }
+
+    @MainActor func testPhoneFeatureReconnectResumesOnlyTheCurrentVerifiedPC() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let phone = NetworkManager(userDefaults: defaults, capabilities: .init(family: .phone))
+        defer { phone.stopForTesting() }
+        phone.installTrustedHostStoresForTesting(credentials: Backing(), pins: Backing())
+        let name = UUID().uuidString.lowercased()
+        let endpoint = try XCTUnwrap(DashboardPeer.endpoint(name, port: NetworkManager.remoteControlPort))
+        let fingerprint = String(repeating: "A", count: 64)
+        defaults.set(["host": name, "fingerprint": fingerprint], forKey: "ScreenCasting.phone.remoteResume.v1")
+        phone.controlSendForAudioTesting = { _, done in done(nil) }
+        let owner = phone.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        phone.setPairedHostForTesting(endpoint: endpoint, credential: TrustedHostCredential(
+            fingerprint: fingerprint, hostID: Data(count: 16), deviceID: Data(), secret: Data(), sessionID: Data()))
+        phone.beginTransferWriterForTesting()
+        phone.beginRemoteMonitorForTesting(acceptedFeatures: 3)
+        await drainMainQueue()
+        let clip = RemoteClipboardProtocol.features
+        XCTAssertEqual(phone.remoteFeatureOptions?.reconnect, clip | RemoteFeatureNegotiation.remoteSecureDesktopFeature)
+        phone.dialForTesting = { _, _ in XCTFail("Stale or disabled option reconnected") }
+        phone.reconnectForFeature(clip, generation: owner.generation) { XCTFail() }
+        phone.networkQueueForTesting.sync {}
+        phone.setRemoteClipboardEnabled(true)
+        phone.reconnectForFeature(clip, generation: owner.generation &+ 1) { XCTFail() }
+        phone.networkQueueForTesting.sync {}
+        let dial = expectation(description: "Phone resume")
+        phone.dialForTesting = { target, pin in
+            XCTAssertEqual(target, endpoint)
+            XCTAssertEqual(pin, fingerprint)
+            dial.fulfill()
+        }
+        phone.reconnectForFeature(clip, generation: owner.generation) { XCTFail() }
+        await fulfillment(of: [dial], timeout: 2)
+    }
+
+    @MainActor func testPadRemoteAudioFollowsNegotiatedCodecIncludingHEVCFallback() async throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network
+        _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 0x04000003, offerAVC: true)
+        await drainMainQueue()
+        XCTAssertEqual(network.remoteVideo?.selectedAVC, true)
+        XCTAssertNil(network.remoteAudioStatus)
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 3, offerAVC: true)
+        await drainMainQueue()
+        XCTAssertEqual(network.remoteVideo?.selectedAVC, false)
+        XCTAssertEqual(network.remoteAudioStatus, "Turning audio on requires a reconnect.")
+        XCTAssertFalse(network.remoteAudioPreferred)
     }
 
     func testLiveRemoteVideoRedialsTrustedPCBothWays() throws {
@@ -131,6 +306,51 @@ final class PairingReconnectRegressionTests: XCTestCase {
         }
     }
 
+    func testSameIdentityPINRepairRequestsSavedTransportInBothDirections() throws {
+        for enabled in [true, false] {
+            let (fixture, cleanup) = try videoFixture()
+            defer { cleanup() }
+            let network = fixture.network
+            let pc = fixture.pair(videoEndpoint, identity: 1)
+            fixture.defaults.set(!enabled, forKey: RemoteUdpLane.preferenceKey)
+            ClientStreamSettingsStore.saveRemoteUDP(enabled, hostID: pc.hostID, defaults: fixture.defaults)
+            let pin = expectation(description: "PIN sent")
+            let probe = expectation(description: "Feature probe after PIN pairing")
+            let request = expectation(description: "Remote feature request")
+            var challenge: Data?
+            network.controlSendForAudioTesting = { data, done in
+                defer { done(nil) }
+                if data.count == 8 { pin.fulfill() }
+                guard data.count >= WireProtocol.headerSize else { return }
+                if data[5] == WireMessageType.ping.rawValue,
+                   data.loadLittleEndian(UInt16.self, at: 6) & RemoteFeatureNegotiation.supportedFlag != 0 {
+                    challenge = Data(data.dropFirst(WireProtocol.headerSize))
+                    probe.fulfill()
+                } else if data[5] == WireMessageType.remoteFeaturesRequest.rawValue {
+                    let message = RemoteFeaturesMessage.decode(Data(data.dropFirst(WireProtocol.headerSize)))
+                    XCTAssertNotNil(message)
+                    XCTAssertEqual((message?.features ?? 0) & RemoteFeatureNegotiation.realtimeVideo != 0, enabled)
+                    request.fulfill()
+                }
+            }
+            _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+            network.beginTransferWriterForTesting()
+            network.configureAuthenticationForTesting(confirmed: true, fingerprint: pc.fingerprint,
+                endpoint: videoEndpoint, credentials: fixture.credentials, pins: fixture.pins)
+            network.receiveIdentityWireForTesting(type: .pairingRequired, payload: Data([0]))
+            network.sendAuthPIN("1234")
+            wait(for: [pin], timeout: 2)
+            network.receiveIdentityWireForTesting(type: .authResult, payload: Data([1]),
+                flags: WireProtocol.realtimeNegotiationSupportedFlag)
+            network.receiveIdentityWireForTesting(type: .pairingSuccess,
+                payload: pc.hostID + pc.deviceID + Data(repeating: 3, count: 48))
+            wait(for: [probe], timeout: 2)
+            let pong = try XCTUnwrap(network.networkQueueForTesting.sync { challenge })
+            network.receiveIdentityWireForTesting(type: .pong, payload: pong, flags: RemoteFeatureNegotiation.supportedFlag)
+            wait(for: [request], timeout: 2)
+        }
+    }
+
     func testRemoteVideoProbeOnlyForCompatibilityAndNewPairingClearsPins() throws {
         let (fixture, cleanup) = try videoFixture()
         defer { cleanup() }
@@ -148,6 +368,9 @@ final class PairingReconnectRegressionTests: XCTestCase {
             XCTAssertEqual(probes, mode == .automatic ? 0 : 1)
         }
         ClientStreamSettingsStore.saveRemoteVideo(.compatibility, hostID: replacement, defaults: fixture.defaults)
+        for id in [pc.hostID, replacement] {
+            ClientStreamSettingsStore.saveRemoteUDP(false, hostID: id, defaults: fixture.defaults)
+        }
         network.receiveIdentityWireForTesting(type: .pairingRequired, payload: Data([0]))
         network.sendAuthPIN("1234")
         network.networkQueueForTesting.sync {}
@@ -158,6 +381,7 @@ final class PairingReconnectRegressionTests: XCTestCase {
         XCTAssertEqual(TrustedHostCredentialStore(backing: fixture.credentials).load(fingerprint: pc.fingerprint)?.hostID, replacement)
         for id in [pc.hostID, replacement] {
             XCTAssertEqual(ClientStreamSettingsStore.remoteVideo(hostID: id, defaults: fixture.defaults), .automatic)
+            XCTAssertTrue(ClientStreamSettingsStore.remoteVideoSettings(hostID: id, defaults: fixture.defaults).usesUDP)
         }
     }
 
@@ -171,7 +395,7 @@ final class PairingReconnectRegressionTests: XCTestCase {
         return owner
     }
 
-    @MainActor func testRemoteVideoFailureStopsRetriesAndOffersAutomaticRecovery() async throws {
+    @MainActor func testRemoteVideoFailureStopsRetriesAndOffersHEVCRecovery() async throws {
         for reason: UInt8 in [1, 2, 3] {
             let (fixture, cleanup) = try videoFixture()
             defer { cleanup() }
@@ -185,11 +409,11 @@ final class PairingReconnectRegressionTests: XCTestCase {
             network.receiveIdentityWireForTesting(type: .videoFailureV1, payload: failure)
             await drainMainQueue()
             XCTAssertEqual(network.connectionState, .disconnected(reason:
-                "H.264 video unavailable on this PC. Choose Automatic video and reconnect."))
+                "H.264 video unavailable on this PC. Choose HEVC and reconnect."))
             XCTAssertEqual(network.reconnectAttemptForTesting, 0)
             let saved = expectation(description: "Switch back after failure")
             network.savedRemoteVideo(for: videoEndpoint, setting: .automatic) { mode in
-                XCTAssertEqual(mode, .automatic)
+                XCTAssertEqual(mode?.codec, .automatic)
                 saved.fulfill()
             }
             await fulfillment(of: [saved], timeout: 2)
@@ -2266,7 +2490,7 @@ final class ClientStreamSettingsPreferenceTests: XCTestCase {
     func testRemoteSettingsControlsReportUnsupportedFeaturesAndKeepBitrateAvailable() {
         XCTAssertFalse(ClientStreamSettingsPreference.supportsAudioAndAuto(remote: true))
         XCTAssertTrue(ClientStreamSettingsPreference.supportsAudioAndAuto(remote: false))
-        XCTAssertEqual(ClientStreamSettingsPreference.remoteUnsupportedReason, "PC audio is not available in remote sessions.")
+        XCTAssertEqual(ClientStreamSettingsPreference.remoteUnsupportedReason, "H.264 on iPad has no PC audio.")
     }
 
     func testBitrateV1CeilingAndHostState() {

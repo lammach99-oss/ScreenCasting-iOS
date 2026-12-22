@@ -88,13 +88,22 @@ public enum RemoteHostCommand: UInt8 {
 
     static let shutdownWarning = "Unsaved work may be lost. Wake can turn it back on only if Wake on LAN works from shut down on that PC."
 
-    static func shutdownFeedback(_ payload: Data) -> String? {
-        guard payload.count == 3, payload.starts(with: [1, shutdown.rawValue]) else { return nil }
-        switch payload.last {
-        case 1: return "The PC refused to shut down."
-        case 2: return "The PC couldn't shut down."
-        default: return nil
+    static func failure(_ payload: Data, features: UInt64) -> (title: String, message: String)? {
+        guard payload.count == 3, payload.first == 1,
+              let id = payload.dropFirst().first, let command = Self(rawValue: id),
+              let status = payload.last, status == 1 || status == 2 else { return nil }
+        let title: String
+        switch command {
+        case .shutdown:
+            guard RemoteFeatureNegotiation.supportsShutdown(features) else { return nil }
+            return ("Shut down", status == 1 ? "The PC refused to shut down." : "The PC couldn't shut down.")
+        case .secureAttention:
+            title = "Ctrl+Alt+Del"
+            if status == 1 { return (title, "Ctrl+Alt+Del is unavailable.") }
+        case .lock: title = "Lock"
+        case .restart: title = "Restart"
         }
+        return (title, status == 1 ? "The PC refused \(title)." : "\(title) didn't run on the PC.")
     }
 
     func allowed(features: UInt64, confirmed: Bool) -> Bool {

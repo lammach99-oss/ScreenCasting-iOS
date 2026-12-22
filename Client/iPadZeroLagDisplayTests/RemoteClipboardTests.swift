@@ -67,6 +67,43 @@ final class ClipboardProviderReadTests: XCTestCase {
         }
     }
 
+    @MainActor func testAutomaticReadFailurePausesAcrossGrantsUntilExplicitRetry() async throws {
+        let type = UTType.utf8PlainText
+        let provider = makeProvider(type, file: FileManager.default.temporaryDirectory)
+        provider.file = nil
+        let sent = expectation(description: "Retry sends a new copy")
+        let (reader, change, grant) = makeReader(provider, type: type) { _ in sent.fulfill() }
+        defer { reader.update(supported: false, grant: nil, reason: .ok) }
+        func copy() {
+            change()
+            reader.pollForTesting(grant: grant)
+            reader.pollForTesting(grant: grant)
+        }
+        reader.setAutomatic(true)
+        copy()
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { done.resume() }
+        }
+        XCTAssertFalse(reader.automatic)
+        XCTAssertTrue(reader.automaticPause?.contains("paste permission") == true)
+        reader.update(supported: true, grant: nil, reason: .ok)
+        reader.update(supported: true, grant: grant, reason: .ok)
+        reader.setAutomatic(true, restoring: true)
+        copy()
+        XCTAssertEqual(provider.fileReads, 1)
+        XCTAssertNotNil(reader.automaticPause)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data([65]).write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        provider.file = url
+        reader.setAutomatic(false)
+        reader.setAutomatic(true)
+        copy()
+        await fulfillment(of: [sent], timeout: 2)
+        XCTAssertTrue(reader.automatic)
+        XCTAssertNil(reader.automaticPause)
+    }
+
     @MainActor func testManualAndAutomaticSendValidFileBackedText() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let expected = Data([65, 10, 66])
@@ -550,6 +587,30 @@ final class CastingClipboardIntegrationTests: XCTestCase {
             return XCTFail("Expected automatic iPad offer")
         }
         XCTAssertEqual(automaticOffer.digest, Data(SHA256.hash(data: nextCopy)))
+    }
+
+    @MainActor func testUnavailableProviderPausesWithoutChangingSavedChoice() async throws {
+        let host = Host()
+        var revision = 0, reads = 0
+        host.manager.clipboardReadSourceForTesting = .init(changeCount: { revision }, itemCount: { 1 },
+            types: { [UTType.utf8PlainText.identifier] }, providers: { reads += 1; return [] })
+        host.start()
+        defer { host.stop() }
+        let owner = host.manager.beginRemoteClipboardForTesting()
+        _ = try await grantRemoteClipboard(host, owner: owner)
+        let reader = host.manager.remoteClipboardPasteboard
+        XCTAssertTrue(reader.automatic)
+        for _ in 0..<2 {
+            revision += 1
+            reader.pollForTesting()
+            reader.pollForTesting()
+        }
+        XCTAssertEqual(reads, 1)
+        XCTAssertTrue(host.manager.automaticClipboardSending)
+        XCTAssertFalse(reader.automatic)
+        XCTAssertTrue(reader.automaticPause?.contains("paused") == true)
+        XCTAssertTrue(reader.automaticPause?.contains("Settings") == true)
+        XCTAssertTrue(reader.automaticPause?.contains("off and on") == true)
     }
 
     @MainActor func testRemoteMissedCopyHasNoTransferAndGrantStillAcceptsOffers() async throws {

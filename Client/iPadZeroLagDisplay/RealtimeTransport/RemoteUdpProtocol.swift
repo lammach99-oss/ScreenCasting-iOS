@@ -69,16 +69,28 @@ enum RemoteUdpProtocol {
             viewerSalt.resetBytes(in: 0..<viewerSalt.count)
         }
 
-        fileprivate func record(_ op: Opcode, value: UInt32, length: Int) -> Data {
-            var d = Data(count: length)
+        var header: Data {
+            var d = Data(count: 44)
             d[0] = 1
-            d[1] = op.rawValue
+            d[1] = Opcode.offer.rawValue
             d.replaceSubrange(4..<20, with: sessionID)
             d.replaceSubrange(20..<36, with: laneID)
-            d.storeLittleEndian(op.epoch, at: 36)
-            d.storeLittleEndian(value, at: 44)
+            d.storeLittleEndian(epoch, at: 36)
             return d
         }
+
+        fileprivate func record(_ op: Opcode, value: UInt32, length: Int) -> Data {
+            RemoteUdpProtocol.record(header, op, value: value, length: length)
+        }
+    }
+
+    private static func record(_ header: Data, _ op: Opcode, value: UInt32, length: Int) -> Data {
+        var d = header
+        d.count = length
+        d[1] = op.rawValue
+        d.storeLittleEndian(op.epoch, at: 36)
+        d.storeLittleEndian(value, at: 44)
+        return d
     }
 
     struct Control: Equatable {
@@ -92,23 +104,30 @@ enum RemoteUdpProtocol {
         }
 
         init?(_ payload: Data, for offer: Offer, flags: UInt16 = 0) {
-            guard flags == 0, payload.count == 48 else { return nil }
+            self.init(payload, header: offer.header, flags: flags)
+        }
+
+        init?(_ payload: Data, header: Data, flags: UInt16 = 0) {
+            guard flags == 0, payload.count == 48, header.count == 44 else { return nil }
             let d = Data(payload)
             guard d[0] == 1, let op = Opcode(rawValue: d[1]), d[2] == 0, d[3] == 0,
-                  d[4..<20] == offer.sessionID, d[20..<36] == offer.laneID,
+                  d[4..<36] == header[4..<36],
                   d.loadLittleEndian(UInt64.self, at: 36) == op.epoch else { return nil }
             self.init(op, value: d.loadLittleEndian(UInt32.self, at: 44))
         }
 
-        func encode(for offer: Offer) -> Data { offer.record(opcode, value: value, length: 48) }
+        func encode(for offer: Offer) -> Data { encode(header: offer.header) }
+        func encode(header: Data) -> Data { RemoteUdpProtocol.record(header, opcode, value: value, length: 48) }
     }
 
     struct Window {
         let timestamp, id, received, lost, late, reordered, maxReorderDepth, jitterUs: UInt32
         let transitTrendUs: Int32
 
-        func encode(for offer: Offer) -> Data {
-            var d = offer.record(.window, value: timestamp, length: 80)
+        func encode(for offer: Offer) -> Data { encode(header: offer.header) }
+
+        func encode(header: Data) -> Data {
+            var d = RemoteUdpProtocol.record(header, .window, value: timestamp, length: 80)
             d.storeLittleEndian(id, at: 48)
             d.storeLittleEndian(received, at: 52)
             d.storeLittleEndian(lost, at: 56)

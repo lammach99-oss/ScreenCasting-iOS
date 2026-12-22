@@ -334,6 +334,7 @@ struct SessionConnectionPresentation {
 
     var body: some View {
         OverlaySurface(owner: self)
+        .modifier(CommandFailureAlert(network: networkManager))
         .environment(\.colorScheme, .dark)
         .tint(Color(ink: SessionInk.accent))
         .onReceive(NotificationCenter.default.publisher(for: .showSessionSpecialKeys, object: inputSession)) { _ in
@@ -1179,13 +1180,13 @@ struct SessionConnectionPresentation {
                     get: { manager.remoteClipboardEnabled },
                     set: { manager.setRemoteClipboardEnabled($0) }))
                     .font(.subheadline)
-                    .tint(Color(ink: SessionInk.accent))
+                    .tint(manager.capabilities.remoteTint)
                     .frame(minHeight: 44)
                 if manager.remoteClipboardEnabled {
                     if pasteboard.reason == .hostDisallowed {
                         Text("Clipboard sync is off on the PC.")
                             .font(.footnote)
-                            .foregroundStyle(Color(ink: SessionInk.secondary))
+                            .foregroundStyle(manager.capabilities.remoteCaption)
                     }
                     if pasteboard.canSend {
                         VStack(alignment: .leading, spacing: 8) {
@@ -1194,10 +1195,10 @@ struct SessionConnectionPresentation {
                                 .frame(height: 44)
                         }
                     }
-                    if let notice = pasteboard.transferNotice {
+                    if let notice = pasteboard.automaticPause ?? pasteboard.transferNotice {
                         Text(notice)
                             .font(.footnote)
-                            .foregroundStyle(Color(ink: SessionInk.secondary))
+                            .foregroundStyle(manager.capabilities.remoteCaption)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -1229,12 +1230,19 @@ struct SessionConnectionPresentation {
         }
 
         var body: some View {
-            RemoteVideoPicker(network: owner.networkManager)
+            RemoteReconnectHint(network: network, feature: RemoteFeatureNegotiation.enhancedInput)
+            if owner.networkManager.remoteVideo != nil {
+                VStack(alignment: .leading, spacing: 6) {
+                    RemoteVideoPicker(network: owner.networkManager)
+                }
+                .font(.subheadline)
+            }
             RemoteClipboardSection(manager: owner.networkManager, pasteboard: owner.networkManager.remoteClipboardPasteboard)
             if let status = owner.networkManager.remoteAudioStatus {
                 Toggle("Play PC audio on iPad", isOn: Binding(
                     get: { owner.networkManager.remoteAudioPreferred },
                     set: { owner.networkManager.setRemoteAudioPreferred($0) }))
+                    .accessibilityHint(status)
                     .font(.subheadline)
                     .tint(Color(ink: SessionInk.accent))
                     .frame(minHeight: 44)
@@ -1243,6 +1251,7 @@ struct SessionConnectionPresentation {
                         .font(.footnote)
                         .foregroundStyle(Color(ink: SessionInk.secondary))
                         .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityHidden(true) // The toggle hint already says it.
                 }
             }
             SecureControlToggle(network: owner.networkManager,
@@ -1267,7 +1276,6 @@ struct SessionConnectionPresentation {
                             .disabled(!canControl)
                     }
                 }
-                .modifier(ShutdownFailureAlert(network: network))
                 .confirmationDialog(pending?.command == .shutdown ? "Shut down the PC?" : "Restart the PC?",
                                     isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
                                     titleVisibility: .visible, presenting: pending) { request in
@@ -1738,16 +1746,73 @@ struct CaptureAvailabilityNotice: View {
 }
 
 
-private struct ShutdownFailureAlert: ViewModifier {
+// A result can arrive before UIKit finishes dismissing a confirmation. Observe
+// only this window, and only while a failure is waiting for its presenter.
+@MainActor private struct CommandAlertReady: UIViewRepresentable {
+    let ready: () -> Void
+
+    final class Probe: UIView {
+        var ready: (() -> Void)?
+        private var link: CADisplayLink?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            stop()
+            guard window != nil else { return }
+            let link = CADisplayLink(target: self, selector: #selector(checkPresenter(_:)))
+            self.link = link
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 5, maximum: 15, preferred: 10)
+            link.add(to: .main, forMode: .common)
+        }
+
+        func stop() {
+            link?.invalidate()
+            link = nil
+        }
+
+        @objc private func checkPresenter(_ sender: CADisplayLink) {
+            // UIKit drops an alert whose own presenter already shows a sheet, popover or alert.
+            var responder: UIResponder? = self
+            while let next = responder, !(next is UIViewController) { responder = next.next }
+            guard let owner = responder as? UIViewController, owner.presentedViewController == nil,
+                  !owner.isBeingPresented, !owner.isBeingDismissed, owner.transitionCoordinator == nil else { return }
+            stop()
+            ready?()
+        }
+    }
+
+    func makeUIView(context: Context) -> Probe { Probe() }
+    func updateUIView(_ view: Probe, context: Context) { view.ready = ready }
+    static func dismantleUIView(_ view: Probe, coordinator: ()) { view.stop() }
+}
+
+@MainActor private struct CommandFailureAlert: ViewModifier {
     @ObservedObject var network: NetworkManager
+    var enabled = true
+    @State private var snapshot: NetworkManager.CommandFailure?
 
     func body(content: Content) -> some View {
-        content.alert("Shut down", isPresented: Binding(
-            get: { network.shutdownFailure != nil },
-            set: { if !$0 { network.shutdownFailure = nil } })) {
-                Button("OK") { network.shutdownFailure = nil }
-            } message: {
-                Text(network.shutdownFailure ?? "")
+        let failure = network.commandFailure?.presentable(generation: network.remoteKeyboardGeneration, enabled: enabled)
+        let shown = snapshot
+        return content.background {
+            if let failure, failure.id != shown?.id {
+                CommandAlertReady {
+                    guard network.commandFailure?.id == failure.id,
+                          network.remoteKeyboardGeneration == failure.generation else { return }
+                    snapshot = failure
+                }
+                .id(failure.id)
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
+            }
+        }
+        .alert(shown?.title ?? "PC command", isPresented: Binding(
+            get: { shown != nil && shown?.id == failure?.id },
+            set: { if !$0, enabled, let shown { network.dismissCommandFailure(shown.id) } }),
+            presenting: shown) { _ in
+                Button("OK", role: .cancel) {}
+            } message: { item in
+                Text(item.message)
             }
     }
 }
@@ -1771,7 +1836,7 @@ private struct SecureControlToggle: View {
                     }))
                     .disabled(disabled)
                     .font(.subheadline)
-                    .tint(Color(ink: SessionInk.accent))
+                    .tint(network.capabilities.remoteTint)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(minHeight: 44)
                     .accessibilityHint(disabled ? guidance : "")
@@ -2003,6 +2068,7 @@ enum PhonePanelSection: String, CaseIterable {
     @StateObject private var remote = RemoteSessionInputState()
     @StateObject private var viewport = LocalViewportControls()
     @State private var panel = false
+    @State private var panelPresented = false
     @State private var frameGeneration: UInt64?
     @State private var afterPanel: PanelAction?
     @State private var guide = false
@@ -2126,8 +2192,14 @@ enum PhonePanelSection: String, CaseIterable {
                 collapsed = PhonePCPreferences.railCollapsed(for: pc)
                 zoomLocked = PhonePCPreferences.zoomLocked(for: pc)
             }
-            .sheet(isPresented: $panel, onDismiss: performPanelAction) {
+            .modifier(CommandFailureAlert(network: network, enabled: !panel && !panelPresented))
+            .sheet(isPresented: $panel, onDismiss: {
+                panelPresented = false
+                performPanelAction()
+            }) {
                 sessionPanel.presentationDetents([.medium, .large]).modifier(PhonePrivacyCover())
+                    .onAppear { panelPresented = true }
+                    .modifier(CommandFailureAlert(network: network, enabled: panel))
             }
             .sheet(isPresented: $guide) {
                 PhoneGestureGuide(zoomLocked: zoomLocked) {
@@ -2424,12 +2496,16 @@ enum PhonePanelSection: String, CaseIterable {
                 Section(section.rawValue) {
                     Toggle("Play PC audio", isOn: Binding(get: { network.remoteAudioPreferred },
                                                         set: { network.setRemoteAudioPreferred($0) }))
-                    Text(status)
+                        .accessibilityHint(status)
+                    if !status.isEmpty {
+                        Text(status).font(.footnote).foregroundStyle(.secondary).accessibilityHidden(true)
+                    }
                 }
             }
         case .actions:
             Section(section.rawValue) {
-                SecureControlToggle(network: network, captionColor: .primary) { panel = false }
+                RemoteReconnectHint(network: network, feature: RemoteFeatureNegotiation.enhancedInput)
+                SecureControlToggle(network: network, captionColor: .secondary) { panel = false }
                 if actions.secureAttention {
                     Button("Ctrl+Alt+Del") { network.sendRemoteCommand(.secureAttention) }.disabled(paused)
                 }
@@ -2466,7 +2542,6 @@ enum PhonePanelSection: String, CaseIterable {
             .navigationTitle("Session")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { panel = false } }
-            .modifier(ShutdownFailureAlert(network: network))
             .confirmationDialog(command == .shutdown ? "Shut down the PC?" : (command?.rawValue ?? ""), isPresented: Binding(
                 get: { command != nil }, set: { if !$0 { command = nil } }), titleVisibility: .visible,
                 presenting: command) { action in

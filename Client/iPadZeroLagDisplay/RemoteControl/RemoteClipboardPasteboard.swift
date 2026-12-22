@@ -32,6 +32,7 @@ final class RemoteClipboardPasteboard: ObservableObject {
     @Published private(set) var canSend = false
     @Published private(set) var reason: Wire.Reason = .ok
     @Published private(set) var automatic = false
+    @Published private(set) var automaticPause: String?
     @Published private(set) var transferNotice: String?
 
     private let authority: RemoteClipboardAuthority
@@ -127,7 +128,18 @@ final class RemoteClipboardPasteboard: ObservableObject {
         update(supported: supported, grant: nil, reason: .ok)
     }
 
-    func setAutomatic(_ enabled: Bool) {
+    private func pauseAutomatic() {
+        setAutomatic(false)
+        automaticPause = "Can't read clipboard. Auto-send paused. Check paste permission. In Settings, turn auto-send off and on."
+        transferNotice = automaticPause
+    }
+
+    func setAutomatic(_ enabled: Bool, restoring: Bool = false) {
+        if restoring && automaticPause != nil { return }
+        if automaticPause != nil {
+            automaticPause = nil
+            transferNotice = nil
+        }
         if automatic == enabled { return }
         automatic = enabled && canSend
         pendingAutomaticRevision = nil
@@ -254,8 +266,7 @@ final class RemoteClipboardPasteboard: ObservableObject {
         guard providers.count == 1,
               let providerType = Self.representation(providers[0].registeredTypeIdentifiers),
               providerType.format == selected.format else {
-            setAutomatic(false)
-            transferNotice = "Automatic sending stopped. Use the paste button or check iPad Settings."
+            pauseAutomatic()
             return
         }
         load(providers[0], selected: providerType, revision: count, grant: grant, automatic: true)
@@ -290,10 +301,13 @@ final class RemoteClipboardPasteboard: ObservableObject {
                 guard self.grant == grant, self.authority.allows(grant, direction: 1), !self.ownWritePending,
                       self.readSource.changeCount() == revision else { return }
                 guard let content, content.bytes.count <= grant.maxBytes else {
-                    if automatic && unavailable { self.setAutomatic(false) }
+                    if automatic && unavailable {
+                        self.pauseAutomatic()
+                        return
+                    }
                     self.transferNotice = unavailable
-                        ? "CouldnÃ¢â‚¬â„¢t read this copy. Check paste permission or use the paste button."
-                        : "This clipboard item couldnÃ¢â‚¬â„¢t be sent."
+                        ? "Couldn't read this copy. Check paste permission or use the paste button."
+                        : "This clipboard item couldn't be sent."
                     return
                 }
                 self.send(grant, revision, content, automatic)

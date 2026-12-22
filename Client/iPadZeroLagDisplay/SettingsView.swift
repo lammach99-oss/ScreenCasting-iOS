@@ -71,7 +71,7 @@ import SwiftUI
     @State private var isTransferPresented = false
     @State private var isDeletingClientLogs = false
     @State private var clientLogDeletionMessage: String?
-    @AppStorage(RemoteUdpLane.preferenceKey) private var fasterRemoteVideo = true
+    @AppStorage(RemoteUdpLane.preferenceKey) private var phoneVideoUDP = true
     @AppStorage(ClientPreferenceKeys.showPerformanceHUD)
     private var showPerformanceHUD: Bool = true
     @AppStorage(ClientPreferenceKeys.gameModeEnabled)
@@ -81,8 +81,7 @@ import SwiftUI
 
     private var rowBackground: Color { phone ? Color(uiColor: .secondarySystemGroupedBackground) : Color(uiColor: SessionInk.surface) }
     private var secondary: Color { phone ? .secondary : Color(uiColor: SessionInk.secondary) }
-    /// Switches and controls share the one signal-blue accent.
-    private let switchTint = Color(uiColor: SessionInk.accent)
+    private var switchTint: Color { networkManager.capabilities.remoteTint }
     private var supportsAudioAndAuto: Bool {
         ClientStreamSettingsPreference.supportsAudioAndAuto(remote: networkManager.isRemoteControlSession)
     }
@@ -126,7 +125,7 @@ import SwiftUI
                 Section("Connection") {
                     IdleTimeoutSettings()
                     PhoneConnectionQuality(network: networkManager)
-                    SecurityScreenPreference()
+                    SecurityScreenPreference(network: networkManager)
                 }
             case .clipboard:
                 ClipboardSection(manager: networkManager, pasteboard: networkManager.remoteClipboardPasteboard,
@@ -232,7 +231,7 @@ import SwiftUI
             }
         }
         .preferredColorScheme(phone ? nil : .dark)
-        .tint(Color(uiColor: SessionInk.accent))
+        .tint(switchTint)
         .trustedHostForgetAlert(networkManager, visible: !isTransferPresented)
         .onReceive(networkManager.$desiredBitrateMbps) { newMbps in
             draftBitrate = newMbps
@@ -465,11 +464,17 @@ import SwiftUI
                         .accessibilityValue(String(format: "%.0f megabits per second", owner.draftBitrate))
                     }
                 }
-                if owner.phone {
+                if owner.phone || owner.networkManager.isRemoteControlSession {
                     if let status = owner.networkManager.remoteAudioStatus {
-                        Toggle("Play PC audio", isOn: Binding(get: { owner.networkManager.remoteAudioPreferred },
-                               set: { owner.networkManager.setRemoteAudioPreferred($0) }))
-                        Text(status).font(.footnote)
+                        Toggle(owner.phone ? "Play PC audio" : "Play PC audio on iPad", isOn: Binding(
+                            get: { owner.networkManager.remoteAudioPreferred },
+                            set: { owner.networkManager.setRemoteAudioPreferred($0) }))
+                            .tint(owner.switchTint)
+                            .frame(minHeight: 44)
+                            .accessibilityHint(status)
+                        if !status.isEmpty { Text(status).font(.footnote).foregroundStyle(owner.secondary).accessibilityHidden(true) }
+                    } else if owner.networkManager.remoteVideo?.selectedAVC == true {
+                        Text(ClientStreamSettingsPreference.remoteUnsupportedReason).font(.footnote).foregroundStyle(owner.secondary)
                     }
                 } else {
                     Toggle("Sound from the PC", isOn: Binding(
@@ -490,9 +495,7 @@ import SwiftUI
             } header: {
                 Text("Quality")
             } footer: {
-                if !owner.phone && !owner.supportsAudioAndAuto {
-                    Text(ClientStreamSettingsPreference.remoteUnsupportedReason)
-                } else if automaticBitrate || owner.networkManager.autoQualityEnabled {
+                if automaticBitrate || owner.networkManager.autoQualityEnabled {
                     Text("Video adapts to your connection.")
                 }
             }
@@ -510,9 +513,20 @@ import SwiftUI
             Section {
                 Toggle("Sync clipboard with PC", isOn: Binding(
                     get: { manager.remoteClipboardEnabled }, set: { manager.setRemoteClipboardEnabled($0) }))
+                if manager.remoteClipboardEnabled, manager.isRemoteControlSession {
+                    if pasteboard.reason == .hostDisallowed {
+                        Text("Clipboard sync is off on the PC.").font(.footnote).foregroundStyle(manager.capabilities.remoteCaption)
+                    } else {
+                        RemoteReconnectHint(network: manager, feature: RemoteClipboardProtocol.features)
+                    }
+                }
                 Toggle("Automatically send copied items to the PC", isOn: Binding(
                     get: { manager.automaticClipboardSending }, set: { manager.setAutomaticClipboardSending($0) }))
                     .disabled(!manager.remoteClipboardEnabled)
+                if manager.isRemoteControlSession, manager.remoteClipboardEnabled, manager.automaticClipboardSending,
+                   pasteboard.canSend, let pause = pasteboard.automaticPause {
+                    Text(pause).font(.footnote).foregroundStyle(manager.capabilities.remoteCaption).fixedSize(horizontal: false, vertical: true)
+                }
                 if !manager.isRemoteControlSession, pasteboard.canSend {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Send clipboard to PC")
@@ -550,6 +564,9 @@ import SwiftUI
         var body: some View {
             Section {
                 IdleTimeoutSettings()
+                if owner.networkManager.isRemoteControlSession {
+                    SecurityScreenPreference(network: owner.networkManager)
+                }
                 if owner.networkManager.isConnected {
                     if let code = owner.networkManager.hostIdentityCode {
                         LabeledContent("PC identity code", value: code)
@@ -626,9 +643,11 @@ import SwiftUI
                                    value: String(format: "%.0f Mbps", owner.networkManager.effectiveBitrateMbps))
                     LabeledContent("Video received",
                                    value: String(format: "%.1f Mbps", owner.networkManager.hudTelemetry.videoRxMbps))
-                    Toggle("Faster video on weak networks (UDP)", isOn: owner.$fasterRemoteVideo)
-                        .tint(owner.switchTint)
-                        .accessibilityHint("Applies at the next Remote connection.")
+                    if owner.phone {
+                        Toggle("Video over UDP", isOn: owner.$phoneVideoUDP)
+                            .tint(owner.switchTint)
+                            .accessibilityHint("Applies at the next Remote connection.")
+                    }
                     Toggle("Debug logging", isOn: owner.$clientDebugLoggingEnabled).tint(owner.switchTint)
                     Button(role: .destructive) {
                         owner.showDeleteLogsConfirmation = true
@@ -776,39 +795,164 @@ enum PhoneSettingsSection: String, CaseIterable {
     case quality = "Connection", clipboard = "Clipboard", trusted = "Trusted PCs", diagnostics = "Advanced"
 }
 
-@MainActor private struct RemoteVideoMenu: View {
-    @Binding var selection: RemoteVideoPreference
+extension ClientDeviceCapabilities {
+    var remoteTint: Color { family == .phone ? Color(uiColor: .systemBlue) : Color(uiColor: SessionInk.accent) }
+    var remoteCaption: Color { family == .phone ? .secondary : Color(uiColor: SessionInk.secondary) }
+}
+
+@MainActor struct RemoteReconnectHint: View {
+    @ObservedObject var network: NetworkManager
+    let feature: UInt64
+    @State private var confirmation: UInt64?
 
     var body: some View {
-        Picker("Video", selection: $selection) {
-            Text("Automatic (HEVC)").tag(RemoteVideoPreference.automatic)
-            Text("Compatibility (H.264)").tag(RemoteVideoPreference.compatibility)
+        if network.isRemoteControlSession, let options = network.remoteFeatureOptions,
+           options.generation == network.remoteKeyboardGeneration {
+            let clipboard = feature == RemoteClipboardProtocol.features
+            let security = feature == RemoteFeatureNegotiation.remoteSecureDesktopFeature
+            Group {
+                if options.declined & feature != 0 || (security && network.remoteSecureCoverStatus == .policy) {
+                    Text(clipboard ? "Clipboard sync is off on the PC." : "The PC declined security screen access.")
+                } else if security && options.avc {
+                    Text("Choose HEVC to use security screens.")
+                } else if options.reconnect & feature != 0 {
+                    ViewThatFits(in: .horizontal) {
+                        HStack { actions(options.generation) }.fixedSize(horizontal: true, vertical: false)
+                        VStack(alignment: .leading, spacing: 4) { actions(options.generation) }
+                    }
+                    .alert("Stop the file transfer and reconnect?", isPresented: Binding(
+                        get: { confirmation == options.generation }, set: { if !$0 { confirmation = nil } })) {
+                        Button("Reconnect", role: .destructive) {
+                            network.reconnectForFeature(feature, generation: options.generation, confirmed: true) {}
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    }
+                }
+            }
+            .font(.footnote)
+            .foregroundStyle(network.capabilities.remoteCaption)
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .pickerStyle(.menu)
-        .font(.subheadline)
-        .tint(Color(uiColor: SessionInk.accent))
-        .frame(minHeight: 44)
+    }
+
+    @ViewBuilder private func actions(_ generation: UInt64) -> some View {
+        let controls = feature == RemoteFeatureNegotiation.enhancedInput
+        Text(controls ? "Reconnect to use controls." : "Reconnect to use this.")
+        Button {
+            network.reconnectForFeature(feature, generation: generation) { confirmation = generation }
+        } label: {
+            Text("Reconnect").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .foregroundStyle(network.capabilities.remoteTint)
+        .accessibilityHint(controls ? "Reconnects to use controls." :
+            (feature == RemoteClipboardProtocol.features ? "Reconnects to use clipboard sync." : "Reconnects to use security screens."))
+    }
+}
+
+@MainActor private struct RemoteVideoMenu: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+    let settings: RemoteVideoSettings
+    let live: Bool
+    let transportHint: String?
+    let setCodec: (RemoteVideoPreference) -> Void
+    let setUDP: (Bool) -> Void
+
+    private var accent: Color { live ? Color(uiColor: SessionInk.accent) : .accentColor }
+
+    private func label(_ title: String, value: String) -> some View {
+        let name = Text(title).foregroundStyle(Color.primary)
+        let choice = HStack(spacing: 4) {
+            Text(value)
+            Image(systemName: "chevron.up.chevron.down").imageScale(.small)
+        }
+        .foregroundStyle(accent)
+        return ViewThatFits(in: .horizontal) {
+            if !typeSize.isAccessibilitySize {
+                HStack {
+                    name.fixedSize()
+                    Spacer(minLength: 8)
+                    choice.fixedSize()
+                }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                name
+                choice
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .multilineTextAlignment(.leading)
+        .lineLimit(nil)
+        .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    var body: some View {
+        let nextConnection = "Applies the next time you connect to this PC."
+        let tcpReason = "H.264 on iPad uses TCP."
+        let locked = settings.codec == .compatibility
+        let codec = locked ? "H.264" : "HEVC (recommended)"
+        let transport = settings.usesUDP ? "UDP (recommended)" : "TCP only"
+        Menu {
+            Picker("Video codec", selection: Binding(get: { settings.codec }, set: setCodec)) {
+                Text("HEVC (recommended)").tag(RemoteVideoPreference.automatic)
+                Text("H.264").tag(RemoteVideoPreference.compatibility)
+            }
+            .pickerStyle(.inline)
+        } label: {
+            label("Video codec", value: codec)
+        }
+        .accessibilityLabel("Video codec")
+        .accessibilityValue(Text(codec))
+        .accessibilityHint(Text(live ? "Changing the codec reconnects to this PC." : nextConnection))
+
+        if !live { Divider() }
+        Menu {
+            Picker("Video transport", selection: Binding(get: { settings.usesUDP }, set: setUDP)) {
+                Text("UDP (recommended)").tag(true)
+                Text("TCP only").tag(false)
+            }
+            .pickerStyle(.inline)
+        } label: {
+            label("Video transport", value: transport)
+        }
+        .accessibilityLabel("Video transport")
+        .accessibilityValue(Text(transport))
+        .accessibilityHint(Text(locked ? tcpReason : (transportHint ?? nextConnection)))
+        .disabled(locked)
+        .opacity(locked ? 0.6 : 1)
+
+        if locked {
+            Text(tcpReason)
+                .font(.footnote)
+                .foregroundStyle(live ? Color(uiColor: SessionInk.secondary) : Color.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.bottom, live ? 0 : 8)
+                .accessibilityHidden(true) // Already included in the transport hint.
+        }
     }
 }
 
 @MainActor struct SavedRemoteVideoPicker: View {
     let network: NetworkManager
     let target: WifiReconnectTarget
-    @State private var preference: RemoteVideoPreference?
+    @State private var settings: RemoteVideoSettings?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let preference {
-                RemoteVideoMenu(selection: Binding(get: { preference }, set: { update($0) }))
-                    .accessibilityHint("Applies the next time you connect to this PC.")
+            if let settings {
+                RemoteVideoMenu(settings: settings, live: false, transportHint: nil,
+                                setCodec: { update(codec: $0) }, setUDP: { update(udp: $0) })
+                    .font(.subheadline)
+                Divider()
             }
         }
-        .onAppear { update(nil) }
+        .onAppear { update() }
     }
 
-    private func update(_ mode: RemoteVideoPreference?) {
+    private func update(codec: RemoteVideoPreference? = nil, udp: Bool? = nil) {
         guard let endpoint = target.endpoint else { return }
-        network.savedRemoteVideo(for: endpoint, setting: mode) { preference = $0 }
+        network.savedRemoteVideo(for: endpoint, setting: codec, udp: udp) { settings = $0 }
     }
 }
 
@@ -816,15 +960,15 @@ enum PhoneSettingsSection: String, CaseIterable {
     @ObservedObject var network: NetworkManager
 
     var body: some View {
-        if let preference = network.remoteVideoPreference, network.isRemoteControlSession {
-            RemoteVideoMenu(selection: Binding(get: { preference }, set: { network.setRemoteVideoPreference($0) }))
-                .accessibilityHint("Changing video reconnects to this PC.")
-            if let transport = network.remoteVideoTransport {
-                Text("\(transport) · Changing video reconnects to this PC.")
-                    .font(.footnote)
-                    .foregroundStyle(Color(uiColor: SessionInk.secondary))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+        if let video = network.remoteVideo, network.isRemoteControlSession {
+            RemoteVideoMenu(settings: video.settings, live: true, transportHint: video.transportHint,
+                            setCodec: { network.setRemoteVideoPreference($0) },
+                            setUDP: { network.setRemoteUDP($0, generation: video.generation) })
+            Text(video.status)
+                .font(.footnote)
+                .foregroundStyle(Color(uiColor: SessionInk.secondary))
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityHidden(video.status == video.transportHint)
         }
     }
 }

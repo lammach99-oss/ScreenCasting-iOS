@@ -59,8 +59,10 @@ final class RemoteUdpLaneTests: XCTestCase {
         var writes = [Data]()
         var units = [RemoteUdpHevcReceiver.AccessUnit]()
         var busy = false
+        var eligible = true
         lazy var lane = RemoteUdpLane(offer: offer, peer: endpoint, transport: socket,
-            clock: { [unowned self] in self.now }, post: { [unowned self] data in
+            clock: { [unowned self] in self.now }, retryAuthorized: { [unowned self] in self.eligible },
+            post: { [unowned self] data in
                 guard !self.busy else { return false }
                 self.writes.append(data)
                 return true
@@ -284,6 +286,7 @@ final class RemoteUdpLaneTests: XCTestCase {
             }
             peer.lane.control(schedule, mayRetry: history.mayRetry(after: peer.lane))
             XCTAssertTrue(peer.lane.retryAccepted)
+            XCTAssertTrue(peer.lane.permitsWrite(try XCTUnwrap(peer.writes.last)))
             XCTAssertTrue(history.admit(wire, offer: offer, previous: peer.lane))
             peer = try Peer(payload: wire)
             now += 1
@@ -303,6 +306,7 @@ final class RemoteUdpLaneTests: XCTestCase {
             peer.lane.tick()
             try peer.control(.retryScheduled)
             XCTAssertTrue(peer.lane.retryAccepted)
+            XCTAssertTrue(peer.lane.permitsWrite(try XCTUnwrap(peer.writes.last)))
             previous = peer
         }
     }
@@ -319,6 +323,7 @@ final class RemoteUdpLaneTests: XCTestCase {
         XCTAssertFalse(history.admit(wire, offer: next, previous: p.lane))
         try p.control(.retryScheduled)
         XCTAssertEqual(p.ops.last, 14)
+        XCTAssertTrue(p.lane.permitsWrite(try XCTUnwrap(p.writes.last)))
         XCTAssertFalse(history.admit(wire, offer: next, previous: p.lane))
         wire[64] ^= 1
         wire[92] ^= 1
@@ -333,6 +338,148 @@ final class RemoteUdpLaneTests: XCTestCase {
         XCTAssertEqual(records.first, try XCTUnwrap(RemoteUdpProtocol.Control(.accept, value: 54321)).encode(for: next))
         socket.receive?(.datagram(try LaneFixtures.vector("probe"), p.endpoint))
         XCTAssertTrue(socket.replies.isEmpty)
+    }
+
+    func testPreferenceRetiresProbeAndAllowsOnlyFreshOffersWithinBudget() throws {
+        var attempts = RemoteUdpLane.Attempts()
+        var previous: Peer?
+        for index: UInt8 in 0...2 {
+            let bytes = try freshOffer(index)
+            let peer = try Peer(payload: bytes)
+            XCTAssertTrue(attempts.admit(bytes, offer: peer.offer, previous: previous?.lane))
+            if index == 0 { try peer.packet("probe") } // Host enters SwitchPending before Prepare arrives.
+            peer.lane.setPreferred(false)
+            XCTAssertTrue(peer.socket.closed)
+            XCTAssertEqual(Array(peer.ops.suffix(2)), [16, 10])
+            XCTAssertTrue(peer.lane.permitsWrite(peer.writes[1]))
+            peer.lane.writeCompleted(peer.writes[1], failed: false)
+            try peer.packet("probe")
+            XCTAssertEqual(peer.socket.replies.count, index == 0 ? 1 : 0)
+            let next = try freshOffer(index + 1)
+            let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(next))
+            XCTAssertFalse(attempts.admit(next, offer: offer, previous: peer.lane))
+            let allowed = attempts.mayRetry(after: peer.lane)
+            XCTAssertEqual(allowed, index < 2)
+            if index == 0 {
+                try peer.control(.fallback)
+                try peer.control(.restored)
+                XCTAssertTrue(peer.lane.admitTCP(try LaneFixtures.vector("idrAU"),
+                    flags: WireProtocol.videoFlagIDR | WireProtocol.videoFlagLengthPrefixed))
+            } else {
+                try peer.control(.abort)
+                try peer.control(.retryScheduled)
+            }
+            peer.lane.setPreferred(true)
+            XCTAssertFalse(attempts.admit(next, offer: offer, previous: peer.lane))
+            XCTAssertTrue(peer.lane.permitsWrite(try XCTUnwrap(peer.writes.last)))
+            XCTAssertFalse(attempts.admit(bytes, offer: peer.offer, previous: peer.lane))
+            if !allowed { XCTAssertFalse(attempts.admit(next, offer: offer, previous: peer.lane)) }
+            previous = peer
+        }
+    }
+
+    func testRapidPreferenceChangesWithBusyWriterKeepTCPAndBlockStaleControls() throws {
+        let peer = try Peer()
+        var attempts = RemoteUdpLane.Attempts()
+        XCTAssertTrue(attempts.admit(try freshOffer(0), offer: peer.offer, previous: nil))
+        try peer.activate()
+        peer.busy = true
+        peer.lane.setPreferred(false)
+        peer.lane.setPreferred(true)
+        peer.lane.setPreferred(false)
+        XCTAssertTrue(peer.socket.closed)
+        XCTAssertEqual(peer.lane.state, .fallbackPending)
+        try peer.packet("delta1")
+        XCTAssertEqual(peer.units.count, 1)
+        peer.busy = false
+        peer.now = 1
+        peer.lane.tick()
+        let off = try XCTUnwrap(RemoteUdpProtocol.Control(.preference)).encode(for: peer.offer)
+        let on = try XCTUnwrap(RemoteUdpProtocol.Control(.preference, value: 1)).encode(for: peer.offer)
+        XCTAssertEqual(Array(peer.ops.suffix(2)), [16, 8])
+        XCTAssertEqual(peer.writes.dropLast().last, off)
+        XCTAssertTrue(peer.lane.permitsWrite(off))
+        peer.lane.writeCompleted(off, failed: false)
+        XCTAssertFalse(peer.lane.permitsWrite(on))
+        // Retired in Active. The host sends Fallback, never RetryScheduled.
+        try peer.control(.fallback)
+        peer.lane.setPreferred(true)
+        let bytes = try freshOffer(1)
+        let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(bytes))
+        XCTAssertFalse(attempts.admit(bytes, offer: offer, previous: peer.lane))
+        try peer.control(.restored)
+        XCTAssertFalse(attempts.admit(bytes, offer: offer, previous: peer.lane))
+        let flags = WireProtocol.videoFlagIDR | WireProtocol.videoFlagLengthPrefixed
+        XCTAssertTrue(peer.lane.admitTCP(try LaneFixtures.vector("idrAU"), flags: flags))
+        peer.lane.tick()
+        XCTAssertEqual(peer.writes.last, on)
+        XCTAssertFalse(attempts.admit(bytes, offer: offer, previous: peer.lane))
+        XCTAssertTrue(peer.lane.permitsWrite(on))
+        // The host may already have published B. Off cannot revoke that fact.
+        peer.lane.setPreferred(false)
+        XCTAssertTrue(peer.lane.permitsWrite(off))
+        peer.lane.writeCompleted(off, failed: false)
+        peer.eligible = false
+        var reused = bytes
+        reused[64] ^= 1
+        XCTAssertFalse(attempts.admit(reused, offer: try XCTUnwrap(RemoteUdpProtocol.Offer(reused)), previous: peer.lane))
+        XCTAssertFalse(attempts.admit(try freshOffer(0), offer: peer.offer, previous: peer.lane))
+        XCTAssertTrue(attempts.admit(bytes, offer: offer, previous: peer.lane))
+        XCTAssertFalse(attempts.admit(bytes, offer: offer, previous: peer.lane))
+        let other = try freshOffer(2)
+        XCTAssertFalse(attempts.admit(other, offer: try XCTUnwrap(RemoteUdpProtocol.Offer(other)), previous: peer.lane))
+    }
+
+    func testOnlyScheduleSurvivesTemporaryIneligibility() throws {
+        let peer = try Peer()
+        peer.now = 3
+        peer.lane.tick()
+        peer.eligible = false
+        try peer.control(.retryScheduled)
+        XCTAssertFalse(peer.lane.retryAccepted)
+        XCTAssertFalse(peer.lane.needsTimer)
+        peer.eligible = true
+        peer.lane.tick()
+        XCTAssertTrue(peer.lane.retryAccepted)
+        let queued = try XCTUnwrap(peer.writes.last)
+        peer.eligible = false
+        XCTAssertFalse(peer.lane.permitsWrite(queued))
+        XCTAssertFalse(peer.lane.needsTimer)
+        peer.eligible = true
+        peer.lane.tick()
+        XCTAssertTrue(peer.lane.permitsWrite(try XCTUnwrap(peer.writes.last)))
+        XCTAssertEqual(peer.ops.last, RemoteUdpProtocol.Opcode.retryAccepted.rawValue)
+    }
+
+    func testTCPRecoveryRetriesAdmissionThenWaitsOneSecondUntilSafeIDR() throws {
+        let peer = try Peer()
+        try peer.activate()
+        peer.lane.setPreferred(false)
+        try peer.control(.restored)
+        XCTAssertTrue(peer.lane.needsTimer)
+        XCTAssertTrue(peer.lane.recoveryDue)
+        peer.now = 0.25
+        peer.lane.tick()
+        XCTAssertTrue(peer.lane.recoveryDue)
+        peer.lane.recoveryEnqueued()
+        peer.now = 1.24
+        XCTAssertFalse(peer.lane.recoveryDue)
+        peer.now = 1.25
+        XCTAssertTrue(peer.lane.recoveryDue)
+        let flags = WireProtocol.videoFlagIDR | WireProtocol.videoFlagLengthPrefixed
+        XCTAssertFalse(peer.lane.admitTCP(try LaneFixtures.vector("deltaAU"), flags: flags))
+        XCTAssertTrue(peer.lane.recoveryDue)
+        XCTAssertTrue(peer.lane.admitTCP(try LaneFixtures.vector("idrAU"), flags: flags))
+        peer.now = 3
+        XCTAssertFalse(peer.lane.recoveryDue)
+
+        let stopped = try Peer()
+        try stopped.activate()
+        stopped.lane.setPreferred(false)
+        try stopped.control(.restored)
+        stopped.lane.retire(.disconnect)
+        stopped.now = 5
+        XCTAssertFalse(stopped.lane.recoveryDue)
     }
 
     func testReadyCadenceAndSolicitedWindowAccountingUnderBackpressure() throws {
@@ -404,6 +551,45 @@ final class RemoteUdpLaneTests: XCTestCase {
     }
 
     #if targetEnvironment(simulator)
+    @MainActor func testPhoneUDPUsesOnlyGlobalToggleAndHasNoLivePicker() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let network = NetworkManager(userDefaults: defaults, capabilities: .init(family: .phone))
+        defer { network.stopForTesting() }
+        network.controlSendForAudioTesting = { _, done in done(nil) }
+        let id = Data(repeating: 2, count: 16)
+        let wire = try freshOffer(0)
+        let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(wire))
+        let peer = NWEndpoint.hostPort(host: .ipv4(.loopback), port: 27020)
+        network.remoteUdpPeerForTesting = peer
+        for enabled in [true, false] {
+            defaults.set(enabled, forKey: RemoteUdpLane.preferenceKey)
+            ClientStreamSettingsStore.saveRemoteUDP(!enabled, hostID: id, defaults: defaults)
+            let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+            network.setPairedHostForTesting(endpoint: peer, credential: TrustedHostCredential(
+                fingerprint: "fixture", hostID: id, deviceID: Data(), secret: Data(), sessionID: Data()))
+            let socket = Socket()
+            network.remoteUdpSocketForTesting = socket
+            network.beginTransferWriterForTesting()
+            network.beginRemoteMonitorForTesting(acceptedFeatures: enabled ? 3 | RemoteFeatureNegotiation.realtimeVideo : 3,
+                                                 requestUDP: true)
+            network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: offer.contextToken,
+                desktopEpoch: 1, left: 0, top: 0, width: 8, height: 8), keyframe: true)
+            network.setRemoteUDP(!enabled, generation: owner.generation)
+            network.receiveCaptureTargetWireForTesting(type: .remoteUdpLane, payload: wire,
+                generation: owner.generation, connection: owner.connection)
+            let done = expectation(description: "Phone settings published")
+            DispatchQueue.main.async { done.fulfill() }
+            await fulfillment(of: [done], timeout: 2)
+            XCTAssertNil(network.remoteVideo)
+            XCTAssertEqual(network.connectionState, .streaming)
+            XCTAssertEqual(socket.receive != nil, enabled)
+            XCTAssertEqual(RemoteUdpLane.preferred(in: defaults), enabled)
+            network.stopForTesting()
+        }
+    }
+
     func testPhoneUnavailableContextKeepsCoverAcrossReadyOfferAndOrdinaryIDR() throws {
         try replayPhoneStartup(unavailable: true, secure: true, reachable: true)
     }
@@ -701,18 +887,496 @@ final class RemoteUdpLaneTests: XCTestCase {
                        0.030, accuracy: 0.000001)
     }
 
-    func testNetworkManagerDecoderReceivesOnlyOwningEpochAndContinuesTCPSequence() throws {
+    private final class Session {
+        let network: NetworkManager
+        let generation: UInt64
+        let socket = Socket()
+        let suite: String
+        let defaults: UserDefaults
+        var writes = [Data]()
+        var failNextPreference = false
+        var heldPing: ((NWError?) -> Void)?
+        var holdPing = false
+        var requests = 0
+
+        init(phone: Bool = false, secure: Bool = false) throws {
+            let name = UUID().uuidString
+            suite = name
+            let store = try XCTUnwrap(UserDefaults(suiteName: name))
+            defaults = store
+            let manager = NetworkManager(userDefaults: store, capabilities: .init(family: phone ? .phone : .pad))
+            network = manager
+            let peer = NWEndpoint.hostPort(host: .ipv4(.loopback), port: 27020)
+            generation = manager.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true).generation
+            network.remoteUdpPeerForTesting = peer
+            network.remoteUdpSocketForTesting = socket
+            network.remoteUdpTimeForTesting = 0
+            network.manualUdpTicksForTesting = true
+            network.controlSendForAudioTesting = { [weak self] bytes, done in
+                guard let self, bytes.count >= WireProtocol.headerSize else { done(nil); return }
+                let payload = Data(bytes.dropFirst(WireProtocol.headerSize))
+                if bytes[5] == WireMessageType.ping.rawValue, self.holdPing {
+                    self.holdPing = false
+                    self.heldPing = done
+                    return
+                }
+                if bytes[5] == WireMessageType.videoFeedback.rawValue, payload.count == 16,
+                   payload.loadLittleEndian(UInt16.self, at: 14) != 0 { self.requests += 1 }
+                if bytes[5] == WireMessageType.remoteUdpLane.rawValue, payload.count == 48 {
+                    self.writes.append(payload)
+                    if payload[1] == 16, self.failNextPreference {
+                        self.failNextPreference = false
+                        done(.posix(.EIO))
+                        return
+                    }
+                }
+                done(nil)
+            }
+            network.setPairedHostForTesting(endpoint: peer, credential: TrustedHostCredential(
+                fingerprint: "fixture", hostID: Data(count: 16), deviceID: Data(), secret: Data(), sessionID: Data()))
+            network.beginTransferWriterForTesting()
+            var features = 3 | RemoteFeatureNegotiation.realtimeVideo | RemoteFeatureNegotiation.remoteVideoStandby
+            if secure { features |= RemoteFeatureNegotiation.remoteSecureDesktopFeature }
+            network.beginRemoteMonitorForTesting(acceptedFeatures: features, requestUDP: true, requestSecureDesktop: secure)
+            let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(LaneFixtures.vector("offer")))
+            context(offer.contextToken)
+            drain()
+        }
+
+        func context(_ token: UInt64) {
+            network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: token,
+                desktopEpoch: 1, left: 0, top: 0, width: 8, height: 8), keyframe: true)
+        }
+        func receive(_ bytes: Data) {
+            network.receiveIdentityWireForTesting(type: .remoteUdpLane, payload: bytes)
+            drain()
+        }
+        func datagram(_ name: String) throws {
+            let packet = try LaneFixtures.vector(name)
+            let peer = try XCTUnwrap(network.remoteUdpPeerForTesting)
+            network.networkQueueForTesting.sync { socket.receive?(.datagram(packet, peer)) }
+        }
+        func commit(_ first: Data) throws {
+            let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(first))
+            receive(first)
+            try datagram("probe")
+            for op in [RemoteUdpProtocol.Opcode.prepare, .commit] {
+                receive(try XCTUnwrap(RemoteUdpProtocol.Control(op)).encode(for: offer))
+            }
+        }
+        func prefer(_ enabled: Bool) {
+            network.setRemoteUDP(enabled, generation: generation)
+            drain()
+        }
+        func drain() {
+            // Each queue barrier advances at least one synchronous fixture completion.
+            for _ in 0..<128 {
+                if network.writerIdleForTesting { return }
+            }
+            XCTFail("Control writer did not drain")
+        }
+        func stop() {
+            network.stopForTesting()
+            defaults.removePersistentDomain(forName: suite)
+        }
+    }
+
+    @MainActor private func publishedStatus(_ session: Session) async -> String? {
+        session.drain()
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { done.resume() }
+        }
+        return session.network.remoteVideo?.status
+    }
+
+    @MainActor func testOnTimeoutAndWriteFailureStillAllowLaterOffer() async throws {
+        for fail in [false, true] {
+            let session = try Session()
+            defer { session.stop() }
+            session.receive(try freshOffer(0))
+            session.prefer(false)
+            session.context(42)
+            session.failNextPreference = fail
+            session.prefer(true)
+            if !fail {
+                session.network.tickRemoteUDPForTesting(at: 39.999)
+                let waiting = await publishedStatus(session)
+                XCTAssertEqual(waiting, "UDP retry pending")
+                session.network.tickRemoteUDPForTesting(at: 40)
+            }
+            let expired = await publishedStatus(session)
+            XCTAssertEqual(expired, "UDP applies at the next connection.")
+            let socket = Socket()
+            session.network.remoteUdpSocketForTesting = socket
+            session.context(try XCTUnwrap(RemoteUdpProtocol.Offer(freshOffer(1))).contextToken)
+            session.receive(try freshOffer(1))
+            XCTAssertNotNil(socket.receive)
+        }
+    }
+
+    func testFailedOrDiscardedOffIsWrittenAgainBeforeOn() throws {
+        for mode in ["error", "reset", "discard"] {
+            let discard = mode != "error"
+            let session = try Session()
+            defer { session.stop() }
+            session.receive(try freshOffer(0))
+            if discard {
+                session.holdPing = true
+                _ = session.network.fillRecoveryWriterForTesting(count: 1)
+                session.network.setRemoteUDP(false, generation: session.generation)
+                if mode == "reset" { session.network.beginTransferWriterForTesting() }
+                else { session.network.discardPreferenceForTesting() }
+                let release = try XCTUnwrap(session.heldPing)
+                release(nil)
+                session.drain()
+            } else {
+                session.failNextPreference = true
+                session.prefer(false)
+            }
+            session.network.tickRemoteUDPForTesting(at: 1)
+            session.drain()
+            session.prefer(true)
+            let choices = session.writes.filter { $0[1] == 16 }.map { $0[44] }
+            XCTAssertEqual(choices, discard ? [0, 1] : [0, 0, 1])
+        }
+    }
+
+    func testOptionalPingReservesLastSlotAndSkipsFullWriter() throws {
+        let session = try Session()
+        defer { session.stop() }
+        session.holdPing = true
+        XCTAssertFalse(session.network.fillRecoveryWriterForTesting(count: 63))
+        XCTAssertTrue(session.network.optionalPingTookLastSlotForTesting())
+        XCTAssertNil(session.network.sendTelemetryPingForTesting())
+        let release = try XCTUnwrap(session.heldPing)
+        release(nil)
+        session.drain()
+        XCTAssertEqual(session.network.remoteKeyboardGeneration, session.generation)
+        XCTAssertNotNil(session.network.sendTelemetryPingForTesting())
+    }
+
+    @MainActor func testRecoveryStopsWhileParkedInStandbyOrInactiveAndAnswersFallback() throws {
+        for mode in ["park", "standby", "background", "capture"] {
+            let session = try Session()
+            defer { session.stop() }
+            let network = session.network
+            let bytes = try freshOffer(0)
+            let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(bytes))
+            session.receive(bytes)
+            let fallback = try XCTUnwrap(RemoteUdpProtocol.Control(.fallback)).encode(for: offer)
+            session.receive(fallback)
+            switch mode {
+            case "capture": network.captureBlockedForTesting(true)
+            case "park": network.enterFocusMode()
+            case "standby": network.requestVideoStandby(park: true)
+            default: network.applicationDidEnterBackground()
+            }
+            session.receive(fallback)
+            XCTAssertEqual(session.writes.last, try XCTUnwrap(RemoteUdpProtocol.Control(.restored)).encode(for: offer))
+            session.receive(try XCTUnwrap(RemoteUdpProtocol.Control(.restored)).encode(for: offer))
+            network.tickRemoteUDPForTesting(at: 5)
+            network.recoveryFeedbackForTesting()
+            session.drain()
+            XCTAssertEqual(session.requests, 0)
+            XCTAssertFalse(network.fastUdpTimerForTesting)
+            switch mode {
+            case "capture": network.captureBlockedForTesting(false)
+            case "park": network.leaveFocusMode()
+            case "standby":
+                network.requestVideoStandby(park: false)
+                network.receiveIdentityWireForTesting(type: .remoteVideoStandby,
+                    payload: try XCTUnwrap(RemoteVideoStandbyMessage(operation: .resuming, serial: 2).encode()))
+            default: network.applicationDidBecomeActive()
+            }
+            network.tickRemoteUDPForTesting(at: 5.1)
+            session.drain()
+            XCTAssertTrue(network.fastUdpTimerForTesting)
+            XCTAssertEqual(session.requests, 1)
+        }
+    }
+
+    func testStoppedControlStillRecoversViewOnlyPictureOverTCP() throws {
+        let session = try Session()
+        defer { session.stop() }
+        let network = session.network
+        network.captureTargetDecodeForTesting = { _, _, _ in }
+        let bytes = try freshOffer(0)
+        let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(bytes))
+        try session.commit(bytes)
+        for index in 1...6 { try session.datagram("idr\(index)") }
+        network.receiveRemoteMonitorContextForTesting(.init(state: 0, desktop: 1, token: 0,
+            desktopEpoch: 1, left: 0, top: 0, width: 0, height: 0), keyframe: false)
+        for op in [RemoteUdpProtocol.Opcode.fallback, .restored] {
+            session.receive(try XCTUnwrap(RemoteUdpProtocol.Control(op)).encode(for: offer))
+        }
+        network.tickRemoteUDPForTesting(at: 1)
+        session.drain()
+        XCTAssertEqual(session.requests, 1)
+        network.receiveIdentityWireForTesting(type: .video, payload: try LaneFixtures.vector("idrAU"),
+            flags: WireProtocol.videoFlagIDR | WireProtocol.videoFlagLengthPrefixed, sequence: 70)
+        network.tickRemoteUDPForTesting(at: 5)
+        session.drain()
+        XCTAssertEqual(session.requests, 1)
+    }
+
+    @MainActor func testInactiveKeepsUdpAndBackgroundLossIsAskedForOnReturn() throws {
+        let session = try Session()
+        defer { session.stop() }
+        session.receive(try freshOffer(0))
+        session.network.applicationWillResignActive()
+        session.drain()
+        XCTAssertFalse(session.writes.contains { $0[1] == RemoteUdpProtocol.Opcode.abort.rawValue })
+        session.network.applicationDidBecomeActive()
+
+        let classic = try Session()
+        defer { classic.stop() }
+        classic.network.applicationDidEnterBackground()
+        classic.network.recoveryFeedbackForTesting()
+        classic.drain()
+        XCTAssertEqual(classic.requests, 0)
+        classic.network.applicationDidBecomeActive()
+        classic.drain()
+        XCTAssertEqual(classic.requests, 1)
+    }
+
+    func testCoveredDesktopDiscardsQueuedRecoveryAndStopsLaneTimer() throws {
+        let session = try Session(secure: true)
+        defer { session.stop() }
+        let bytes = try freshOffer(0)
+        let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(bytes))
+        session.receive(bytes)
+        session.receive(try XCTUnwrap(RemoteUdpProtocol.Control(.fallback)).encode(for: offer))
+        session.holdPing = true
+        _ = session.network.fillRecoveryWriterForTesting(count: 1)
+        session.network.tickRemoteUDPForTesting(at: 1)
+        session.network.receiveRemoteMonitorContextForTesting(.init(state: 0, desktop: 255, token: 0,
+            desktopEpoch: 2, left: 0, top: 0, width: 0, height: 0), keyframe: false)
+        XCTAssertTrue(session.network.phoneDesktopForTesting.covered)
+        let release = try XCTUnwrap(session.heldPing)
+        release(nil)
+        session.drain()
+        session.network.tickRemoteUDPForTesting(at: 2)
+        session.network.recoveryFeedbackForTesting()
+        session.drain()
+        XCTAssertEqual(session.requests, 0)
+        XCTAssertFalse(session.network.fastUdpTimerForTesting)
+    }
+
+    func testPhoneUdpAndDecoderLossShareOneCadence() throws {
+        let session = try Session(phone: true)
+        defer { session.stop() }
+        let bytes = try freshOffer(0)
+        let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(bytes))
+        session.receive(bytes)
+        session.network.recoveryFeedbackForTesting()
+        session.drain()
+        XCTAssertEqual(session.requests, 1)
+        session.receive(try XCTUnwrap(RemoteUdpProtocol.Control(.fallback)).encode(for: offer))
+        session.network.tickRemoteUDPForTesting(at: 0.299)
+        session.drain()
+        XCTAssertEqual(session.requests, 1)
+        session.network.tickRemoteUDPForTesting(at: 0.300)
+        session.drain()
+        session.network.recoveryFeedbackForTesting()
+        session.drain()
+        XCTAssertEqual(session.requests, 2)
+    }
+
+    func testPhoneKeepsScheduleThatCrossesPausedInput() throws {
+        let session = try Session(phone: true)
+        defer { session.stop() }
+        let bytes = try freshOffer(0)
+        let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(bytes))
+        session.receive(bytes)
+        session.network.receiveRemoteMonitorContextForTesting(.init(state: 0, desktop: 1, token: 0,
+            desktopEpoch: 1, left: 0, top: 0, width: 0, height: 0), keyframe: false)
+        let abort = try XCTUnwrap(RemoteUdpProtocol.Control(.abort)).encode(for: offer)
+        session.receive(abort)
+        session.receive(try XCTUnwrap(RemoteUdpProtocol.Control(.retryScheduled)).encode(for: offer))
+        XCTAssertEqual(session.writes.last, abort)
+        session.context(offer.contextToken)
+        session.network.tickRemoteUDPForTesting(at: 1)
+        session.drain()
+        XCTAssertEqual(session.writes.last, try XCTUnwrap(RemoteUdpProtocol.Control(.retryAccepted)).encode(for: offer))
+    }
+
+    func testPhoneIncompleteUdpPictureAndFeedbackShareWriterDeadline() throws {
+        let session = try Session(phone: true)
+        defer { session.stop() }
+        try session.commit(freshOffer(0))
+        for index in [1, 2, 4, 5, 6] { try session.datagram("idr\(index)") }
+        session.network.tickRemoteUDPForTesting(at: 0.061)
+        session.drain()
+        XCTAssertEqual(session.writes.filter { $0[1] == RemoteUdpProtocol.Opcode.requestIdr.rawValue }.count, 1)
+        session.network.recoveryFeedbackForTesting()
+        session.drain()
+        XCTAssertEqual(session.requests, 0)
+        session.network.tickRemoteUDPForTesting(at: 0.362)
+        session.network.recoveryFeedbackForTesting()
+        session.drain()
+        XCTAssertEqual(session.requests, 1)
+        session.network.tickRemoteUDPForTesting(at: 0.562)
+        session.drain()
+        XCTAssertEqual(session.writes.filter { $0[1] == RemoteUdpProtocol.Opcode.requestIdr.rawValue }.count, 1)
+    }
+
+    func testActiveOffOnOffCrossesReplacementBeforeItsOwnThirtySecondSchedule() throws {
+        let session = try Session()
+        defer { session.stop() }
+        let network = session.network
+        let first = try freshOffer(0)
+        let a = try XCTUnwrap(RemoteUdpProtocol.Offer(first))
+        network.captureTargetDecodeForTesting = { _, _, _ in }
+        try session.commit(first)
+        for index in 1...6 { try session.datagram("idr\(index)") }
+        session.prefer(false)
+        XCTAssertEqual(session.writes.last, try XCTUnwrap(RemoteUdpProtocol.Control(.fallback)).encode(for: a))
+        for op in [RemoteUdpProtocol.Opcode.fallback, .restored] {
+            session.receive(try XCTUnwrap(RemoteUdpProtocol.Control(op)).encode(for: a))
+        }
+        network.receiveIdentityWireForTesting(type: .video, payload: try LaneFixtures.vector("idrAU"),
+            flags: WireProtocol.videoFlagIDR | WireProtocol.videoFlagLengthPrefixed, sequence: 70)
+        session.prefer(true)
+        XCTAssertEqual(session.writes.last, try XCTUnwrap(RemoteUdpProtocol.Control(.preference, value: 1)).encode(for: a))
+        let socket = Socket()
+        network.remoteUdpSocketForTesting = socket
+        session.prefer(false)
+        let next = try freshOffer(1)
+        let b = try XCTUnwrap(RemoteUdpProtocol.Offer(next))
+        session.receive(next)
+        XCTAssertEqual(session.writes.last, try XCTUnwrap(RemoteUdpProtocol.Control(.abort)).encode(for: b))
+        session.prefer(true)
+        XCTAssertEqual(session.writes.last, try XCTUnwrap(RemoteUdpProtocol.Control(.preference, value: 1)).encode(for: b))
+        session.receive(try XCTUnwrap(RemoteUdpProtocol.Control(.abort)).encode(for: b))
+        session.receive(try XCTUnwrap(RemoteUdpProtocol.Control(.retryScheduled)).encode(for: b))
+        XCTAssertEqual(session.writes.last, try XCTUnwrap(RemoteUdpProtocol.Control(.retryAccepted)).encode(for: b))
+        network.tickRemoteUDPForTesting(at: 29.999)
+        XCTAssertNil(socket.receive)
+        network.tickRemoteUDPForTesting(at: 30)
+        session.receive(try freshOffer(2))
+        XCTAssertNotNil(socket.receive)
+    }
+
+    func testCrossedOffersAdvanceIdentityThroughThreeAttemptsAndHostBackoff() throws {
+        for count in 2...3 {
+            let session = try Session()
+            defer { session.stop() }
+            for index in 0..<count {
+                session.prefer(false)
+                var bytes = try freshOffer(UInt8(index))
+                bytes[4] ^= UInt8(index)
+                let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(bytes))
+                session.receive(bytes)
+                let off = try XCTUnwrap(RemoteUdpProtocol.Control(.preference)).encode(for: offer)
+                let abort = try XCTUnwrap(RemoteUdpProtocol.Control(.abort)).encode(for: offer)
+                XCTAssertEqual(Array(session.writes.suffix(2)), [off, abort])
+                session.receive(abort)
+                let schedule = try XCTUnwrap(RemoteUdpProtocol.Control(.retryScheduled)).encode(for: offer)
+                session.receive(schedule)
+                XCTAssertEqual(session.writes.last, abort)
+                session.prefer(true)
+                let on = try XCTUnwrap(RemoteUdpProtocol.Control(.preference, value: 1)).encode(for: offer)
+                XCTAssertTrue(session.writes.contains(on))
+                if index < 2 {
+                    XCTAssertEqual(session.writes.last, try XCTUnwrap(RemoteUdpProtocol.Control(.retryAccepted)).encode(for: offer))
+                }
+                session.network.tickRemoteUDPForTesting(at: Double(index + 1) * 30)
+                XCTAssertNil(session.socket.receive)
+            }
+            session.receive(try freshOffer(UInt8(count)))
+            XCTAssertEqual(session.socket.receive != nil, count < 3)
+        }
+    }
+
+    func testDeferredOfferInBackgroundOrWithOldContextUsesOwnSchedule() throws {
+        for reason in ["background", "old", "unauthorized"] {
+            let session = try Session()
+            defer { session.stop() }
+            session.receive(try freshOffer(0))
+            session.prefer(false)
+            session.prefer(true)
+            let original = try XCTUnwrap(RemoteUdpProtocol.Offer(freshOffer(0)))
+            session.receive(try XCTUnwrap(RemoteUdpProtocol.Control(.abort)).encode(for: original))
+            session.receive(try XCTUnwrap(RemoteUdpProtocol.Control(.retryScheduled)).encode(for: original))
+            session.network.tickRemoteUDPForTesting(at: 30)
+            let replacement = Socket()
+            session.network.remoteUdpSocketForTesting = replacement
+            var bytes = try freshOffer(1)
+            if reason == "background" {
+                session.network.applicationDidEnterBackground()
+            } else if reason == "unauthorized" {
+                session.network.receiveRemoteMonitorContextForTesting(.init(state: 0, desktop: 1, token: 0,
+                    desktopEpoch: 2, left: 0, top: 0, width: 0, height: 0), keyframe: false)
+            } else {
+                bytes[120] ^= 1
+            }
+            let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(bytes))
+            session.receive(bytes)
+            session.receive(try XCTUnwrap(RemoteUdpProtocol.Control(.retryScheduled)).encode(for: original))
+            XCTAssertNil(replacement.receive)
+            let abort = try XCTUnwrap(RemoteUdpProtocol.Control(.abort)).encode(for: offer)
+            XCTAssertEqual(session.writes.last, abort)
+            session.receive(abort)
+            session.receive(try XCTUnwrap(RemoteUdpProtocol.Control(.retryScheduled)).encode(for: offer))
+            if reason != "old" {
+                XCTAssertEqual(session.writes.last, abort)
+                if reason == "background" { session.network.applicationDidBecomeActive() }
+                else { session.context(offer.contextToken) }
+            }
+            session.network.tickRemoteUDPForTesting(at: 31)
+            session.drain()
+            XCTAssertEqual(session.writes.last, try XCTUnwrap(RemoteUdpProtocol.Control(.retryAccepted)).encode(for: offer))
+            session.network.tickRemoteUDPForTesting(at: 60)
+            session.receive(try freshOffer(2))
+            XCTAssertNotNil(replacement.receive)
+        }
+    }
+
+    @MainActor func testOfferCrossingOffNeverReportsFallbackWithoutASocket() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let network = NetworkManager(userDefaults: defaults)
+        defer { network.stopForTesting() }
+        let peer = NWEndpoint.hostPort(host: .ipv4(.loopback), port: 27020)
+        let socket = Socket()
+        network.remoteUdpPeerForTesting = peer
+        network.remoteUdpSocketForTesting = socket
+        network.controlSendForAudioTesting = { _, done in done(nil) }
+        let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.setPairedHostForTesting(endpoint: peer, credential: TrustedHostCredential(
+            fingerprint: "fixture", hostID: Data(count: 16), deviceID: Data(), secret: Data(), sessionID: Data()))
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 3 | RemoteFeatureNegotiation.realtimeVideo, requestUDP: true)
+        let bytes = try freshOffer(0)
+        let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(bytes))
+        network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: offer.contextToken,
+            desktopEpoch: 1, left: 0, top: 0, width: 8, height: 8), keyframe: true)
+        network.setRemoteUDP(false, generation: owner.generation)
+        network.receiveCaptureTargetWireForTesting(type: .remoteUdpLane, payload: bytes,
+            generation: owner.generation, connection: owner.connection)
+        network.setRemoteUDP(true, generation: owner.generation)
+        network.networkQueueForTesting.sync {}
+        let published = expectation(description: "Published pending retry")
+        DispatchQueue.main.async { published.fulfill() }
+        await fulfillment(of: [published], timeout: 2)
+        XCTAssertNil(socket.receive)
+        XCTAssertEqual(network.remoteVideo?.status, "UDP retry pending")
+    }
+
+    @MainActor func testNetworkManagerDecoderReceivesOnlyOwningEpochAndContinuesTCPSequence() async throws {
         let idr = try LaneFixtures.vector("idrAU")
         let delta = try LaneFixtures.vector("deltaAU")
         let wireOffer = try LaneFixtures.vector("offer")
         let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(wireOffer))
-        for negotiated in [true, false] {
+        for (negotiated, liveSwitch, focused) in [(true, false, false), (false, false, false),
+                                                   (true, true, false), (true, true, true)] {
             let suite = UUID().uuidString
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             defer { defaults.removePersistentDomain(forName: suite) }
             let network = NetworkManager(userDefaults: defaults)
             let socket = Socket()
-            let peer = NWEndpoint.hostPort(host: "127.0.0.1", port: 27020)
+            let peer = NWEndpoint.hostPort(host: .ipv4(.loopback), port: 27020)
             var frames = [UInt32]()
             var pictures = [Data]()
             var decoders = [UInt64]()
@@ -723,9 +1387,56 @@ final class RemoteUdpLaneTests: XCTestCase {
                 pictures.append(data)
                 decoders.append(decoder)
             }
-            network.controlSendForAudioTesting = { _, done in done(nil) }
+            let firstRequest = liveSwitch ? expectation(description: "First recovery request") : nil
+            let repeated = liveSwitch ? expectation(description: "Repeated recovery request") : nil
+            let onWritten = liveSwitch ? expectation(description: "Preference enabled at sender") : nil
+            let drained = liveSwitch ? expectation(description: "Writer passed the canceled request") : nil
+            var requests = 0
+            var held: ((NWError?) -> Void)?
+            var hold = false
+            var controls = [UInt8]()
+            var stages = 0
+            var watchDrain = false
+            network.controlSendForAudioTesting = { bytes, done in
+                if hold, bytes.count >= WireProtocol.headerSize, bytes[5] == WireMessageType.ping.rawValue {
+                    held = done
+                    hold = false
+                    return
+                }
+                if bytes.count == 8 { stages += 1 }
+                if watchDrain, bytes.count >= WireProtocol.headerSize, bytes[5] == WireMessageType.ping.rawValue {
+                    watchDrain = false
+                    drained?.fulfill()
+                }
+                if bytes.count == WireProtocol.headerSize + 48, bytes[5] == WireMessageType.remoteUdpLane.rawValue {
+                    controls.append(bytes[WireProtocol.headerSize + 1])
+                    if controls.last == 16, bytes[WireProtocol.headerSize + 44] == 1 { onWritten?.fulfill() }
+                }
+                if liveSwitch, bytes.count == WireProtocol.headerSize + 16, bytes[5] == WireMessageType.videoFeedback.rawValue,
+                   bytes.loadLittleEndian(UInt16.self, at: WireProtocol.headerSize + 14) > 0 {
+                    requests += 1
+                    if requests == 1 { firstRequest?.fulfill() }
+                    if requests == 2 { repeated?.fulfill() }
+                }
+                done(nil)
+            }
             let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
             defer { network.stopForTesting() }
+            let id = Data(repeating: 1, count: 16)
+            if negotiated {
+                network.remoteUdpTimeForTesting = 0
+                defaults.set(false, forKey: RemoteUdpLane.preferenceKey)
+                ClientStreamSettingsStore.saveRemoteUDP(true, hostID: id, defaults: defaults)
+                network.setPairedHostForTesting(endpoint: peer, credential: TrustedHostCredential(
+                    fingerprint: "fixture", hostID: id, deviceID: Data(), secret: Data(), sessionID: Data()))
+            }
+            func checkStatus(_ status: String) async {
+                let published = expectation(description: status)
+                DispatchQueue.main.async { published.fulfill() }
+                await fulfillment(of: [published], timeout: 2)
+                XCTAssertEqual(network.remoteVideo?.status, status)
+                XCTAssertEqual(network.remoteVideo?.liveUDP, true)
+            }
             network.beginTransferWriterForTesting()
             network.beginRemoteMonitorForTesting(acceptedFeatures: 3 | (negotiated ? RemoteFeatureNegotiation.realtimeVideo : 0),
                                                 requestUDP: true)
@@ -742,6 +1453,7 @@ final class RemoteUdpLaneTests: XCTestCase {
             let flags = WireProtocol.videoFlagIDR | WireProtocol.videoFlagLengthPrefixed
             tls(.video, idr, 40, flags)
             tls(.remoteUdpLane, wireOffer)
+            if liveSwitch { await checkStatus("Trying UDP") }
             try udp("probe")
             for op in [RemoteUdpProtocol.Opcode.prepare, .commit] {
                 tls(.remoteUdpLane, try XCTUnwrap(RemoteUdpProtocol.Control(op)).encode(for: offer))
@@ -756,13 +1468,87 @@ final class RemoteUdpLaneTests: XCTestCase {
                 let first = try XCTUnwrap(decoders.first)
                 let udpDecoder = try XCTUnwrap(decoders.last)
                 XCTAssertNotEqual(first, udpDecoder)
-                tls(.remoteUdpLane, try XCTUnwrap(RemoteUdpProtocol.Control(.fallback)).encode(for: offer))
+                if liveSwitch {
+                    await checkStatus("HEVC over UDP")
+                    if focused { network.trackFocusTransport(owner.generation) }
+                    network.networkQueueForTesting.sync { hold = true }
+                    XCTAssertEqual(network.fillRecoveryWriterForTesting(count: focused ? 64 : 1), focused)
+                    for enabled in [false, true, false] {
+                        network.setRemoteUDP(enabled, generation: owner.generation)
+                    }
+                    network.networkQueueForTesting.sync {}
+                    XCTAssertTrue(socket.closed)
+                    network.networkQueueForTesting.sync {}
+                    network.networkQueueForTesting.sync {
+                        XCTAssertEqual(requests, 0)
+                        XCTAssertNotNil(held)
+                        held?(nil)
+                    }
+                    if let firstRequest { await fulfillment(of: [firstRequest], timeout: 2) }
+                    await checkStatus("Recovering over TCP")
+                    network.networkQueueForTesting.sync {
+                        XCTAssertEqual(Array(controls.suffix(2)), [16, 8])
+                    }
+                    tls(.remoteUdpLane, try XCTUnwrap(RemoteUdpProtocol.Control(.fallback)).encode(for: offer))
+                    XCTAssertEqual(network.remoteKeyboardGeneration, owner.generation)
+                    XCTAssertFalse(ClientStreamSettingsStore.remoteVideoSettings(hostID: id, defaults: defaults).usesUDP)
+                    try udp("delta1")
+                } else {
+                    tls(.remoteUdpLane, try XCTUnwrap(RemoteUdpProtocol.Control(.fallback)).encode(for: offer))
+                }
                 tls(.video, idr, 60, flags)
                 tls(.remoteUdpLane, try XCTUnwrap(RemoteUdpProtocol.Control(.restored)).encode(for: offer))
                 tls(.video, delta, 61, WireProtocol.videoFlagLengthPrefixed)
+                if liveSwitch {
+                    network.tickRemoteUDPForTesting(at: 1)
+                    if let repeated { await fulfillment(of: [repeated], timeout: 2) }
+                    network.networkQueueForTesting.sync {
+                        hold = true
+                        held = nil
+                    }
+                    _ = network.fillRecoveryWriterForTesting(count: 1)
+                    network.tickRemoteUDPForTesting(at: 2)
+                }
                 tls(.video, idr, 62, flags)
                 XCTAssertEqual(frames, [40, 41, 42, 62])
                 XCTAssertNotEqual(decoders.last, udpDecoder)
+                if liveSwitch {
+                    network.tickRemoteUDPForTesting(at: 3)
+                    network.networkQueueForTesting.sync {
+                        XCTAssertNotNil(held)
+                        watchDrain = true
+                        held?(nil)
+                    }
+                    _ = network.fillRecoveryWriterForTesting(count: 1)
+                    if let drained { await fulfillment(of: [drained], timeout: 2) }
+                    await checkStatus("HEVC over TCP")
+                    network.networkQueueForTesting.sync {
+                        XCTAssertEqual(requests, 2)
+                        XCTAssertGreaterThan(stages, 0)
+                    }
+                    let replacement = Socket()
+                    network.remoteUdpSocketForTesting = replacement
+                    XCTAssertNil(replacement.receive)
+                    network.setRemoteUDP(true, generation: owner.generation)
+                    if let onWritten { await fulfillment(of: [onWritten], timeout: 2) }
+                    await checkStatus("UDP retry pending")
+                    XCTAssertEqual(network.remoteVideo?.transportHint, "Waiting to retry UDP.")
+                    tls(.remoteUdpLane, wireOffer)
+                    XCTAssertNil(replacement.receive)
+                    tls(.remoteUdpLane, try freshOffer(1))
+                    XCTAssertNotNil(replacement.receive)
+                    await checkStatus("Trying UDP")
+                    network.setRemoteUDP(false, generation: owner.generation)
+                    network.networkQueueForTesting.sync {}
+                    XCTAssertTrue(replacement.closed)
+                    await checkStatus("HEVC over TCP")
+                } else {
+                    await checkStatus("Fell back to TCP")
+                    XCTAssertEqual(network.remoteVideo?.transportHint, "Using TCP after UDP stopped.")
+                    // A host NoProgress retirement can schedule a network retry.
+                    tls(.remoteUdpLane, try XCTUnwrap(RemoteUdpProtocol.Control(.retryScheduled)).encode(for: offer))
+                    await checkStatus("UDP retry pending")
+                }
             }
         }
     }

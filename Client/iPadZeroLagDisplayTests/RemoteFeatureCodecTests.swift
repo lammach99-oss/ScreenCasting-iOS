@@ -905,6 +905,193 @@ extension RemoteFeatureCodecTests {
         XCTAssertFalse(preference(a).offersAVC { true })
     }
 
+    func testMarkedPongBoundsResultsAndPreservesAVCAndFileWindows() {
+        for files in [false, true] {
+            for avc in [false, true] {
+                var pending = RemoteFeatureNegotiation()
+                XCTAssertTrue(pending.begin(now: 10, offerAVC: avc))
+                XCTAssertNotNil(pending.pong(flags: 0x4000, now: 11.5, requestRemoteFiles: files))
+                XCTAssertEqual(pending.nextPongDeadline, avc && !files ? 13.5 : 16.5)
+                XCTAssertFalse(pending.expire(now: 16.49))
+                XCTAssertFalse(pending.negotiationSettled)
+                XCTAssertEqual(pending.offeringAVC, avc && files)
+                XCTAssertEqual(pending.nextPongDeadline, 16.5)
+                var inTime = pending
+                let mask: UInt64 = 3 | (files ? 0x100 : 0) | (avc ? 0x04000000 : 0)
+                let bytes = RemoteFeaturesMessage(features: mask).encode()
+                XCTAssertTrue(inTime.result(flags: 0, payload: bytes, now: 16.49))
+                XCTAssertEqual(inTime.selectedAVC, avc && files)
+                XCTAssertEqual(inTime.accepted & 0x100, files ? 0x100 : 0)
+                XCTAssertFalse(pending.expire(now: 16.5))
+                XCTAssertTrue(pending.negotiationSettled)
+                XCTAssertNil(pending.nextPongDeadline)
+                XCTAssertFalse(pending.blocksLegacyMedia)
+                XCTAssertFalse(pending.result(flags: 0, payload: bytes, now: 17))
+                XCTAssertEqual(pending.accepted, 0)
+            }
+        }
+    }
+
+    #if targetEnvironment(simulator)
+    func testLateFeatureFramesStayFramedWithoutGrantingMediaOrInput() throws {
+        for avc in [false, true] {
+            let network = NetworkManager()
+            defer { network.stopForTesting() }
+            network.controlSendForAudioTesting = { _, done in done(nil) }
+            let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+            network.beginTransferWriterForTesting()
+            network.beginRemoteMonitorForTesting(acceptedFeatures: nil, requestRemoteFiles: true, requestUDP: !avc,
+                requestRemoteAudio: !avc, offerAVC: avc, requestSecureDesktop: !avc, requestClipboard: true)
+            network.expireRemoteFeaturesForTesting(generation: owner.generation)
+            func receive(_ type: WireMessageType, _ data: Data) {
+                network.receiveTargetWireForTesting(type: type, payload: data, generation: owner.generation)
+                XCTAssertEqual(network.remoteKeyboardGeneration, owner.generation, "Late \(type)")
+                XCTAssertFalse(network.remoteInputReadyForTesting)
+            }
+            let common = UInt64(3) | RemoteFeatureNegotiation.remoteFileFeature | RemoteClipboardProtocol.features
+            let features = avc ? common | RemoteFeatureNegotiation.videoSelection :
+                common | RemoteFeatureNegotiation.phaseAFeatures | RemoteFeatureNegotiation.realtimeVideo |
+                RemoteFeatureNegotiation.remoteVideoStandby | RemoteMonitorProtocol.feature
+            receive(.remoteFeaturesResult, RemoteFeaturesMessage(features: features).encode())
+            let shared: [(WireMessageType, Int)] = [
+                (.remoteInputContext, 36), (.clipboardState, 72), (.clipboardOffer, 128),
+                (.clipboardOfferResponse, 64), (.clipboardChunk, 65), (.clipboardEnd, 88),
+                (.clipboardResult, 64), (.clipboardCancel, 56), (.remoteFileState, 56), (.remoteFileWindow, 64)
+            ]
+            let media: [(WireMessageType, Int)] = avc ? [(.videoConfigV2, 58), (.videoFailureV1, 24)] : [
+                (.remoteAudioState, 32), (.remoteAudioPacket, 25), (.remoteTimedVideo, 25),
+                (.remoteSecureDesktopState, 32), (.remoteSasAvailability, 2), (.remoteVideoStandby, 12),
+                (.remoteMonitorCatalogue, 32), (.remoteMonitorSelectResult, 40),
+                (.remoteUdpLane, 128), (.remoteUdpLane, 48), (.remoteUdpLane, 80)
+            ]
+            for (type, length) in shared + media { receive(type, Data(count: length)) }
+            receive(.remoteFilePacket, try XCTUnwrap(RemoteFileProtocol.encode(goldenFile("file-chunk"))))
+            let session = Data(repeating: 1, count: 16)
+            receive(.targetOffer, try XCTUnwrap(RemoteTargetProtocol.encode(.offer(session: session,
+                revision: 1, ttlMs: 500, physical: .noTarget, extend: .unsupported, rows: []))))
+            receive(.targetState, try XCTUnwrap(RemoteTargetProtocol.encode(.state(session: session,
+                status: .denied, request: 1, revision: 1, target: 1, epoch: 0, mode: .zero,
+                encodedWidth: 0, encodedHeight: 0, firstSequence: 0))))
+            XCTAssertEqual(network.acceptedRemoteFeaturesForTesting, 0)
+            XCTAssertFalse(network.phoneDesktopForTesting.supported)
+        }
+    }
+
+    @MainActor func testResultExpiryResumesSettingsIgnoresLateFramesAndFencesOldTimer() async {
+        let network = NetworkManager()
+        defer { network.stopForTesting() }
+        let settings = expectation(description: "Legacy settings request")
+        var now: TimeInterval = 0
+        network.connectionControlNowForTesting = { now }
+        var sent = [UInt8]()
+        network.controlSendForAudioTesting = { bytes, done in
+            sent.append(bytes[5])
+            if bytes[5] == WireMessageType.settingsGet.rawValue { settings.fulfill() }
+            XCTAssertNotEqual(bytes[5], WireMessageType.videoPreferencesV1.rawValue)
+            XCTAssertNotEqual(bytes[5], WireMessageType.textCommit.rawValue)
+            XCTAssertNotEqual(bytes[5], WireMessageType.remoteCommittedText.rawValue)
+            done(nil)
+        }
+        let old = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: nil, requestRemoteFiles: true, offerAVC: true)
+        func advance(_ time: TimeInterval) {
+            network.networkQueueForTesting.sync { now = time }
+            network.expireRemoteFeaturesForTesting(generation: old.generation)
+        }
+        advance(5)
+        network.requestCurrentSettingsForTesting(generation: old.generation)
+        advance(7)
+        for type in [WireMessageType.settingsGet, .settingsUpdate, .remoteAudioSet, .remoteUdpLane,
+                     .qualityHello, .qualityPolicySet, .qualityFeedback, .qualityConfigurationAck] {
+            network.enqueueControlForHoldTesting(type.rawValue)
+        }
+        network.enqueueControlForHoldTesting(127)
+        network.enqueueControlForHoldTesting(WireMessageType.ping.rawValue, flags: AdaptiveMediaProtocol.probeFlag)
+        network.receiveIdentityWireForTesting(type: .remoteFeaturesResult,
+            payload: RemoteFeaturesMessage(features: 0x04000103).encode())
+        let context = RemoteInputContextCommand(state: 1, desktop: 1, token: 1, desktopEpoch: 1,
+                                                left: 0, top: 0, width: 100, height: 100)
+        network.receiveRemoteMonitorContextForTesting(context, keyframe: true)
+        XCTAssertFalse(network.remoteInputReadyForTesting)
+        network.sendTextCommit("a")
+        advance(15)
+        advance(16.999)
+        network.networkQueueForTesting.sync { XCTAssertTrue(sent.isEmpty) }
+        advance(17)
+        await fulfillment(of: [settings], timeout: 2)
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { done.resume() }
+        }
+        XCTAssertEqual(network.acceptedRemoteFeaturesForTesting, 0)
+        XCTAssertEqual(network.remoteFeatureOptions?.generation, old.generation)
+        XCTAssertEqual((network.remoteFeatureOptions?.reconnect ?? 0) & 3, 3)
+        XCTAssertEqual(network.remoteKeyboardGeneration, old.generation)
+        network.stopForTesting()
+        network.controlSendForAudioTesting = { _, done in done(nil) }
+        let late = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: nil, requestSecureDesktop: true)
+        network.networkQueueForTesting.sync { now = 22 }
+        network.expireRemoteFeaturesForTesting(generation: late.generation)
+        network.receiveTargetWireForTesting(type: .remoteFeaturesResult,
+            payload: RemoteFeaturesMessage(features: 0xc03).encode(), generation: late.generation)
+        network.receiveTargetWireForTesting(type: .remoteSasAvailability, payload: Data([1, 1]), generation: late.generation)
+        XCTAssertEqual(network.remoteKeyboardGeneration, late.generation)
+        XCTAssertFalse(network.phoneDesktopForTesting.supported)
+        network.stopForTesting()
+        let fresh = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: nil)
+        network.expireRemoteFeaturesForTesting(generation: old.generation)
+        network.receiveIdentityWireForTesting(type: .remoteFeaturesResult, payload: RemoteFeaturesMessage(features: 3).encode())
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { done.resume() }
+        }
+        XCTAssertEqual(network.remoteKeyboardGeneration, fresh.generation)
+        XCTAssertEqual(network.remoteInputFeatures, 3)
+        XCTAssertEqual((network.remoteFeatureOptions?.reconnect ?? 0) & 3, 0)
+    }
+
+    func testAVCControlHoldResumesWriterAtFifteenSecondsWithoutResult() {
+        let network = NetworkManager()
+        defer { network.stopForTesting() }
+        var now: TimeInterval = 0
+        network.connectionControlNowForTesting = { now }
+        var settings = 0
+        network.controlSendForAudioTesting = { bytes, done in
+            if bytes[5] == WireMessageType.settingsGet.rawValue { settings += 1 }
+            done(nil)
+        }
+        let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: nil, offerAVC: true)
+        for time in [2.0, 5, 14.999, 15, 16] {
+            network.networkQueueForTesting.sync { now = time }
+            network.expireRemoteFeaturesForTesting(generation: owner.generation)
+            network.requestCurrentSettingsForTesting(generation: owner.generation)
+            network.networkQueueForTesting.sync { XCTAssertEqual(settings, time < 15 ? 0 : 1) }
+        }
+    }
+
+    func testAVCControlHoldWithoutResultAndInvalidLateGrant() {
+        var features = RemoteFeatureNegotiation.trackpadSession()
+        XCTAssertTrue(features.begin(now: 0, offerAVC: true))
+        _ = features.pong(flags: 0x4000, now: 1)
+        _ = features.expire(now: 3)
+        XCTAssertFalse(features.blocksLegacyMedia)
+        XCTAssertTrue(features.blocksLegacyControls)
+        _ = features.expire(now: 6)
+        XCTAssertFalse(features.result(flags: 0, payload: RemoteFeaturesMessage(features: 0x203).encode(), now: 10))
+        XCTAssertEqual(features.reconnectFeatures & 3, 0)
+        _ = features.expire(now: 15.999)
+        XCTAssertTrue(features.blocksLegacyControls)
+        _ = features.expire(now: 16)
+        XCTAssertFalse(features.blocksLegacyControls)
+        XCTAssertEqual(features.accepted, 0)
+    }
+    #endif
+
     func testClassicAVCOldHostEarlyVideoAndLateResultStayHEVC() throws {
         for path in ["old", "early", "late", "selected"] {
             var features = RemoteFeatureNegotiation.trackpadSession()
@@ -913,7 +1100,8 @@ extension RemoteFeatureCodecTests {
             XCTAssertEqual(RemoteFeaturesMessage.decode(bytes)?.features, 0x04000113)
             if path == "early" { features.lockLegacyVideo() }
             let result = RemoteFeaturesMessage(features: path == "old" ? 3 : 0x04000003)
-            XCTAssertTrue(features.result(flags: 0, payload: result.encode(), now: path == "late" ? 6 : 2))
+            XCTAssertEqual(features.result(flags: 0, payload: result.encode(), now: path == "late" ? 6 : 2), path != "late")
+            if path == "late" { XCTAssertEqual(features.accepted, 0) }
             XCTAssertEqual(features.selectedAVC, path == "selected")
             XCTAssertFalse(features.blocksLegacyMedia && path != "selected")
         }
