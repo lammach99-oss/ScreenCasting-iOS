@@ -247,6 +247,43 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  prepare-iphone-direct:
+    if: ${{ !inputs.p1_client_qualification && !inputs.g02_consumer_provenance_only && (!inputs.g02_dependencies_only && (!inputs.c1_native_stability)) }}
+    name: Build iPhone direct library
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    env:
+      RUST_VERSION: '1.100.1'
+    steps:
+      - uses: actions/checkout@v7
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app
+      - name: Install pinned Rust and iOS targets
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal \
+            --target aarch64-apple-ios --target x86_64-apple-ios
+          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+      - name: Prepare pinned sources
+        working-directory: Client/IPhoneDirect
+        run: |
+          set -euo pipefail
+          bash prepare.sh
+          cargo fetch --locked
+      - name: Test on the host
+        working-directory: Client/IPhoneDirect
+        run: cargo test --locked --offline
+      - name: Build the XCFramework
+        working-directory: Client/IPhoneDirect
+        run: bash build_ios.sh
+      - name: Upload the XCFramework
+        uses: actions/upload-artifact@v7
+        with:
+          name: ScreenCasting-iphone-direct
+          path: Client/ThirdPartyBuild/xcframeworks/IPhoneDirect.xcframework
+          if-no-files-found: error
+          retention-days: 3
+
   build-and-test:
     if: ${{ !inputs.p1_client_qualification && !inputs.g02_consumer_provenance_only && (!inputs.g02_dependencies_only && (!inputs.c1_native_stability)) }}
     name: XCTest (${{ matrix.family }})
@@ -255,7 +292,7 @@ jobs:
       max-parallel: 1  # iPad and iPhone simulators one at a time: in parallel the iPad job slowed 13 -> 27 min and short waits timed out
       matrix:
         family: [iPad, iPhone]
-    needs: prepare-native-deps
+    needs: [prepare-native-deps, prepare-iphone-direct]
     runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
@@ -301,6 +338,11 @@ jobs:
             "$GITHUB_WORKSPACE/Client/ThirdPartyBuild/build"
           echo "NATIVE_DEPENDENCY_ARTIFACT_VERIFY_SECONDS=$(( $(date +%s) - started_epoch ))"
           echo 'NATIVE_DEPENDENCY_CONSUMER_VERIFY=PASS'
+      - name: Download iPhone direct library
+        uses: actions/download-artifact@v8
+        with:
+          name: ScreenCasting-iphone-direct
+          path: Client/ThirdPartyBuild/xcframeworks/IPhoneDirect.xcframework
       - name: Build unsigned iOS Simulator app
         if: matrix.family == 'iPad' && (github.event_name != 'workflow_dispatch' || inputs.run_xctest != false || inputs.build_unsigned_ipa)
         run: |
@@ -365,7 +407,7 @@ jobs:
 
   build-unsigned-ipad-app:
     name: Build unsigned iPad app
-    needs: [prepare-native-deps, build-and-test]
+    needs: [prepare-native-deps, prepare-iphone-direct, build-and-test]
     if: ${{ !inputs.p1_client_qualification && !inputs.g02_consumer_provenance_only && (!inputs.g02_dependencies_only && ((github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.build_unsigned_ipa == true)) && needs.prepare-native-deps.result == 'success' && needs.build-and-test.result == 'success')) }}
     runs-on: macos-15-intel
     timeout-minutes: 45
@@ -398,6 +440,11 @@ jobs:
             "$GITHUB_WORKSPACE/Client/ThirdPartyBuild/build"
           echo "NATIVE_DEPENDENCY_ARTIFACT_VERIFY_SECONDS=$(( $(date +%s) - started_epoch ))"
           echo 'NATIVE_DEPENDENCY_CONSUMER_VERIFY=PASS'
+      - name: Download iPhone direct library
+        uses: actions/download-artifact@v8
+        with:
+          name: ScreenCasting-iphone-direct
+          path: Client/ThirdPartyBuild/xcframeworks/IPhoneDirect.xcframework
       - name: Verify device dependency search paths
         run: |
           set -euo pipefail

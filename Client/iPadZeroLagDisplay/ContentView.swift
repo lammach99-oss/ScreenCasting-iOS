@@ -1670,6 +1670,11 @@ struct DashboardPCDisplay: Equatable {
                 if owner.dashboardTab == .secondDisplay {
                     owner.usbCard
                 }
+                if owner.networkManager.capabilities.allowsIPhoneDirect {
+                    IPhoneDirectEntry(network: owner.networkManager, rowLayout: owner.rowLayout,
+                                      stacked: owner.stacksRowsVertically)
+                        .disabled(owner.isConnectBusy || owner.streamManager.isConnected)
+                }
                 PadSessionOptionsCard(
                     networkManager: owner.networkManager,
                     mode: owner.dashboardTab,

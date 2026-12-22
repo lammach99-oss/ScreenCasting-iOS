@@ -103,7 +103,7 @@ struct IdlePicturePreference: PreferenceKey {
     }
 }
 
-@MainActor private enum IdleScreenClaims {
+@MainActor enum IdleScreenClaims {
     private static var policy = IdleKeepAwakePolicy()
     static func update(_ id: UUID, awake: Bool) {
         let keepAwake = policy.update(id, awake: awake)
