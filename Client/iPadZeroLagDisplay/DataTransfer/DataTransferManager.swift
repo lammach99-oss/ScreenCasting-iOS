@@ -106,7 +106,9 @@ final class DataTransferManager {
     private let admission = NSLock()
     private var pending = 0
     private var remoteRetired = false
-    private var remoteUploadQueued = false
+    // Local identities survive queue-to-owner promotion, independent of peer packet IDs.
+    private var queuedTransfers = Set<UUID>()
+    private var ownedTransfer: UUID?
     // One manager per DS5 grant. Both host versions advertise the same grant limits.
     private var remotePeerUsesWideWindows = false
     private var downloadCredit: DownloadCredit?
@@ -165,7 +167,13 @@ final class DataTransferManager {
     private var wireOwner: (UUID,UInt64)?
     var hasActiveTransfer: Bool {
         admission.lock(); defer { admission.unlock() }
-        return wireOwner != nil || pending > 0 || remoteUploadQueued
+        return wireOwner != nil || pending > 0 || !queuedTransfers.isEmpty
+    }
+    var transferActivities: Set<UUID> {
+        admission.lock(); defer { admission.unlock() }
+        var result = queuedTransfers
+        if let ownedTransfer { result.insert(ownedTransfer) }
+        return result
     }
     func owns(_ packet: TransferPacket) -> Bool {admission.lock();defer{admission.unlock()};return wireOwner?.0 == packet.id && wireOwner?.1 == packet.generation}
     private let generation: UInt64, directory: URL, sender: Sender
@@ -200,7 +208,7 @@ final class DataTransferManager {
             self.publish(.idle)
         }
     }
-    @discardableResult func post(_ packet: TransferPacket, completion: @escaping () -> Void = {}) -> Bool {
+    @discardableResult func post(_ packet: TransferPacket, activity: UUID? = nil, completion: @escaping () -> Void = {}) -> Bool {
         admission.lock()
         if remoteRetired { admission.unlock(); return false }
         let focusTicket = slotFocus
@@ -227,12 +235,22 @@ final class DataTransferManager {
                 self.event("admission_rejected"); self.fail()
             }
             return false
-        };pending += 1;admission.unlock()
+        }
+        pending += 1
+        let offer = packet.kind == .offer ? (activity ?? UUID()) : nil
+        if let offer { queuedTransfers.insert(offer) }
+        admission.unlock()
         // Capture before dispatch: later ON cannot adopt an already queued Offer.
         let policyToken = packet.kind == .offer ? currentAutoAcceptToken() : nil
         queue.async { [weak self] in
             guard let self else {return}
-            defer {self.admission.lock();self.pending -= 1;self.admission.unlock();completion()}
+            defer {
+                self.admission.lock()
+                self.pending -= 1
+                if let offer { self.queuedTransfers.remove(offer) }
+                self.admission.unlock()
+                completion()
+            }
             guard let focusTicket, self.fileFocusTicket == focusTicket else {
                 if packet.kind == .offer {
                     var refused = TransferPacket(kind: .response, generation: packet.generation, id: packet.id)
@@ -241,7 +259,7 @@ final class DataTransferManager {
                 }
                 return
             }
-            do { try self.receive(packet, autoAcceptToken: policyToken, focus: focusTicket) }
+            do { try self.receive(packet, activity: offer, autoAcceptToken: policyToken, focus: focusTicket) }
             catch {
                 let reason: TransferReason
                 if self.remoteWindowSender != nil, let problem = error as? TransferStore.VerificationFailure {
@@ -366,29 +384,49 @@ final class DataTransferManager {
             if now - active.progressAt >= (transferring ? 120 : 60) { self.fail() }
         }
     }
-    func sendFiles(_ urls: [URL]) {
-        guard let focusTicket = fileFocusTicket else { return }
-        if remoteWindowSender != nil {
-            admission.lock()
-            guard !remoteRetired, wireOwner == nil, pending == 0, !remoteUploadQueued else { admission.unlock(); return }
-            remoteUploadQueued = true
-            admission.unlock()
-        }
+    func sendFiles(_ urls: [URL], activity: UUID = UUID()) {
+        queueUpload(urls, activity: activity)
+    }
+    func refuseUpload() {
         queue.async { [weak self] in
-            guard let self else { return }
-            defer { self.admission.lock(); self.remoteUploadQueued = false; self.admission.unlock() }
-            guard self.fileFocusTicket == focusTicket else { return }
-            self.startUpload(urls, focus: focusTicket)
+            guard let self, !self.retired, self.owner == nil else { return }
+            self.resetDiagnostics(outgoing: true)
+            // Do not blame the previous transfer's files.
+            self.snapshot.name = ""
+            self.snapshot.count = 0; self.snapshot.index = 0; self.snapshot.published = 0
+            self.snapshot.bytes = 0; self.snapshot.total = 0
+            self.snapshot.failure = FailureDetail(reason: "CONNECTION_CHANGING", domain: "Transfer", code: 0)
+            self.publish(.failed)
         }
     }
     func retryRemoteFiles() {
-        guard let focusTicket = fileFocusTicket else { return }
+        guard remoteWindowSender != nil else { return }
+        queueUpload(nil, activity: UUID())
+    }
+    // A nil selection retries the IO queue's retained sources after any preceding cancellation.
+    private func queueUpload(_ urls: [URL]?, activity: UUID) {
+        admission.lock()
+        guard let focus = slotFocus, !remoteRetired,
+              remoteWindowSender == nil || urls == nil || (wireOwner == nil && pending == 0 && queuedTransfers.isEmpty) else {
+            admission.unlock()
+            return
+        }
+        queuedTransfers.insert(activity)
+        admission.unlock()
         queue.async { [weak self] in
-            guard let self, self.fileFocusTicket == focusTicket, self.remoteWindowSender != nil, !self.retrySources.isEmpty else { return }
-            self.startUpload(self.retrySources, focus: focusTicket)
+            guard let self else { return }
+            defer {
+                self.admission.lock()
+                self.queuedTransfers.remove(activity)
+                self.admission.unlock()
+            }
+            guard self.fileFocusTicket == focus else { return }
+            let sources = urls ?? self.retrySources
+            guard !sources.isEmpty else { return }
+            self.startUpload(sources, focus: focus, activity: activity)
         }
     }
-    private func startUpload(_ urls: [URL], focus: FileFocus) {
+    private func startUpload(_ urls: [URL], focus: FileFocus, activity: UUID) {
         guard !retired, remoteIsLive, owner == nil else { return }
         retrySources = []
         snapshot.retryCount = 0
@@ -417,7 +455,7 @@ final class DataTransferManager {
             guard remoteIsLive else { throw TransferProtocol.Failure.invalid }
             guard acquireStorage(active) else { throw CocoaError(.fileLocking) }
             active.sources = urls; active.scoped = scoped; owner = active
-            admission.lock(); wireOwner = (active.id, active.generation); admission.unlock()
+            admission.lock(); ownedTransfer = activity; wireOwner = (active.id, active.generation); admission.unlock()
             active.waiting = .response
             publish(.offering)
             send(active, .offer) { _ in }
@@ -462,6 +500,7 @@ final class DataTransferManager {
         guard let consent = consentForTesting() else { return }
         decide(accepted, consent: consent)
     }
+    func enqueueIOForTesting(_ work: @escaping () -> Void) { queue.async { work() } }
     func drainRemoteIOForTesting() { queue.sync {} }
     #endif
     private func decideOnQueue(_ accepted: Bool, expectedTransferID: UUID, policyToken: UInt64? = nil) {
@@ -539,7 +578,12 @@ final class DataTransferManager {
         snapshot.bytes=bytes;snapshot.phase=active.outgoing ? .sending : .receiving;changed?(snapshot)
     }
     private func finish(_ phase: Phase, rejectionReason: TransferReason? = nil) {
-        admission.lock();wireOwner=nil;downloadCredit=nil;proposedDownloadCredit=nil;admission.unlock()
+        admission.lock()
+        ownedTransfer = nil
+        wireOwner = nil
+        downloadCredit = nil
+        proposedDownloadCredit = nil
+        admission.unlock()
         if let active=owner {
             if remoteWindowSender != nil, active.outgoing, [.failed, .cancelled, .rejected].contains(phase) {
                 retrySources = Array(active.sources.dropFirst(active.index))
@@ -566,7 +610,7 @@ final class DataTransferManager {
     private func send(_ active: Owner,_ kind: TransferKind,_ done: @escaping (Bool)->Void) {
         var p=packet(active,kind);if kind == .offer {p.files=active.files};write(active,p,done)
     }
-    private func receive(_ p: TransferPacket, autoAcceptToken: UInt64?, focus: FileFocus) throws {
+    private func receive(_ p: TransferPacket, activity: UUID?, autoAcceptToken: UInt64?, focus: FileFocus) throws {
         guard !retired, remoteIsLive else {return}
         if p.kind == .offer {
             guard !retiredIDs.contains(p.id), peerGeneration == nil || peerGeneration == p.generation else {return}
@@ -583,7 +627,11 @@ final class DataTransferManager {
             }
             resetDiagnostics(outgoing:false);owner=active
             retrySources = []; snapshot.retryCount = 0
-            admission.lock();wireOwner=(p.id,p.generation);admission.unlock();event("offer");publish(.awaitingDecision)
+            admission.lock()
+            ownedTransfer = activity
+            wireOwner = (p.id, p.generation)
+            admission.unlock()
+            event("offer"); publish(.awaitingDecision)
             if let token = autoAcceptToken, ownsAutoAcceptToken(token) {
                 decideOnQueue(true, expectedTransferID: p.id, policyToken: token)
             }

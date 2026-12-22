@@ -15,6 +15,7 @@ enum TransferPresentation {
         case "WRITE_FAILED": return "The file could not be written. Check device storage."
         case "VERIFY_OR_PUBLISH_FAILED": return "The file could not be verified or saved. No unverified file is available to export."
         case "INVALID_TRANSFER": return "The transfer did not match the expected file data."
+        case "CONNECTION_CHANGING": return "The connection is changing. Send the files again when it finishes."
         case "SEND_FAILED": return "The file could not be sent. Check the PC connection."
         default: return "The transfer could not finish. Check diagnostics."
         }

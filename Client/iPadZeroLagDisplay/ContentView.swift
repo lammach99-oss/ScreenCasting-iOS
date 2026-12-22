@@ -499,6 +499,7 @@ struct DashboardPCDisplay: Equatable {
 // MARK: - SessionScreen
 
 @MainActor private struct SessionScreen: View {
+    @StateObject private var dashboardReconnect = TransferReconnectPresenter()
     private struct DashboardPCRename: Equatable {
         let pin: String
         let title: String
@@ -577,6 +578,10 @@ struct DashboardPCDisplay: Equatable {
         _selectedRoute = State(initialValue: initialRoute)
     }
 
+    private var showsForgetAlert: Bool {
+        !isSheetPresented && !showAddPCSheet && padInfoCard == nil && !isSessionPanelOpen && dashboardReconnect.prompt == nil
+    }
+
     // MARK: - Body
 
     public var body: some View {
@@ -609,7 +614,7 @@ struct DashboardPCDisplay: Equatable {
         .onChange(of: discoveryManager.discoveredHosts) { _, hosts in
             networkManager.updateDiscoveredWifiEndpoints(hosts.map(\.endpoint))
         }
-        .trustedHostForgetAlert(networkManager, visible: !isSheetPresented && !showAddPCSheet && padInfoCard == nil)
+        .trustedHostForgetAlert(networkManager, visible: showsForgetAlert)
         .onChange(of: networkManager.isRemoteControlSession, initial: true) { _, remote in
             inputSession.setRemoteMode(remote)
         }
@@ -1598,6 +1603,9 @@ struct DashboardPCDisplay: Equatable {
             }
             .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
             .accessibilityHidden(owner.isPINPhase || owner.isHostIdentityPhase)
+            .transferReconnectAlert(owner.dashboardReconnect, network: owner.networkManager,
+                                    enabled: owner.networkManager.connectionSwitchState.offersReconnect &&
+                                        !owner.isSheetPresented && !owner.showAddPCSheet && owner.padInfoCard == nil)
             .transition(.opacity)
             .onChange(of: bannerStatus?.text) { _, text in
                 if let text, owner.focus == nil, !owner.isSheetPresented, !owner.streamManager.isConnected {
@@ -1685,7 +1693,7 @@ struct DashboardPCDisplay: Equatable {
                 Button("Reconnect over Wi-Fi") {
                     owner.usbChosen = false
                     owner.enteredPIN = ""
-                    owner.networkManager.reconnectConnectionOverWifi()
+                    owner.networkManager.reconnectConnectionOverWifi(confirm: owner.dashboardReconnect.confirm)
                 }
                 .buttonStyle(.borderedProminent)
                 .buttonBorderShape(.capsule)

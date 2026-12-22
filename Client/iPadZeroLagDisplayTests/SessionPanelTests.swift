@@ -5,7 +5,7 @@ import SwiftUI
 
 /// The session pill is the one visible handle for every session: what it says, and how Disconnect is confirmed.
 final class SessionPanelTests: XCTestCase {
-    @MainActor func testSharedRemoteColorsFollowDeviceAndAudioHintsStayOnToggles() throws {
+    @MainActor func testSharedRemoteColorsAccessibleStatusAndContainerAlerts() throws {
         let phone = ClientDeviceCapabilities(family: .phone)
         let pad = ClientDeviceCapabilities(family: .pad)
         XCTAssertEqual(phone.remoteCaption, Color.secondary)
@@ -16,11 +16,19 @@ final class SessionPanelTests: XCTestCase {
             .appendingPathComponent("iPadZeroLagDisplay")
         let panel = try String(contentsOf: root.appendingPathComponent("SessionPanelOverlay.swift"), encoding: .utf8)
         let settings = try String(contentsOf: root.appendingPathComponent("SettingsView.swift"), encoding: .utf8)
-        XCTAssertEqual(panel.components(separatedBy: ".accessibilityHint(status)").count - 1, 2)
-        XCTAssertEqual(settings.components(separatedBy: ".accessibilityHint(status)").count - 1, 1)
-        let audio = try XCTUnwrap(panel.components(separatedBy: "case .audio:").last?.components(separatedBy: "case .actions:").first)
-        XCTAssertTrue(audio.contains("if !status.isEmpty"))
-        XCTAssertTrue(audio.contains(".foregroundStyle(.secondary)"))
+        let dashboard = try String(contentsOf: root.appendingPathComponent("ContentView.swift"), encoding: .utf8)
+        for source in [panel, settings] {
+            XCTAssertFalse(source.contains(".accessibilityHint(status)"))
+            XCTAssertFalse(source.contains("Text(status).font(.footnote).foregroundStyle(.secondary).accessibilityHidden(true)"))
+        }
+        XCTAssertEqual(panel.components(separatedBy: ".transferReconnectAlert(").count - 1, 2)
+        XCTAssertEqual(settings.components(separatedBy: ".transferReconnectAlert(").count - 1, 1)
+        XCTAssertEqual(dashboard.components(separatedBy: ".transferReconnectAlert(").count - 1, 1)
+        XCTAssertFalse(settings.contains("id(confirmation.wrappedValue"))
+        XCTAssertTrue(settings.contains("RemoteAudioToggle"))
+        XCTAssertTrue(settings.contains("Stop the file transfer and reconnect?"))
+        XCTAssertTrue(settings.contains("Button(\"Reconnect\", role: .destructive) { prompt.reconnect() }"))
+        XCTAssertTrue(settings.contains("Button(\"Cancel\", role: .cancel) { prompt.cancel() }"))
     }
 
     func testPhonePanelOnlyOffersRemoteTools() {

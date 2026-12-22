@@ -2,6 +2,7 @@ import XCTest
 import Network
 import Metal
 import Combine
+import SwiftUI
 @testable import iPadCasting
 
 #if targetEnvironment(simulator)
@@ -169,7 +170,7 @@ final class PairingReconnectRegressionTests: XCTestCase {
         network.expireRemoteFeaturesForTesting(generation: owner.generation)
         network.receiveIdentityWireForTesting(type: .remoteFeaturesResult, payload: RemoteFeaturesMessage(features: 1).encode())
         let controls = RemoteFeatureNegotiation.enhancedInput
-        network.reconnectForFeature(controls, generation: owner.generation &+ 1) { XCTFail() }
+        network.reconnectForFeature(controls, generation: owner.generation &+ 1) { _ in XCTFail() }
         network.networkQueueForTesting.sync {}
         await drainMainQueue()
         XCTAssertEqual((network.remoteFeatureOptions?.reconnect ?? 0) & controls, controls)
@@ -181,7 +182,7 @@ final class PairingReconnectRegressionTests: XCTestCase {
             XCTAssertEqual(pin, pc.fingerprint)
             dial.fulfill()
         }
-        network.reconnectForFeature(controls, generation: owner.generation) { XCTFail() }
+        network.reconnectForFeature(controls, generation: owner.generation) { _ in XCTFail() }
         await fulfillment(of: [dial], timeout: 2)
     }
 
@@ -215,17 +216,24 @@ final class PairingReconnectRegressionTests: XCTestCase {
         XCTAssertEqual(network.remoteFeatureOptions?.declined, 0)
         network.requestRemoteFiles(scope: network.transferActionScope)
         network.networkQueueForTesting.sync {}
-        let confirm = expectation(description: "Confirm interrupted file request")
-        network.reconnectForFeature(clipboard, generation: owner.generation) { confirm.fulfill() }
-        await fulfillment(of: [confirm], timeout: 2)
+        var prompt: NetworkManager.ReconnectConfirmation?
+        network.reconnectForFeature(clipboard, generation: owner.generation) { prompt = $0 }
+        network.networkQueueForTesting.sync {}
+        await drainMainQueue()
+        try XCTUnwrap(prompt).cancel()
+        prompt = nil
+        network.reconnectForFeature(secure, generation: owner.generation) { prompt = $0 }
+        network.networkQueueForTesting.sync {}
+        await drainMainQueue()
         XCTAssertEqual(network.remoteKeyboardGeneration, owner.generation)
+        XCTAssertTrue(network.remoteFileWaiting)
         let dial = expectation(description: "Reconnect to the verified PC")
         network.dialForTesting = { target, pin in
             XCTAssertEqual(target, endpoint)
             XCTAssertEqual(pin, pc.fingerprint)
             dial.fulfill()
         }
-        network.reconnectForFeature(secure, generation: owner.generation, confirmed: true) { XCTFail() }
+        try XCTUnwrap(prompt).reconnect()
         await fulfillment(of: [dial], timeout: 2)
     }
 
@@ -250,10 +258,10 @@ final class PairingReconnectRegressionTests: XCTestCase {
         let clip = RemoteClipboardProtocol.features
         XCTAssertEqual(phone.remoteFeatureOptions?.reconnect, clip | RemoteFeatureNegotiation.remoteSecureDesktopFeature)
         phone.dialForTesting = { _, _ in XCTFail("Stale or disabled option reconnected") }
-        phone.reconnectForFeature(clip, generation: owner.generation) { XCTFail() }
+        phone.reconnectForFeature(clip, generation: owner.generation) { _ in XCTFail() }
         phone.networkQueueForTesting.sync {}
         phone.setRemoteClipboardEnabled(true)
-        phone.reconnectForFeature(clip, generation: owner.generation &+ 1) { XCTFail() }
+        phone.reconnectForFeature(clip, generation: owner.generation &+ 1) { _ in XCTFail() }
         phone.networkQueueForTesting.sync {}
         let dial = expectation(description: "Phone resume")
         phone.dialForTesting = { target, pin in
@@ -261,8 +269,587 @@ final class PairingReconnectRegressionTests: XCTestCase {
             XCTAssertEqual(pin, fingerprint)
             dial.fulfill()
         }
-        phone.reconnectForFeature(clip, generation: owner.generation) { XCTFail() }
+        phone.reconnectForFeature(clip, generation: owner.generation) { _ in XCTFail() }
         await fulfillment(of: [dial], timeout: 2)
+    }
+
+    @MainActor private func beginFileSession(_ fixture: Fixture) async -> TrustedHostCredential {
+        let network = fixture.network
+        let pc = fixture.pair(videoEndpoint, identity: 1)
+        _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.setPairedHostForTesting(endpoint: videoEndpoint, credential: pc)
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 0x103, requestRemoteFiles: true)
+        network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: 1, desktopEpoch: 1,
+            left: 0, top: 0, width: 100, height: 100), keyframe: true)
+        await drainMainQueue()
+        return pc
+    }
+
+    @MainActor func testPendingDownloadSurvivesUnconfirmedCodecAndAudioChanges() async throws {
+        for audio in [false, true] {
+            let (fixture, cleanup) = try videoFixture()
+            defer { cleanup() }
+            let network = fixture.network
+            let pc = await beginFileSession(fixture)
+            let scope = network.transferActionScope
+            network.requestRemoteFiles(scope: scope)
+            network.networkQueueForTesting.sync {}
+            await drainMainQueue()
+            XCTAssertTrue(network.remoteFileWaiting)
+            network.dialForTesting = { _, _ in XCTFail("Reconnected without consent") }
+            if audio { network.setRemoteAudioPreferred(true) }
+            else { network.setRemoteVideoPreference(.compatibility) }
+            network.networkQueueForTesting.sync {}
+            await drainMainQueue()
+            XCTAssertEqual(network.transferActionScope, scope)
+            XCTAssertTrue(network.remoteFileWaiting)
+            XCTAssertEqual(network.remoteVideo?.settings.codec, .automatic)
+            XCTAssertFalse(network.remoteAudioPreferred)
+            XCTAssertEqual(ClientStreamSettingsStore.remoteVideo(hostID: pc.hostID, defaults: fixture.defaults), .automatic)
+            XCTAssertFalse(ClientStreamSettingsStore.loadRemoteAudio(hostID: pc.hostID, defaults: fixture.defaults))
+        }
+    }
+
+    func testQueuedCastingUploadAndRemoteResendOwnTransferBeforeIO() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("sample")
+        try Data([1]).write(to: file)
+        let casting = DataTransferManager(generation: 1, directory: root.appendingPathComponent("casting")) { _, done in done(true) }
+        let remote = DataTransferManager(generation: 2, directory: root.appendingPathComponent("remote"),
+            remoteWindowSender: { _, done in done(true) }) { _, done in done(true) }
+        for manager in [casting, remote] {
+            defer { manager.retire(); manager.drainRemoteIOForTesting() }
+            if manager === remote {
+                manager.sendFiles([file])
+                manager.drainRemoteIOForTesting()
+                manager.cancel()
+                manager.drainRemoteIOForTesting()
+            }
+            XCTAssertFalse(manager.hasActiveTransfer)
+            let gate = DispatchSemaphore(value: 0)
+            manager.enqueueIOForTesting { _ = gate.wait(timeout: .now() + 5) }
+            if manager === remote { manager.retryRemoteFiles() }
+            else { manager.sendFiles([file]) }
+            XCTAssertNil(manager.activeTransferID)
+            XCTAssertTrue(manager.hasActiveTransfer)
+            let queued = manager.transferActivities
+            gate.signal()
+            manager.drainRemoteIOForTesting()
+            XCTAssertNotNil(manager.activeTransferID)
+            XCTAssertEqual(manager.transferActivities, queued)
+            manager.cancel()
+            manager.drainRemoteIOForTesting()
+            XCTAssertFalse(manager.hasActiveTransfer)
+            manager.sendFiles([root.appendingPathComponent("missing")])
+            manager.drainRemoteIOForTesting()
+            XCTAssertFalse(manager.hasActiveTransfer)
+        }
+    }
+
+    @MainActor func testTransferDuringRoutePreparationKeepsIncumbent() async throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network
+        let owner = network.simulateCommittedWifiSessionForTesting()
+        let (manager, _) = network.transferObserverForTesting()
+        var state = ConnectionSwitchState()
+        state.begin(generation: owner.generation)
+        _ = state.advertise(flags: ConnectionControlProtocol.advertisementFlag, authenticated: true, generation: owner.generation)
+        XCTAssertTrue(state.receive(try ConnectionSwitchStateTests.snapshot(), generation: owner.generation, now: 1))
+        network.stageConnectionPresentationForTesting(state: state, request: 1, receivedAt: 1)
+        network.connectionControlNowForTesting = { 1 }
+        var ready: (() -> Void)?
+        network.routePreflightForTesting = { ready = $0 }
+        network.requestConnectionRoute(.usb)
+        network.networkQueueForTesting.sync {}
+        let commit = try XCTUnwrap(ready)
+        XCTAssertTrue(manager.post(TransferPacket(kind: .offer, generation: 7, id: UUID(),
+            files: [TransferFile(name: "sample", length: 1)])))
+        network.networkQueueForTesting.sync { commit() }
+        await drainMainQueue()
+        XCTAssertTrue(network.wifiSessionSnapshotForTesting().connection === owner.connection)
+        XCTAssertEqual(network.remoteKeyboardGeneration, owner.generation)
+        XCTAssertTrue(manager.hasActiveTransfer)
+        XCTAssertNil(network.connectionSwitchState.pending)
+        XCTAssertFalse(network.connectionSwitchState.inputBlocked)
+        XCTAssertTrue(network.connectionSwitchState.message.contains("file transfer"))
+    }
+
+    @MainActor func testNoTransferStartsAfterRouteRequestIsSent() async throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network
+        let owner = network.simulateCommittedWifiSessionForTesting()
+        let (manager, _) = network.transferObserverForTesting()
+        var ready = ConnectionSwitchState()
+        ready.begin(generation: owner.generation)
+        _ = ready.advertise(flags: ConnectionControlProtocol.advertisementFlag, authenticated: true, generation: owner.generation)
+        XCTAssertTrue(ready.receive(try ConnectionSwitchStateTests.snapshot(), generation: owner.generation, now: 1))
+        var state = ready
+        XCTAssertNotNil(state.select(.usb, now: 1))
+        XCTAssertTrue(state.preparing(try ConnectionSwitchStateTests.prepare(), generation: owner.generation, now: 1))
+        XCTAssertTrue(state.receive(try ConnectionSwitchStateTests.snapshot(revision: 3, hostState: .switching),
+                                    generation: owner.generation, now: 1))
+        XCTAssertTrue(state.receive(try ConnectionSwitchStateTests.result(.accepted), generation: owner.generation, now: 1))
+        network.beginTransferWriterForTesting()
+        let refused = expectation(description: "Offer refused as busy")
+        network.controlSendForAudioTesting = { bytes, done in
+            defer { done(nil) }
+            guard bytes.count >= WireProtocol.headerSize, bytes[5] == WireMessageType.transferResponse.rawValue else { return }
+            let packet = try? TransferProtocol.decode(.response, Data(bytes.dropFirst(WireProtocol.headerSize)))
+            XCTAssertEqual(packet?.accepted, false)
+            XCTAssertEqual(packet?.reason, .busy)
+            refused.fulfill()
+        }
+        network.stageConnectionPresentationForTesting(state: state, request: 1, receivedAt: 1)
+        let offer = try TransferProtocol.encode(TransferPacket(kind: .offer, generation: 7, id: UUID(),
+            files: [TransferFile(name: "sample", length: 1)]))
+        network.receiveIdentityWireForTesting(type: .transferOffer, payload: offer)
+        await fulfillment(of: [refused], timeout: 2)
+        network.sendTransferFiles([URL(fileURLWithPath: "/missing")], scope: network.transferActionScope)
+        network.networkQueueForTesting.sync {}
+        manager.drainRemoteIOForTesting()
+        network.networkQueueForTesting.sync {}
+        await drainMainQueue()
+        XCTAssertFalse(manager.hasActiveTransfer)
+        XCTAssertEqual(network.transferSnapshot.failure?.reason, "CONNECTION_CHANGING")
+        network.stageConnectionPresentationForTesting(state: ready, request: 1, receivedAt: 1)
+        network.receiveIdentityWireForTesting(type: .transferOffer, payload: offer)
+        manager.drainRemoteIOForTesting()
+        XCTAssertTrue(manager.hasActiveTransfer)
+    }
+
+    @MainActor func testWifiRecoveryDoesNotRetireIncomingTransferWithoutConfirmation() async throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network
+        let owner = network.simulateCommittedWifiSessionForTesting()
+        network.seedRouteEndpointForTesting()
+        var failed = ConnectionSwitchState()
+        failed.cancel(reason: .connectionLost)
+        let (manager, _) = network.transferObserverForTesting()
+        XCTAssertTrue(manager.post(TransferPacket(kind: .offer, generation: 7, id: UUID(),
+            files: [TransferFile(name: "sample", length: 1)])))
+        manager.drainRemoteIOForTesting()
+        XCTAssertTrue(manager.hasActiveTransfer)
+        var retired = false
+        network.requestConnectionRoute(.usb) { retired = true }
+        XCTAssertFalse(retired)
+        network.dialForTesting = { _, _ in XCTFail("Unconfirmed Wi-Fi recovery") }
+        network.stageConnectionPresentationForTesting(state: failed, request: 1, receivedAt: 0)
+        network.reconnectConnectionOverWifi()
+        XCTAssertTrue(network.wifiSessionSnapshotForTesting().connection === owner.connection)
+        XCTAssertTrue(manager.hasActiveTransfer)
+    }
+
+    @MainActor func testActiveUploadCodecCancelThenConfirmOnce() async throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network
+        let pc = await beginFileSession(fixture)
+        let scope = network.transferActionScope
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data([1]).write(to: source)
+        defer { try? FileManager.default.removeItem(at: source) }
+        let requested = expectation(description: "File grant requested")
+        let offered = expectation(description: "Upload offered")
+        network.controlSendForAudioTesting = { bytes, done in
+            defer { done(nil) }
+            guard bytes.count >= WireProtocol.headerSize else { return }
+            if bytes[5] == WireMessageType.remoteFileControl.rawValue { requested.fulfill() }
+            if bytes[5] == WireMessageType.remoteFilePacket.rawValue { offered.fulfill() }
+        }
+        network.sendTransferFiles([source], scope: scope)
+        await fulfillment(of: [requested], timeout: 2)
+        let reply = RemoteFileProtocol.Message.state(phase: .granted, requestId: 1, reason: .none,
+                                                     directions: .both, grantId: UUID())
+        network.receiveIdentityWireForTesting(type: .remoteFileState, payload: try XCTUnwrap(RemoteFileProtocol.encode(reply)))
+        await fulfillment(of: [offered], timeout: 2)
+        await drainMainQueue()
+        XCTAssertFalse(network.remoteFileWaiting)
+        network.dialForTesting = { _, _ in XCTFail("Cancelled change reconnected") }
+        var question: NetworkManager.ReconnectConfirmation?
+        network.setRemoteVideoPreference(.compatibility) { question = $0 }
+        network.networkQueueForTesting.sync {}
+        await drainMainQueue()
+        try XCTUnwrap(question).cancel()
+        question = nil
+        XCTAssertEqual(network.transferSnapshot.phase, .offering)
+        XCTAssertEqual(network.transferActionScope, scope)
+        XCTAssertEqual(network.remoteVideo?.settings.codec, .automatic)
+        XCTAssertEqual(ClientStreamSettingsStore.remoteVideo(hostID: pc.hostID, defaults: fixture.defaults), .automatic)
+        network.setRemoteVideoPreference(.compatibility) { question = $0 }
+        network.networkQueueForTesting.sync {}
+        await drainMainQueue()
+        let prompt = try XCTUnwrap(question)
+        var dials = 0
+        network.dialForTesting = { _, pin in
+            XCTAssertEqual(pin, pc.fingerprint)
+            dials += 1
+        }
+        prompt.reconnect()
+        prompt.reconnect()
+        network.networkQueueForTesting.sync {}
+        XCTAssertEqual(dials, 1)
+        XCTAssertEqual(ClientStreamSettingsStore.remoteVideo(hostID: pc.hostID, defaults: fixture.defaults), .compatibility)
+    }
+
+    @MainActor func testLatestAudioConfirmationReconnectsWhenFileRequestEnds() async throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network
+        let pc = fixture.pair(videoEndpoint, identity: 1)
+        ClientStreamSettingsStore.saveRemoteAudio(true, hostID: pc.hostID, defaults: fixture.defaults)
+        try await requestAudio(network, endpoint: videoEndpoint, pc: pc)
+        let requested = expectation(description: "Download waiting for approval")
+        network.controlSendForAudioTesting = { bytes, done in
+            if bytes.count >= WireProtocol.headerSize, bytes[5] == WireMessageType.remoteFileControl.rawValue {
+                requested.fulfill()
+            }
+            done(nil)
+        }
+        network.receiveIdentityWireForTesting(type: .remoteFeaturesResult, payload: RemoteFeaturesMessage(features: 0x103).encode())
+        network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: 1, desktopEpoch: 1,
+            left: 0, top: 0, width: 100, height: 100), keyframe: true)
+        await drainMainQueue()
+        let scope = network.transferActionScope
+        network.requestRemoteFiles(scope: scope)
+        await fulfillment(of: [requested], timeout: 2)
+        network.dialForTesting = { _, _ in XCTFail("Unexpected reconnect") }
+        var question: NetworkManager.ReconnectConfirmation?
+        network.setRemoteAudioPreferred(false)
+        network.networkQueueForTesting.sync {}
+        await drainMainQueue()
+        XCTAssertFalse(network.remoteAudioPreferred)
+        network.setRemoteAudioPreferred(true) { question = $0 }
+        network.networkQueueForTesting.sync {}
+        await drainMainQueue()
+        let first = try XCTUnwrap(question)
+        network.setRemoteAudioPreferred(true) { question = $0 }
+        network.networkQueueForTesting.sync {}
+        await drainMainQueue()
+        let replacement = try XCTUnwrap(question)
+        XCTAssertFalse(first === replacement)
+        first.reconnect()
+        network.networkQueueForTesting.sync {}
+        XCTAssertEqual(network.transferActionScope, scope)
+        XCTAssertTrue(network.remoteFileWaiting)
+        XCTAssertFalse(network.remoteAudioPreferred)
+        XCTAssertFalse(ClientStreamSettingsStore.loadRemoteAudio(hostID: pc.hostID, defaults: fixture.defaults))
+        let reply = RemoteFileProtocol.Message.state(phase: .denied, requestId: 1, reason: .userDeclined,
+                                                     directions: .none, grantId: RemoteFileProtocol.emptyID)
+        network.receiveIdentityWireForTesting(type: .remoteFileState, payload: try XCTUnwrap(RemoteFileProtocol.encode(reply)))
+        await drainMainQueue()
+        XCTAssertFalse(network.remoteFileWaiting)
+        let dial = expectation(description: "Verified audio reconnect")
+        network.dialForTesting = { _, pin in
+            XCTAssertEqual(pin, pc.fingerprint)
+            dial.fulfill()
+        }
+        replacement.reconnect()
+        await fulfillment(of: [dial], timeout: 2)
+        XCTAssertTrue(ClientStreamSettingsStore.loadRemoteAudio(hostID: pc.hostID, defaults: fixture.defaults))
+    }
+
+    @MainActor func testDismissedPresenterDropsDeliveredAndInFlightQuestions() async throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network
+        let pc = await beginFileSession(fixture)
+        network.requestRemoteFiles(scope: network.transferActionScope)
+        network.networkQueueForTesting.sync {}
+        let presenter = TransferReconnectPresenter()
+        network.dialForTesting = { _, _ in XCTFail("Dismissed question reconnected") }
+        network.setRemoteVideoPreference(.compatibility, confirm: presenter.confirm)
+        network.networkQueueForTesting.sync {}
+        presenter.invalidate() // Delivery is queued behind this main-actor turn.
+        await drainMainQueue()
+        XCTAssertNil(presenter.prompt)
+        network.setRemoteVideoPreference(.compatibility, confirm: presenter.confirm)
+        network.networkQueueForTesting.sync {}
+        await drainMainQueue()
+        let delivered = try XCTUnwrap(presenter.prompt)
+        presenter.invalidate()
+        XCTAssertNil(presenter.prompt)
+        delivered.reconnect()
+        network.networkQueueForTesting.sync {}
+        XCTAssertEqual(ClientStreamSettingsStore.remoteVideo(hostID: pc.hostID, defaults: fixture.defaults), .automatic)
+    }
+
+    @MainActor func testReplacementTransferRequiresFreshConsentAndLifecycleCancelsIt() async throws {
+        for background in [false, true] {
+            let (fixture, cleanup) = try videoFixture()
+            defer { cleanup() }
+            let network = fixture.network
+            let owner = network.simulateCommittedWifiSessionForTesting()
+            network.seedRouteEndpointForTesting()
+            network.beginTransferWriterForTesting()
+            let (manager, _) = network.transferObserverForTesting()
+            var failed = ConnectionSwitchState()
+            failed.cancel(reason: .connectionLost)
+            network.stageConnectionPresentationForTesting(state: failed, request: 1, receivedAt: 0)
+            network.dialForTesting = { _, _ in XCTFail("Stale approval reconnected") }
+            func offer() {
+                XCTAssertTrue(manager.post(TransferPacket(kind: .offer, generation: 7, id: UUID(),
+                    files: [TransferFile(name: "sample", length: 1)])))
+                manager.drainRemoteIOForTesting()
+            }
+            offer()
+            var question: NetworkManager.ReconnectConfirmation?
+            network.reconnectConnectionOverWifi { question = $0 }
+            network.networkQueueForTesting.sync {}
+            await drainMainQueue()
+            let first = try XCTUnwrap(question)
+            manager.cancel()
+            manager.drainRemoteIOForTesting()
+            offer()
+            first.reconnect()
+            network.networkQueueForTesting.sync {}
+            await drainMainQueue()
+            let second = try XCTUnwrap(question)
+            XCTAssertFalse(first === second)
+            XCTAssertTrue(network.wifiSessionSnapshotForTesting().connection === owner.connection)
+            XCTAssertTrue(manager.hasActiveTransfer)
+            if background { network.applicationWillResignActive() }
+            else { _ = network.simulateCommittedWifiSessionForTesting() }
+            network.networkQueueForTesting.sync {}
+            await drainMainQueue()
+            XCTAssertFalse(second.isPending)
+            second.reconnect()
+            network.networkQueueForTesting.sync {}
+        }
+    }
+
+    @MainActor private func requestAudio(_ network: NetworkManager, endpoint: NWEndpoint,
+                                         pc: TrustedHostCredential) async throws {
+        let ping = expectation(description: "Feature probe")
+        let request = expectation(description: "PC audio requested")
+        let phone = network.capabilities.family == .phone
+        var challenge: Data?
+        network.connectionControlNowForTesting = { 1 }
+        network.transferReceiveForTesting = { _, _ in }
+        network.controlSendForAudioTesting = { bytes, done in
+            defer { done(nil) }
+            guard bytes.count >= WireProtocol.headerSize else { return }
+            let body = Data(bytes.dropFirst(WireProtocol.headerSize))
+            if bytes[5] == WireMessageType.ping.rawValue,
+               bytes.loadLittleEndian(UInt16.self, at: 6) & RemoteFeatureNegotiation.supportedFlag != 0 {
+                challenge = body
+                ping.fulfill()
+            } else if bytes[5] == WireMessageType.remoteFeaturesRequest.rawValue {
+                let features = RemoteFeaturesMessage.decode(body)?.features ?? 0
+                XCTAssertNotEqual(features & RemoteFeatureNegotiation.remoteAudioFeature, 0)
+                if phone {
+                    XCTAssertEqual(features & 0x1f, RemoteFeatureNegotiation.trackpadFeatures)
+                    XCTAssertEqual(features & RemoteFeatureNegotiation.remoteFileFeature, 0)
+                }
+                request.fulfill()
+            }
+        }
+        _ = network.beginSlotProbeForTesting()
+        network.setPairedHostForTesting(endpoint: endpoint, credential: pc)
+        await fulfillment(of: [ping], timeout: 2)
+        let pong = try XCTUnwrap(network.networkQueueForTesting.sync { challenge })
+        network.receiveIdentityWireForTesting(type: .pong, payload: pong, flags: RemoteFeatureNegotiation.supportedFlag)
+        await fulfillment(of: [request], timeout: 2)
+        await drainMainQueue()
+        XCTAssertEqual(network.remoteAudioStatus, "Requesting PC audio…")
+    }
+
+    @MainActor func testDeniedAudioOffOnRedialsOnceAndRepeatedDenialDoesNotLoop() async throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network, endpoint = videoEndpoint
+        let pc = fixture.pair(endpoint, identity: 1)
+        ClientStreamSettingsStore.saveRemoteAudio(true, hostID: pc.hostID, defaults: fixture.defaults)
+        var dials = 0
+        network.dialForTesting = { target, pin in
+            XCTAssertEqual(target, endpoint)
+            XCTAssertEqual(pin, pc.fingerprint)
+            dials += 1
+        }
+        for attempt in 0...1 {
+            try await requestAudio(network, endpoint: endpoint, pc: pc)
+            network.receiveIdentityWireForTesting(type: .remoteFeaturesResult, payload: RemoteFeaturesMessage(features: 3).encode())
+            network.setRemoteAudioPreferred(true)
+            network.networkQueueForTesting.sync {}
+            await drainMainQueue()
+            XCTAssertTrue(network.remoteAudioPreferred)
+            XCTAssertEqual(network.remoteAudioStatus, "PC audio was declined. Turn PC audio off and on to reconnect and retry.")
+            XCTAssertEqual(dials, attempt)
+            network.setRemoteAudioPreferred(false)
+            network.networkQueueForTesting.sync {}
+            await drainMainQueue()
+            XCTAssertEqual(network.remoteAudioStatus, "Turning on PC audio reconnects to the PC.")
+            XCTAssertFalse(network.remoteAudioPreferred)
+            network.setRemoteAudioPreferred(true)
+            network.setRemoteAudioPreferred(true)
+            network.networkQueueForTesting.sync {}
+            XCTAssertEqual(dials, attempt + 1)
+            guard dials == attempt + 1 else { return }
+        }
+        try await requestAudio(network, endpoint: endpoint, pc: pc)
+        let granted = RemoteFeatureNegotiation.remoteAudioFeature
+        network.receiveIdentityWireForTesting(type: .remoteFeaturesResult, payload: RemoteFeaturesMessage(features: 3 | granted).encode())
+        await drainMainQueue()
+        XCTAssertEqual(network.acceptedRemoteFeaturesForTesting & granted, granted)
+        XCTAssertEqual(network.remoteAudioStatus, "Waiting for PC audio…")
+        XCTAssertEqual(dials, 2)
+    }
+
+    @MainActor func testDeniedPhoneAudioRequiresCurrentSavedResumeAndNeverEnablesCasting() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let phone = NetworkManager(userDefaults: defaults, capabilities: .init(family: .phone))
+        defer { phone.stopForTesting() }
+        phone.installTrustedHostStoresForTesting(credentials: Backing(), pins: Backing())
+        let name = UUID().uuidString.lowercased()
+        let endpoint = try XCTUnwrap(DashboardPeer.endpoint(name, port: NetworkManager.remoteControlPort))
+        let pc = TrustedHostCredential(fingerprint: String(repeating: "A", count: 64), hostID: Data(count: 16),
+                                       deviceID: Data(), secret: Data(), sessionID: Data())
+        ClientStreamSettingsStore.saveRemoteAudio(true, hostID: pc.hostID, defaults: defaults)
+        try await requestAudio(phone, endpoint: endpoint, pc: pc)
+        phone.receiveIdentityWireForTesting(type: .remoteFeaturesResult, payload: RemoteFeaturesMessage(features: 3).encode())
+        let generation = phone.remoteKeyboardGeneration
+        phone.dialForTesting = { _, _ in XCTFail("Missing saved resume") }
+        phone.setRemoteVideoPreference(.compatibility)
+        phone.setRemoteAudioPreferred(false)
+        phone.setRemoteAudioPreferred(true)
+        phone.networkQueueForTesting.sync {}
+        XCTAssertEqual(phone.remoteKeyboardGeneration, generation)
+        XCTAssertFalse(ClientStreamSettingsStore.loadRemoteAudio(hostID: pc.hostID, defaults: defaults))
+        XCTAssertEqual(ClientStreamSettingsStore.remoteVideo(hostID: pc.hostID, defaults: defaults), .automatic)
+        XCTAssertFalse(phone.capabilities.allowsCasting)
+        for record in [["fingerprint": pc.fingerprint], ["host": "", "fingerprint": pc.fingerprint]] {
+            defaults.set(record, forKey: "ScreenCasting.phone.remoteResume.v1")
+            phone.setRemoteAudioPreferred(true)
+            phone.networkQueueForTesting.sync {}
+            XCTAssertEqual(phone.remoteKeyboardGeneration, generation)
+            XCTAssertFalse(ClientStreamSettingsStore.loadRemoteAudio(hostID: pc.hostID, defaults: defaults))
+        }
+        defaults.set(["host": name, "fingerprint": pc.fingerprint], forKey: "ScreenCasting.phone.remoteResume.v1")
+        let dial = expectation(description: "Saved phone resume")
+        phone.dialForTesting = { target, pin in
+            XCTAssertEqual(target, endpoint)
+            XCTAssertEqual(pin, pc.fingerprint)
+            dial.fulfill()
+        }
+        phone.setRemoteAudioPreferred(true)
+        await fulfillment(of: [dial], timeout: 2)
+    }
+
+    @MainActor func testGrantedAudioRespondsToLiveStateAndRetriesWithoutReconnect() async throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network
+        let pc = fixture.pair(videoEndpoint, identity: 1)
+        ClientStreamSettingsStore.saveRemoteAudio(true, hostID: pc.hostID, defaults: fixture.defaults)
+        try await requestAudio(network, endpoint: videoEndpoint, pc: pc)
+        network.dialForTesting = { _, _ in XCTFail("Already negotiated audio") }
+        let get = expectation(description: "Read current state")
+        let enable = expectation(description: "Enable audio")
+        let disable = expectation(description: "Disable audio")
+        let retry = expectation(description: "Enable after policy change")
+        let failed = expectation(description: "Stop after output failure")
+        var failOutput: (() -> Void)?
+        network.remoteAudioOutputForTesting = { epoch, failure in
+            if epoch != 0 { failOutput = failure }
+        }
+        network.controlSendForAudioTesting = { bytes, done in
+            defer { done(nil) }
+            guard bytes.count >= WireProtocol.headerSize, bytes[5] == WireMessageType.remoteAudioSet.rawValue,
+                  case let .set(operation, id)? = RemoteAudioProtocol.decode(type: .remoteAudioSet,
+                      payload: Data(bytes.dropFirst(WireProtocol.headerSize))) else { return }
+            switch (operation, id) {
+            case (.get, 1): get.fulfill()
+            case (.enable, 2): enable.fulfill()
+            case (.disable, 3): disable.fulfill()
+            case (.enable, 4): retry.fulfill()
+            case (.disable, 5): failed.fulfill()
+            default: XCTFail("Unexpected audio request")
+            }
+        }
+        func reply(_ phase: RemoteAudioProtocol.Phase, _ reason: RemoteAudioProtocol.Reason, _ id: UInt64) throws {
+            let state = RemoteAudioProtocol.Message.state(phase: phase, reason: reason, requestId: id,
+                                                           audioEpoch: 0, startUs: 0)
+            network.receiveIdentityWireForTesting(type: .remoteAudioState, payload: try XCTUnwrap(RemoteAudioProtocol.encode(state)))
+        }
+        network.receiveIdentityWireForTesting(type: .remoteFeaturesResult,
+            payload: RemoteFeaturesMessage(features: 3 | RemoteFeatureNegotiation.remoteAudioFeature).encode())
+        await fulfillment(of: [get], timeout: 2)
+        try reply(.off, .none, 1)
+        await fulfillment(of: [enable], timeout: 2)
+        try reply(.pending, .none, 2)
+        await drainMainQueue()
+        XCTAssertEqual(network.remoteAudioStatus, "Waiting for PC audio…")
+        try reply(.paused, .budget, 2)
+        await drainMainQueue()
+        XCTAssertEqual(network.remoteAudioStatus, "PC audio paused for connection bandwidth.")
+        try reply(.paused, .policy, 0)
+        await drainMainQueue()
+        XCTAssertEqual(network.remoteAudioStatus, "PC audio was declined. Turn PC audio off and on to retry.")
+        network.setRemoteAudioPreferred(false)
+        await fulfillment(of: [disable], timeout: 2)
+        try reply(.off, .none, 3)
+        await drainMainQueue()
+        XCTAssertEqual(network.remoteAudioStatus, "")
+        network.setRemoteAudioPreferred(true)
+        await fulfillment(of: [retry], timeout: 2)
+        let playing = RemoteAudioProtocol.Message.state(phase: .streaming, reason: .none, requestId: 4,
+                                                       audioEpoch: 1, startUs: 100)
+        network.receiveIdentityWireForTesting(type: .remoteAudioState, payload: try XCTUnwrap(RemoteAudioProtocol.encode(playing)))
+        await drainMainQueue()
+        XCTAssertEqual(network.remoteAudioStatus, "PC audio is playing.")
+        try XCTUnwrap(failOutput)()
+        await fulfillment(of: [failed], timeout: 2)
+        try reply(.off, .none, 5)
+        await drainMainQueue()
+        XCTAssertEqual(network.remoteAudioStatus, "PC audio output is unavailable. Turn PC audio off and on to retry.")
+    }
+
+    @MainActor func testHEVCFallbackWithSavedH264DoesNotRedialForAudio() async throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network
+        let pc = fixture.pair(videoEndpoint, identity: 1)
+        ClientStreamSettingsStore.saveRemoteVideo(.compatibility, hostID: pc.hostID, defaults: fixture.defaults)
+        let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.setPairedHostForTesting(endpoint: videoEndpoint, credential: pc)
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 3, offerAVC: true)
+        network.dialForTesting = { _, _ in XCTFail("H.264 would suppress PC audio again") }
+        network.setRemoteAudioPreferred(true) { _ in XCTFail("Ineffective reconnect") }
+        network.networkQueueForTesting.sync {}
+        await drainMainQueue()
+        XCTAssertEqual(network.remoteVideo?.selectedAVC, false)
+        XCTAssertEqual(network.remoteAudioStatus, "PC audio requires HEVC. Choose HEVC in Video codec.")
+        XCTAssertEqual(network.remoteKeyboardGeneration, owner.generation)
+        XCTAssertFalse(ClientStreamSettingsStore.loadRemoteAudio(hostID: pc.hostID, defaults: fixture.defaults))
+    }
+
+    @MainActor func testSavedH264WithoutDecoderKeepsAudioAvailable() async throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network
+        let pc = fixture.pair(videoEndpoint, identity: 1)
+        ClientStreamSettingsStore.saveRemoteVideo(.compatibility, hostID: pc.hostID, defaults: fixture.defaults)
+        network.remoteAVCProbeForTesting = { false }
+        _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginTransferWriterForTesting()
+        network.configureAuthenticationForTesting(confirmed: true, fingerprint: pc.fingerprint,
+            endpoint: videoEndpoint, credentials: fixture.credentials, pins: fixture.pins)
+        // The decoder was probed while signing in. This is the session that follows.
+        _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.setPairedHostForTesting(endpoint: videoEndpoint, credential: pc)
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 3)
+        await drainMainQueue()
+        XCTAssertFalse(network.remoteAudioLocked)
+        XCTAssertEqual(network.remoteAudioStatus, "Turning on PC audio reconnects to the PC.")
     }
 
     @MainActor func testPadRemoteAudioFollowsNegotiatedCodecIncludingHEVCFallback() async throws {
@@ -278,7 +865,7 @@ final class PairingReconnectRegressionTests: XCTestCase {
         network.beginRemoteMonitorForTesting(acceptedFeatures: 3, offerAVC: true)
         await drainMainQueue()
         XCTAssertEqual(network.remoteVideo?.selectedAVC, false)
-        XCTAssertEqual(network.remoteAudioStatus, "Turning audio on requires a reconnect.")
+        XCTAssertEqual(network.remoteAudioStatus, "Turning on PC audio reconnects to the PC.")
         XCTAssertFalse(network.remoteAudioPreferred)
     }
 

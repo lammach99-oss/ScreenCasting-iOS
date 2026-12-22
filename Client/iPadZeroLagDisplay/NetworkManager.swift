@@ -601,6 +601,7 @@ public class NetworkManager: ObservableObject {
     private var remoteAudioOutputFailed = false
     @Published private(set) var remoteAudioPreferred = false
     @Published private(set) var remoteAudioStatus: String?
+    @Published private(set) var remoteAudioLocked = false
     private let remoteAudioPublicationClock = ConnectionGenerationClock()
     private var remoteSecureDesktopEnabled: Bool {
         streamSettingsDefaults.bool(forKey: RemoteSecureDesktopState.preferenceKey)
@@ -655,6 +656,7 @@ public class NetworkManager: ObservableObject {
             }, readSource: readSource)
     }
     private var remoteFileAccess: RemoteFileAccess?
+    private var remoteFileActivity = UUID()
     private let remoteFileActionClock = ConnectionGenerationClock()
     // These fields and the file scope are isolated to networkQueue.
     private var fileSlot: SlotOrdinal?
@@ -722,6 +724,7 @@ public class NetworkManager: ObservableObject {
         }
     }
     private var offerRemoteAVC = false
+    private var remoteAVCUnsupported = false
     private var remoteAVC = RemoteAVCStream()
     @Published private(set) var remoteVideo: (settings: RemoteVideoSettings, generation: UInt64, status: String,
                                               selectedAVC: Bool, liveUDP: Bool, transportHint: String)?
@@ -979,6 +982,7 @@ public class NetworkManager: ObservableObject {
     private var switchDiagnosticStart: TimeInterval?
     private var wifiRollbackAttempt = 0
     private var connectionExpectedRetirement = false
+    private var routeApprovedTransfers = Set<UUID>()
     private var connectionHandoffInProgress = false
     private var connectionOperation = UUID()
     private var connectionRollbackRetry: DispatchWorkItem?
@@ -1007,6 +1011,7 @@ public class NetworkManager: ObservableObject {
     var connectionControlNowForTesting: (() -> TimeInterval)?
     var connectionListenerPortForTesting: UInt16?
     var connectionListenerReadyForTesting: (() -> Void)?
+    var routePreflightForTesting: ((@escaping () -> Void) -> Void)?
     var usbIdentityCredentialLoadForTesting: (() -> TrustedHostCredential?)?
     var usbServerTLSIdentityForTesting: USBServerTLSIdentity?
     private var connectionVideoReceivedAtForTesting: TimeInterval?
@@ -1754,7 +1759,7 @@ public class NetworkManager: ObservableObject {
 
         wifiLifecycleTransitionGeneration = nil
         wifiWaitingOwner = nil
-        _ = connectionGenerationClock.advance()
+        _ = advanceConnectionGeneration()
         resetAutoAcceptOnQueue()
         advanceReceivedRevisionOnQueue()
         resetPointerSessionOnQueue()
@@ -1994,6 +1999,7 @@ public class NetworkManager: ObservableObject {
             defer { self.recordAppAudioLifecycleDiagnostic(event: "will_resign_active", phase: "applied", foregroundBefore: diagnosticForegroundBefore) }
             self.cancelActiveDirectTouchOnQueue()
             self.isForegroundActive = false
+            self.invalidateReconnectQuestion()
             if self.targetOnQueue != nil { self.finishTarget(nil); return }
             self.refreshClipboardOnQueue(forceDisable: true)
             self.updateRemoteAudioSuspensionOnQueue()
@@ -2027,6 +2033,7 @@ public class NetworkManager: ObservableObject {
             defer { self.recordAppAudioLifecycleDiagnostic(event: "did_enter_background", phase: "applied", foregroundBefore: diagnosticForegroundBefore) }
             self.cancelActiveDirectTouchOnQueue()
             self.isForegroundActive = false
+            self.invalidateReconnectQuestion()
             self.remoteBackgrounded = true
             if self.targetOnQueue != nil { self.finishTarget(nil); return }
             self.refreshClipboardOnQueue(forceDisable: true)
@@ -3231,62 +3238,155 @@ public class NetworkManager: ObservableObject {
         }
     }
 
-    func setRemoteVideoPreference(_ preference: RemoteVideoPreference) {
-        reconnectVerifiedPC(generation: connectionGenerationClock.current, codec: preference)
+    @MainActor final class ReconnectConfirmation: Identifiable {
+        private var action: (() -> Void)?
+        var onDismiss: (() -> Void)?
+        var isPending: Bool { action != nil }
+
+        fileprivate init(_ action: @escaping () -> Void) { self.action = action }
+
+        func cancel() {
+            action = nil
+            let dismiss = onDismiss
+            onDismiss = nil
+            dismiss?()
+        }
+
+        func reconnect() {
+            let retry = action
+            cancel()
+            retry?()
+        }
     }
 
-    func reconnectForFeature(_ feature: UInt64, generation: UInt64, confirmed: Bool = false,
-                             confirm: @escaping @MainActor () -> Void) {
-        reconnectVerifiedPC(generation: generation, feature: feature, confirmed: confirmed, confirm: confirm)
+    typealias ConfirmReconnect = @MainActor (ReconnectConfirmation) -> Void
+    private let reconnectQuestionClock = ConnectionGenerationClock()
+    @MainActor private weak var reconnectQuestion: ReconnectConfirmation?
+
+    private func advanceConnectionGeneration() -> UInt64 {
+        invalidateReconnectQuestion()
+        return connectionGenerationClock.advance()
+    }
+
+    // Serialize replacement with confirmation on networkQueue, including questions still en route to main.
+    private func invalidateReconnectQuestion() {
+        _ = reconnectQuestionClock.advance()
+        DispatchQueue.main.async { [weak self] in self?.reconnectQuestion?.cancel() }
+    }
+
+    private var transferActivities: Set<UUID> {
+        var active = dataTransfers?.transferActivities ?? []
+        if let remoteFileIO { active.formUnion(remoteFileIO.transferActivities) }
+        if remoteFileAccess?.waiting == true { active.insert(remoteFileActivity) }
+        return active
+    }
+
+    private func needsTransferConfirmation(generation: UInt64, confirmed: Set<UUID>, confirm: ConfirmReconnect?,
+                                           retry: @escaping (NetworkManager, Set<UUID>) -> Void) -> Bool {
+        guard connectionGeneration == generation, isForegroundActive else { return true }
+        let active = transferActivities
+        guard !active.isSubset(of: confirmed) else { return false }
+        guard let confirm else { return true }
+        let ticket = reconnectQuestionClock.current
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.connectionGenerationClock.current == generation,
+                  self.reconnectQuestionClock.current == ticket else { return }
+            let prompt = ReconnectConfirmation { [weak self] in
+                self?.networkQueue.async { [weak self] in
+                    guard let self, self.connectionGeneration == generation, self.isForegroundActive,
+                          self.reconnectQuestionClock.current == ticket else { return }
+                    retry(self, active)
+                }
+            }
+            self.reconnectQuestion = prompt
+            confirm(prompt)
+        }
+        return true
+    }
+
+    func setRemoteVideoPreference(_ preference: RemoteVideoPreference, generation: UInt64? = nil,
+                                  confirm: ConfirmReconnect? = nil) {
+        let generation = generation ?? connectionGenerationClock.current
+        networkQueue.async { [weak self] in
+            guard let self, self.connectionGeneration == generation else { return }
+            self.invalidateReconnectQuestion()
+            self.reconnectVerifiedPC(generation: generation, codec: preference, confirm: confirm)
+        }
+    }
+
+    func reconnectForFeature(_ feature: UInt64, generation: UInt64, confirm: @escaping ConfirmReconnect) {
+        networkQueue.async { [weak self] in
+            guard let self, self.connectionGeneration == generation else { return }
+            self.invalidateReconnectQuestion()
+            self.reconnectVerifiedPC(generation: generation, feature: feature, confirm: confirm)
+        }
     }
 
     private func reconnectVerifiedPC(generation: UInt64, codec: RemoteVideoPreference? = nil,
-                                     feature: UInt64 = 0, confirmed: Bool = false,
-                                     confirm: (@MainActor () -> Void)? = nil) {
-        networkQueue.async { [weak self] in
-            guard let self, self.connectionGeneration == generation,
-                  self.targetOnQueue == nil, self.activeTransportKind == .wifi, let id = self.remoteAudioHostID,
-                  let endpoint = self.connectionSelectedEndpoint, let fingerprint = self.verifiedHostFingerprint,
-                  self.trustedCredential?.fingerprint == fingerprint else { return }
-            if let codec {
-                guard self.capabilities.family == .pad,
-                      ClientStreamSettingsStore.remoteVideo(hostID: id, defaults: self.streamSettingsDefaults) != codec else { return }
-                ClientStreamSettingsStore.saveRemoteVideo(codec, hostID: id, defaults: self.streamSettingsDefaults)
-            } else {
-                guard self.remoteFeatures.reconnectFeatures & feature != 0 else { return }
-                switch feature {
-                case RemoteFeatureNegotiation.enhancedInput: guard self.remoteFeatures.resultTimedOut else { return }
-                case Clipboard.features: guard self.remoteClipboardPreference else { return }
-                case RemoteFeatureNegotiation.remoteSecureDesktopFeature: guard self.remoteSecureDesktopEnabled else { return }
-                default: return
-                }
-                if !confirmed && (self.remoteFileIO?.hasActiveTransfer == true || self.remoteFileAccess?.waiting == true) {
-                    DispatchQueue.main.async { [weak self] in
-                        guard self?.connectionGenerationClock.current == generation else { return }
-                        confirm?()
-                    }
-                    return
-                }
+                                     feature: UInt64 = 0, enableAudio: Bool = false, confirmed: Set<UUID> = [],
+                                     confirm: ConfirmReconnect? = nil) {
+        guard connectionGeneration == generation,
+              targetOnQueue == nil, activeTransportKind == .wifi, let id = remoteAudioHostID,
+              let endpoint = connectionSelectedEndpoint, let fingerprint = verifiedHostFingerprint,
+              trustedCredential?.fingerprint == fingerprint else { return }
+        if let codec {
+            guard capabilities.family == .pad,
+                  ClientStreamSettingsStore.remoteVideo(hostID: id, defaults: streamSettingsDefaults) != codec else { return }
+        } else if enableAudio {
+            guard remoteAudioFeaturesReceived, !remoteFeatures.selectedAVC, !remoteAudioNeedsHEVC,
+                  !remoteAudio.preferred, !mayReceiveRemoteAudio else { return }
+        } else {
+            guard remoteFeatures.reconnectFeatures & feature != 0 else { return }
+            switch feature {
+            case RemoteFeatureNegotiation.enhancedInput: guard remoteFeatures.resultTimedOut else { return }
+            case Clipboard.features: guard remoteClipboardPreference else { return }
+            case RemoteFeatureNegotiation.remoteSecureDesktopFeature: guard remoteSecureDesktopEnabled else { return }
+            default: return
             }
-            if !self.capabilities.allowsCasting {
-                guard let current = self.currentResumeContext, current.fingerprint == fingerprint,
-                      let host = WifiReconnectTargetPolicy.target(from: endpoint)?.host,
-                      self.admittedEndpoint(.resume(.init(host: host, port: Self.remoteControlPort),
-                          remoteControl: true, saved: current)) == endpoint else { return }
+        }
+        if !capabilities.allowsCasting {
+            guard pendingTrustedHostForget == nil, trustedHostCleanup[fingerprint] == nil,
+                  let current = currentResumeContext, current.fingerprint == fingerprint,
+                  let savedHost = phoneResumeRecord?["host"],
+                  let saved = admittedEndpoint(.resume(.init(host: savedHost, port: Self.remoteControlPort),
+                      remoteControl: true, saved: current)),
+                  role.permits(saved), !wifiTargetHasPendingCleanup(saved),
+                  let host = WifiReconnectTargetPolicy.target(from: endpoint)?.host,
+                  admittedEndpoint(.resume(.init(host: host, port: Self.remoteControlPort),
+                      remoteControl: true, saved: current)) == endpoint else {
+                if enableAudio { rejectAdmission(.staleResume) }
+                return
             }
-            self.teardownCurrentSession()
-            self.setState(.disconnected(reason: codec == nil ? "Reconnecting" : "Reconnecting to change video mode"))
-            if self.capabilities.allowsCasting {
-                self.connectOnQueue(to: endpoint, expectedFingerprint: fingerprint)
-            } else {
-                self.connectSavedWifiOnQueue()
-            }
+        }
+        if needsTransferConfirmation(generation: generation, confirmed: confirmed, confirm: confirm, retry: { network, active in
+            network.reconnectVerifiedPC(generation: generation, codec: codec, feature: feature,
+                                        enableAudio: enableAudio, confirmed: active, confirm: confirm)
+        }) { return }
+
+        let reason: String
+        if let codec {
+            ClientStreamSettingsStore.saveRemoteVideo(codec, hostID: id, defaults: streamSettingsDefaults)
+            reason = "Reconnecting to change video mode"
+        } else if enableAudio {
+            ClientStreamSettingsStore.saveRemoteAudio(true, hostID: id, defaults: streamSettingsDefaults)
+            journal(.disconnect("remote_audio_reconnect"))
+            reason = "Reconnecting to enable PC audio"
+        } else {
+            reason = "Reconnecting"
+        }
+        teardownCurrentSession()
+        setState(.disconnected(reason: reason))
+        if capabilities.allowsCasting {
+            connectOnQueue(to: endpoint, expectedFingerprint: fingerprint)
+        } else {
+            connectSavedWifiOnQueue()
         }
     }
 
     private func resumeLegacyVideoOnQueue() {
         remoteFeatures.lockLegacyVideo()
         publishRemoteVideoPreference()
+        publishRemoteAudioOnQueue()
         guard !remoteFeatures.blocksLegacyControls else { return }
         requestCurrentSettingsIfNeeded(generation: connectionGeneration)
         beginAdaptiveProbeOnQueue()
@@ -3352,68 +3452,77 @@ public class NetworkManager: ObservableObject {
         remoteAudioHostID != nil && remoteFeatures.accepted & RemoteFeatureNegotiation.remoteAudioFeature != 0
     }
 
-    func setRemoteAudioPreferred(_ enabled: Bool) {
-        let generation = connectionGenerationClock.current
+    /// Runs on main once every setting change requested so far was applied, refused or needs a confirmation.
+    func afterRequestedChanges(_ done: @escaping () -> Void) {
+        networkQueue.async { DispatchQueue.main.async(execute: done) }
+    }
+
+    func setRemoteAudioPreferred(_ enabled: Bool, generation: UInt64? = nil, confirm: ConfirmReconnect? = nil) {
+        let generation = generation ?? connectionGenerationClock.current
         networkQueue.async { [weak self] in
-            guard let self, self.connectionGeneration == generation,
-                  self.remoteAudioFeaturesReceived, let hostID = self.remoteAudioHostID,
+            guard let self, self.connectionGeneration == generation else { return }
+            self.invalidateReconnectQuestion()
+            guard !self.remoteFeatures.selectedAVC, let hostID = self.remoteAudioHostID,
+                  self.remoteAudioFeaturesReceived || (self.remoteAudioRequested && !self.remoteFeatures.negotiationSettled),
                   self.remoteAudio.preferred != enabled else { return }
+            if enabled, self.remoteAudioFeaturesReceived, !self.mayReceiveRemoteAudio {
+                // SCST 61/62 is a one-time negotiation on each TLS connection.
+                self.reconnectVerifiedPC(generation: generation, enableAudio: true, confirm: confirm)
+                return
+            }
             ClientStreamSettingsStore.saveRemoteAudio(enabled, hostID: hostID, defaults: self.streamSettingsDefaults)
             if !enabled { self.remoteAudioOutputFailed = false }
             self.sendRemoteAudioOnQueue(self.remoteAudio.prefer(enabled))
             self.updateRemoteAudioSuspensionOnQueue()
-            if enabled, !self.remoteAudioRequested, let endpoint = self.connectionSelectedEndpoint {
-                if !self.capabilities.allowsCasting {
-                    guard let current = self.currentResumeContext,
-                          current.fingerprint == self.verifiedHostFingerprint,
-                          let host = WifiReconnectTargetPolicy.target(from: endpoint)?.host,
-                          self.admittedEndpoint(.resume(.init(host: host, port: Self.remoteControlPort),
-                              remoteControl: true, saved: current)) == endpoint else {
-                        self.rejectAdmission(.staleResume)
-                        return
-                    }
-                }
-                // SCST 61/62 is a one-time negotiation on each TLS connection.
-                self.journal(.disconnect("remote_audio_reconnect"))
-                self.teardownCurrentSession()
-                self.setState(.disconnected(reason: "Reconnecting to enable remote audio"))
-                if self.capabilities.allowsCasting { self.connectOnQueue(to: endpoint) }
-                else { self.connectSavedWifiOnQueue() }
-            }
         }
+    }
+
+    private var remoteAudioNeedsHEVC: Bool {
+        guard capabilities.family == .pad, !remoteAVCUnsupported, let id = remoteAudioHostID,
+              !mayReceiveRemoteAudio else { return false }
+        return ClientStreamSettingsStore.remoteVideo(hostID: id, defaults: streamSettingsDefaults) == .compatibility
     }
 
     private func publishRemoteAudioOnQueue() {
         let preferred = remoteAudio.preferred
         let status: String?
-        if !remoteAudioFeaturesReceived || remoteAudioHostID == nil || remoteFeatures.selectedAVC {
+        let denied = "PC audio was declined. Turn PC audio off and on to reconnect and retry."
+        if remoteAudioHostID == nil || remoteFeatures.selectedAVC || targetOnQueue != nil {
             status = nil
+        } else if !remoteAudioFeaturesReceived {
+            status = remoteAudioRequested && !remoteFeatures.negotiationSettled
+                ? (preferred ? "Requesting PC audio…" : "") : nil
+        } else if remoteAudioNeedsHEVC {
+            status = "PC audio requires HEVC. Choose HEVC in Video codec."
         } else if !preferred {
-            status = remoteAudioRequested ? "" : "Turning audio on requires a reconnect."
+            status = mayReceiveRemoteAudio ? "" : "Turning on PC audio reconnects to the PC."
         } else if !mayReceiveRemoteAudio {
-            status = "Remote audio is unavailable on this PC."
+            status = remoteAudioRequested ? denied : "Choose HEVC and reconnect to request PC audio."
         } else if remoteAudioOutputFailed {
-            status = "Audio output is unavailable. Turn remote audio off and on to retry."
+            status = "PC audio output is unavailable. Turn PC audio off and on to retry."
         } else if remoteAudio.suspended {
-            status = "Remote audio paused."
+            status = "PC audio paused."
         } else if remoteAudio.pending != nil || remoteAudio.phase == .pending {
-            status = "Waiting for remote audio…"
+            status = "Waiting for PC audio…"
         } else {
             switch remoteAudio.phase {
-            case .streaming: status = "Remote audio streaming."
+            case .streaming: status = remoteAudio.activeEpoch == 0 ? "PC audio paused." : "PC audio is playing."
             case .paused, .denied:
                 switch remoteAudio.reason {
-                case .policy, .revoked: status = "Remote audio blocked by PC policy."
-                case .desktop, .session: status = "Remote audio paused on the PC."
-                case .budget: status = "Remote audio paused for connection bandwidth."
-                default: status = "The PC’s audio output is unavailable."
+                case .policy: status = "PC audio was declined. Turn PC audio off and on to retry."
+                case .revoked: status = "PC audio was stopped. Turn PC audio off and on to retry."
+                case .desktop, .session: status = "PC audio is paused."
+                case .budget: status = "PC audio paused for connection bandwidth."
+                default: status = "PC audio output is unavailable."
                 }
-            case .off, .pending: status = "Remote audio is off."
+            case .off, .pending: status = "PC audio is off."
             }
         }
+        let locked = remoteAudioNeedsHEVC && !preferred
         let publication = remoteAudioPublicationClock.advance()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.remoteAudioPublicationClock.current == publication else { return }
+            if self.remoteAudioLocked != locked { self.remoteAudioLocked = locked }
             if self.remoteAudioPreferred != preferred { self.remoteAudioPreferred = preferred }
             if self.remoteAudioStatus != status { self.remoteAudioStatus = status }
         }
@@ -3427,7 +3536,7 @@ public class NetworkManager: ObservableObject {
 
     private func updateRemoteAudioPlaybackOnQueue() {
         let epoch = focusOutputAllowed ? remoteAudio.activeEpoch : 0, generation = connectionGeneration
-        let timing = remoteAudioPlayback.setEpoch(epoch) { [weak self] in
+        let failed = { [weak self] () -> Void in
             self?.networkQueue.async { [weak self] in
                 guard let self, self.connectionGeneration == generation, self.remoteAudio.activeEpoch == epoch else { return }
                 self.remoteAudioOutputFailed = true
@@ -3435,7 +3544,14 @@ public class NetworkManager: ObservableObject {
                 self.updateRemoteAudioSuspensionOnQueue()
             }
         }
-        if let timing {
+        #if targetEnvironment(simulator)
+        if let remoteAudioOutputForTesting {
+            remoteAudioOutputForTesting(epoch, failed)
+            publishRemoteAudioOnQueue()
+            return
+        }
+        #endif
+        if let timing = remoteAudioPlayback.setEpoch(epoch, failed: failed) {
             recordDiagnosticLine("[REMOTE_AUDIO] startupMs=\(timing.startupMs ?? -1) maximumVideoHoldMs=\(timing.maximumVideoHoldMs)")
         }
         publishRemoteAudioOnQueue()
@@ -3480,7 +3596,7 @@ public class NetworkManager: ObservableObject {
         guard mayReceiveRemoteAudio, let value = RemoteAudioProtocol.decode(type: header.type, payload: message.payload,
                                                                            flags: header.flags, sequence: header.sequence) else {
             if header.type == .remoteTimedVideo { recordPhoneVideo("framing", generation: generation) }
-            handleStreamError("Invalid remote audio framing.")
+            handleStreamError("Invalid PC audio framing.")
             return
         }
         switch value {
@@ -3509,7 +3625,7 @@ public class NetworkManager: ObservableObject {
         case let .timedVideo(flags, frame, total, offset, captureUs, fragment):
             guard remoteTimedVideoLatched else {
                 recordPhoneVideo("negotiation", generation: generation)
-                handleStreamError("Timed video arrived before remote audio streaming.")
+                handleStreamError("Timed video arrived before PC audio streaming.")
                 return
             }
             if standby.dropsVideo || focusParked { recordPhoneVideo("standby", generation: generation); return }
@@ -3530,7 +3646,7 @@ public class NetworkManager: ObservableObject {
                                         generation: generation, timedCaptureUs: unit.captureUs)
             }
         case .set:
-            handleStreamError("Unexpected client-direction remote audio request.")
+            handleStreamError("Unexpected client-direction PC audio request.")
         }
     }
 
@@ -4948,7 +5064,7 @@ public class NetworkManager: ObservableObject {
         #endif
         if role == .primary { RecentWifiResumeStore.clear(defaults: streamSettingsDefaults) }
         secondaryRetryEndpoint = nil
-        let stoppedGeneration = connectionGenerationClock.advance()
+        let stoppedGeneration = advanceConnectionGeneration()
         publishStandbyOnQueue()
         resetAutoAcceptOnQueue()
         advanceReceivedRevisionOnQueue()
@@ -5217,7 +5333,7 @@ public class NetworkManager: ObservableObject {
         pairedControlGeneration = nil; connectionAdvertisement = 0
         committedConnectionRoute = .usb
         DispatchQueue.main.async { self.dialedTailnet = false }
-        _ = connectionGenerationClock.advance()
+        _ = advanceConnectionGeneration()
         resetAutoAcceptOnQueue()
         advanceReceivedRevisionOnQueue()
         resetPointerSessionOnQueue()
@@ -5779,6 +5895,7 @@ public class NetworkManager: ObservableObject {
                 #endif
                 return DecoderManager.canDecodeRemoteAVC()
             }
+            remoteAVCUnsupported = preference == .compatibility && !offerRemoteAVC
         }
         let deviceID = stored?.deviceID ?? trustedDeviceID
         let sessionID = stored?.sessionID ?? Data(repeating: 0, count: 16)
@@ -7006,6 +7123,7 @@ public class NetworkManager: ObservableObject {
         networkQueue.async { [weak self] in
             guard let self, self.ownsTransferAction(scope), !urls.isEmpty else { return }
             if scope.remote { self.startRemoteFileActionOnQueue(.upload(urls)) }
+            else if self.routeChangeSentOnQueue { self.dataTransfers?.refuseUpload() }
             else { self.dataTransfers?.sendFiles(urls) }
         }
     }
@@ -7082,6 +7200,7 @@ public class NetworkManager: ObservableObject {
         if case let .upload(urls) = selection, let access = remoteFileAccess, access.grant != nil, access.mayUpload {
             remoteFileIO?.sendFiles(urls)
         } else if let request = remoteFileAccess?.start(selection) {
+            remoteFileActivity = UUID()
             sendRemoteFileMessage(request)
         }
         publishRemoteFileAccessOnQueue()
@@ -7249,7 +7368,7 @@ public class NetworkManager: ObservableObject {
             for effect in effects {
                 switch effect {
                 case .send(let outgoing): sendRemoteFileMessage(outgoing)
-                case .upload(let urls): remoteFileIO?.sendFiles(urls)
+                case .upload(let urls): remoteFileIO?.sendFiles(urls, activity: remoteFileActivity)
                 case .retire: retireRemoteFileIOOnQueue()
                 }
             }
@@ -7261,7 +7380,8 @@ public class NetworkManager: ObservableObject {
                 publishRemoteFileAccessOnQueue()
             }
             if packet.kind == .cancel && manager.owns(packet) { controlChannelWriter.cancelBulk() }
-            postRemoteFileWork { manager.post(packet, completion: $0) }
+            let activity = remoteFileActivity
+            postRemoteFileWork { manager.post(packet, activity: activity, completion: $0) }
         case let .window(grant, offer, file, consumed, limit, chunks):
             guard grant == remoteFileAccess?.grant, !remoteFileBackgrounded, let manager = remoteFileIO else { return }
             let window = DataTransferManager.FileWindow(offer: offer, file: file, consumed: consumed, limit: limit, chunks: chunks)
@@ -7781,6 +7901,12 @@ public class NetworkManager: ObservableObject {
                   let kind = TransferKind(rawValue: header.type.rawValue) else { return }
             do {
                 let packet = try TransferProtocol.decode(kind,payload)
+                if kind == .offer, routeChangeSentOnQueue {
+                    var busy = TransferPacket(kind: .response, generation: packet.generation, id: packet.id)
+                    busy.reason = .busy
+                    sendWireMessage(type: .transferResponse, payload: try TransferProtocol.encode(busy), sequence: 0, bulk: true)
+                    return
+                }
                 if let manager = dataTransfers {
                     refreshAutoAcceptPolicyOnQueue()
                     if kind == .cancel && manager.owns(packet) { controlChannelWriter.cancelBulk() }
@@ -8207,7 +8333,8 @@ public class NetworkManager: ObservableObject {
                                                      requestRealtimeVideo: remoteUdpRequested && activeTransportKind == .wifi,
                                                      requestShutdown: pairedControlGeneration == generation) {
                     publishRemoteFeatureOptions()
-                    remoteAudioRequested = audioPreferred && !pending
+                    remoteAudioRequested = audioPreferred && !pending && targetOnQueue == nil
+                    publishRemoteAudioOnQueue()
                     sendWireMessage(type: .remoteFeaturesRequest, payload: request, sequence: 0)
                     scheduleRemoteFeaturesTimeout(generation: generation)
                 } else if targetOnQueue != nil {
@@ -10048,7 +10175,7 @@ public class NetworkManager: ObservableObject {
         pendingUsbForegroundDecoderRearmGeneration = nil
         connectionTimeoutWorkItem?.cancel()
         connectionTimeoutWorkItem = nil
-        let failedGeneration = connectionGenerationClock.advance()
+        let failedGeneration = advanceConnectionGeneration()
         publishStandbyOnQueue()
         resetAutoAcceptOnQueue()
         advanceReceivedRevisionOnQueue()
@@ -10282,6 +10409,7 @@ public class NetworkManager: ObservableObject {
             self.sendWireMessage(type: .remoteMonitorSelectRequest, payload: payload, sequence: 0)
         }
     }
+    var remoteAudioOutputForTesting: ((UInt64, @escaping () -> Void) -> Void)?
     func setRemoteAudioClockForTesting(_ clock: RemoteAudioClock) {
         remoteAudioPlayback.setClockForTesting(clock)
     }
@@ -10698,7 +10826,7 @@ public class NetworkManager: ObservableObject {
     ) -> (connection: NWConnection, generation: UInt64) {
         networkQueue.sync {
             let peer = NWConnection(host: "127.0.0.1", port: 27015, using: .tcp)
-            let generation = connectionGenerationClock.advance()
+            let generation = advanceConnectionGeneration()
             resetAutoAcceptOnQueue()
             advanceReceivedRevisionOnQueue()
             resetPointerSessionOnQueue()
@@ -11414,18 +11542,31 @@ public class NetworkManager: ObservableObject {
         }
     }
     public func reconnectConnectionOverWifi() {
-        guard capabilities.allowsCasting else { return }
+        reconnectConnectionOverWifi(confirm: nil)
+    }
+
+    func reconnectConnectionOverWifi(confirm: ConfirmReconnect?) {
+        let generation = connectionGenerationClock.current
         networkQueue.async { [weak self] in
-            guard let self, self.connectionSwitch.offersReconnect,
-                  let endpoint = self.connectionSelectedEndpoint ?? self.loadWifiReconnectEndpoint() else { return }
-            self.resetConnectionControlOnQueue()
-            if self.connection != nil { self.journal(.disconnect("manual_reconnect")) }
-            self.teardownCurrentSession()
-            self.usbListenerExplicitlyStarted = false
-            self.usbListener?.cancel(); self.usbListener = nil
-            self.setState(.disconnected(reason: ""))
-            self.connectOnQueue(to: endpoint)
+            guard let self, self.connectionGeneration == generation else { return }
+            self.invalidateReconnectQuestion()
+            self.reconnectConnectionOverWifi(generation: generation, confirmed: [], confirm: confirm)
         }
+    }
+
+    private func reconnectConnectionOverWifi(generation: UInt64, confirmed: Set<UUID>, confirm: ConfirmReconnect?) {
+        guard capabilities.allowsCasting, connectionGeneration == generation, connectionSwitch.offersReconnect,
+              let endpoint = connectionSelectedEndpoint ?? loadWifiReconnectEndpoint() else { return }
+        if needsTransferConfirmation(generation: generation, confirmed: confirmed, confirm: confirm, retry: { network, active in
+            network.reconnectConnectionOverWifi(generation: generation, confirmed: active, confirm: confirm)
+        }) { return }
+        resetConnectionControlOnQueue()
+        if connection != nil { journal(.disconnect("manual_reconnect")) }
+        teardownCurrentSession()
+        usbListenerExplicitlyStarted = false
+        usbListener?.cancel(); usbListener = nil
+        setState(.disconnected(reason: ""))
+        connectOnQueue(to: endpoint)
     }
     private func logSwitch(_ event: ConnectionSwitchDiagnostic, route: ConnectionRoute, reason: ConnectionReason = .none,
                            source: ConnectionSwitchDiagnostic.Source? = nil) {
@@ -11680,14 +11821,39 @@ public class NetworkManager: ObservableObject {
     }
     @MainActor public func requestConnectionRoute(_ route: ConnectionRoute, askPC: Bool = false,
                                                  retirePanelInput: (() -> Void)? = nil) {
-        guard role == .primary else { return }
-        guard capabilities.allowsCasting else { return }
-        guard networkQueue.sync(execute: { !screenSwitchInProgressOnQueue && connectionSwitch.pending == nil }) else { return }
+        requestConnectionRoute(route, askPC: askPC, confirm: nil, retirePanelInput: retirePanelInput)
+    }
+
+    @MainActor func requestConnectionRoute(_ route: ConnectionRoute, askPC: Bool = false,
+                                           confirm: ConfirmReconnect?, retirePanelInput: (() -> Void)?) {
+        guard role == .primary, capabilities.allowsCasting else { return }
+        let generation = connectionGenerationClock.current
+        checkConnectionRoute(route, askPC: askPC, generation: generation, confirmed: [],
+                             confirm: confirm, retirePanelInput: retirePanelInput)
+    }
+
+    @MainActor private func checkConnectionRoute(_ route: ConnectionRoute, askPC: Bool, generation: UInt64,
+                                                confirmed: Set<UUID>, confirm: ConfirmReconnect?,
+                                                retirePanelInput: (() -> Void)?, ticket: UInt64? = nil) {
+        guard networkQueue.sync(execute: {
+            if let ticket {
+                guard reconnectQuestionClock.current == ticket else { return false }
+            } else { invalidateReconnectQuestion() }
+            guard connectionGeneration == generation, !screenSwitchInProgressOnQueue,
+                  connectionSwitch.pending == nil else { return false }
+            return !needsTransferConfirmation(generation: generation, confirmed: confirmed, confirm: confirm) { network, active in
+                let revision = network.reconnectQuestionClock.current
+                DispatchQueue.main.async {
+                    network.checkConnectionRoute(route, askPC: askPC, generation: generation, confirmed: active,
+                        confirm: confirm, retirePanelInput: retirePanelInput, ticket: revision)
+                }
+            }
+        }) else { return }
         // Existing UI cancellation releases contacts/keys before the serialized request fence.
         retirePanelInput?()
         captureTargetRetireInput?()
         networkQueue.async { [weak self] in
-            guard let self, !self.remoteInputConnection,
+            guard let self, self.connectionGeneration == generation, !self.remoteInputConnection,
                   !self.screenSwitchInProgressOnQueue,
                   self.pairedControlGeneration == self.connectionGeneration else { return }
             if self.connectionSwitch.needsRefresh {
@@ -11696,6 +11862,7 @@ public class NetworkManager: ObservableObject {
             }
             guard let request = self.connectionSwitch.select(route, askPC: askPC, now: self.connectionControlNow()),
                   let payload = try? request.encode() else { self.publishConnectionControlOnQueue(); return }
+            self.routeApprovedTransfers = confirmed
             let verifiesWifi = route == .wifi && self.activeTransportKind == .usb
             if !verifiesWifi { self.retirePendingAdaptiveOnQueue() }
             self.switchDiagnosticStart = self.connectionControlNow()
@@ -11705,10 +11872,12 @@ public class NetworkManager: ObservableObject {
             self.resetPointerSessionOnQueue()
             self.publishConnectionControlOnQueue()
             self.startConnectionStatusTimerOnQueue()
-            let generation = self.connectionGeneration, operation = self.connectionOperation
+            let operation = self.connectionOperation
             let send = { [weak self] in
                 guard let self, self.connectionOperation == operation, self.connectionGeneration == generation,
                       self.connectionSwitch.pending?.request == request else { return }
+                // The host cannot withdraw a sent request. Recheck after either asynchronous preflight.
+                guard !self.keepRouteForTransferOnQueue() else { return }
                 guard self.connectionSwitch.markRequestSent(transaction: request.transaction, now: self.connectionControlNow()) else {
                     self.rejectConnectionPreflightOnQueue(.staleRevision); return
                 }
@@ -11717,6 +11886,9 @@ public class NetworkManager: ObservableObject {
                 self.publishConnectionControlOnQueue()
                 self.logSwitch(.request, route: route)
             }
+            #if targetEnvironment(simulator)
+            if let gate = self.routePreflightForTesting { gate(send); return }
+            #endif
             if route == .usb && self.activeTransportKind == .wifi { self.ensureRouteUsbListenerOnQueue(ready: send) }
             else if verifiesWifi {
                 guard let fingerprint = self.connectionSelectedCredential?.fingerprint else {
@@ -11864,6 +12036,22 @@ public class NetworkManager: ObservableObject {
             createOrdinaryUsbListenerOnQueue(port: port)
         }
     }
+    // The PC may end the old connection once it has the request, so no transfer starts until the change ends.
+    private var routeChangeSentOnQueue: Bool { connectionSwitch.pending?.sent == true }
+
+    private func keepRouteForTransferOnQueue() -> Bool {
+        guard let pending = connectionSwitch.pending, !pending.sent,
+              pending.originGeneration == connectionGeneration,
+              !transferActivities.isSubset(of: routeApprovedTransfers) else { return false }
+        connectionSwitch.keepCurrentTransfer()
+        connectionSelectedCredential = nil
+        closeRoutePreparationOnQueue()
+        eraseConnectionProofOnQueue()
+        publishConnectionControlOnQueue()
+        beginAdaptiveProbeOnQueue()
+        return true
+    }
+
     private func rejectConnectionPreflightOnQueue(_ reason: ConnectionReason) {
         // This path never touches incumbent connection/parser/decoder/generation or manual USB intent.
         guard let pending = connectionSwitch.pending else {

@@ -122,6 +122,27 @@ class ConnectionControlSourceTests(unittest.TestCase):
         # F5 replaces these presentation expressions. All historical
         # connection-safety literals and every other source assertion remain checked.
         approved_ui_replacements = {
+            # PC audio status is readable text. Reconnect alerts belong to the enclosing surfaces.
+            ('Client/iPadZeroLagDisplay/NetworkManager.swift', 'The PC does not allow audio. Turn audio off and on to retry.'):
+                'PC audio was declined. Turn PC audio off and on to reconnect and retry.',
+            ('Client/iPadZeroLagDisplay/NetworkManager.swift', 'Turning audio on requires a reconnect.'):
+                'Turning on PC audio reconnects to the PC.',
+            ('Client/iPadZeroLagDisplay/NetworkManager.swift', 'Audio output is unavailable. Turn remote audio off and on to retry.'):
+                'PC audio output is unavailable. Turn PC audio off and on to retry.',
+            ('Client/iPadZeroLagDisplay/NetworkManager.swift', 'Waiting for remote audio…'): 'Waiting for PC audio…',
+            ('Client/iPadZeroLagDisplay/NetworkManager.swift', 'Remote audio is playing.'): 'PC audio is playing.',
+            ('Client/iPadZeroLagDisplay/NetworkManager.swift', 'Remote audio paused for connection bandwidth.'):
+                'PC audio paused for connection bandwidth.',
+            ('Client/iPadZeroLagDisplay/SettingsView.swift', '.accessibilityHint(status)'):
+                'Text(status).font(.footnote).foregroundStyle(owner.secondary)',
+            ('Client/iPadZeroLagDisplay/SessionPanelOverlay.swift', '.accessibilityHint(status)'):
+                'Text(status).font(.footnote).foregroundStyle(.secondary)',
+            ('Client/iPadZeroLagDisplay/SettingsView.swift', '.transferReconnectAlert($audioConfirmation)'):
+                '.transferReconnectAlert(reconnect, network: networkManager, enabled: !isTransferPresented && diagnosticsURL == nil)',
+            ('Client/iPadZeroLagDisplay/SettingsView.swift', '.transferReconnectAlert($codecConfirmation)'):
+                'network.setRemoteVideoPreference($0, generation: video.generation, confirm: confirm)',
+            ('Client/iPadZeroLagDisplay/SessionPanelOverlay.swift', '.transferReconnectAlert($audioConfirmation)'):
+                '.transferReconnectAlert(reconnect, network: network, enabled: panel && foreground)',
             ('Client/iPadZeroLagDisplay/NetworkManager.swift', 'Pair this iPad before changing connection'):
                 'USB host identity could not be verified. Pair over Wi-Fi first or update the PC host.',
             ('Client/iPadZeroLagDisplay/SessionPanelOverlay.swift', 'if let performance { performance }'):

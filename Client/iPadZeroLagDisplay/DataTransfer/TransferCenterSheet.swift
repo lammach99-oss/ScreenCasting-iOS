@@ -166,7 +166,7 @@ import UniformTypeIdentifiers
                         if let error = owner.localError { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(Color(uiColor: SessionInk.warning)) }
                         if owner.state.phase == .awaitingDecision { owner.incoming }
                         else if owner.state.count > 0 { owner.transfer }
-                        else if owner.state.phase == .failed && owner.networkManager.isRemoteControlSession {
+                        else if owner.state.phase == .failed {
                             Text(TransferPresentation.failure(owner.state)).foregroundStyle(Color(uiColor: SessionInk.warning))
                         }
                         owner.received.id("received")

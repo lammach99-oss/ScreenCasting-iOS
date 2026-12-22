@@ -351,6 +351,14 @@ public struct ConnectionSwitchState: Equatable {
         terminalMessage = reason == .connectionLost || reason == .stoppedOnPC ? reason.text(target: .unknown) : "Connection change failed"
         resetPresentation()
     }
+    mutating func keepCurrentTransfer() {
+        pending = nil
+        phase = .declined
+        inputBlocked = false
+        issue = nil
+        terminalMessage = "Connection kept because a file transfer started. Try again when it finishes."
+        resetPresentation()
+    }
     mutating func preflightFailed(reason: ConnectionReason) {
         guard let pending, !pending.accepted else { cancel(reason: reason); return }
         // Once 78 is sent there is no cancellation handshake. Keep correlation

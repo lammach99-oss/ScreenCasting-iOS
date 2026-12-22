@@ -9,6 +9,7 @@ import SwiftUI
 ///   `NetworkManager`; Host reports never move these controls.
 @MainActor public struct SettingsView: View {
 
+    @StateObject private var reconnect = TransferReconnectPresenter()
     @State private var phoneForgetTarget: DashboardForget?
     @State private var phoneRenamePin: String?
     @State private var phoneRenameDraft = ""
@@ -232,7 +233,8 @@ import SwiftUI
         }
         .preferredColorScheme(phone ? nil : .dark)
         .tint(switchTint)
-        .trustedHostForgetAlert(networkManager, visible: !isTransferPresented)
+        .transferReconnectAlert(reconnect, network: networkManager, enabled: !isTransferPresented && diagnosticsURL == nil)
+        .trustedHostForgetAlert(networkManager, visible: !isTransferPresented && diagnosticsURL == nil && reconnect.prompt == nil)
         .onReceive(networkManager.$desiredBitrateMbps) { newMbps in
             draftBitrate = newMbps
         }
@@ -466,13 +468,10 @@ import SwiftUI
                 }
                 if owner.phone || owner.networkManager.isRemoteControlSession {
                     if let status = owner.networkManager.remoteAudioStatus {
-                        Toggle(owner.phone ? "Play PC audio" : "Play PC audio on iPad", isOn: Binding(
-                            get: { owner.networkManager.remoteAudioPreferred },
-                            set: { owner.networkManager.setRemoteAudioPreferred($0) }))
+                        RemoteAudioToggle(network: owner.networkManager)
                             .tint(owner.switchTint)
                             .frame(minHeight: 44)
-                            .accessibilityHint(status)
-                        if !status.isEmpty { Text(status).font(.footnote).foregroundStyle(owner.secondary).accessibilityHidden(true) }
+                        if !status.isEmpty { Text(status).font(.footnote).foregroundStyle(owner.secondary) }
                     } else if owner.networkManager.remoteVideo?.selectedAVC == true {
                         Text(ClientStreamSettingsPreference.remoteUnsupportedReason).font(.footnote).foregroundStyle(owner.secondary)
                     }
@@ -800,10 +799,103 @@ extension ClientDeviceCapabilities {
     var remoteCaption: Color { family == .phone ? .secondary : Color(uiColor: SessionInk.secondary) }
 }
 
+@MainActor final class TransferReconnectPresenter: ObservableObject {
+    @Published private(set) var prompt: NetworkManager.ReconnectConfirmation?
+    @Published private var lifetime = UUID()
+
+    var confirm: NetworkManager.ConfirmReconnect {
+        { [weak self, lifetime] question in
+            guard let self, self.lifetime == lifetime else { question.cancel(); return }
+            self.prompt?.cancel()
+            question.onDismiss = { [weak self, weak question] in
+                guard let self, self.prompt === question else { return }
+                self.prompt = nil
+            }
+            self.prompt = question
+        }
+    }
+
+    func invalidate() {
+        lifetime = UUID()
+        prompt?.cancel()
+    }
+}
+
+private struct ConfirmTransferReconnectKey: EnvironmentKey {
+    static let defaultValue: NetworkManager.ConfirmReconnect = { $0.cancel() }
+}
+
+extension EnvironmentValues {
+    var confirmTransferReconnect: NetworkManager.ConfirmReconnect {
+        get { self[ConfirmTransferReconnectKey.self] }
+        set { self[ConfirmTransferReconnectKey.self] = newValue }
+    }
+}
+
+@MainActor private struct TransferReconnectAlert: ViewModifier {
+    @ObservedObject var presenter: TransferReconnectPresenter
+    @ObservedObject var network: NetworkManager
+    let enabled: Bool
+    @Environment(\.scenePhase) private var phase
+
+    func body(content: Content) -> some View {
+        let question = presenter.prompt
+        let visible = enabled && phase == .active
+        return content
+            .environment(\.confirmTransferReconnect, presenter.confirm)
+            .onDisappear { presenter.invalidate() }
+            .onChange(of: visible) { _, active in if !active { presenter.invalidate() } }
+            .onChange(of: network.remoteKeyboardGeneration) { _, _ in presenter.invalidate() }
+            .alert("Stop the file transfer and reconnect?", isPresented: Binding(
+                get: { visible && question != nil },
+                set: { shown in
+                    // SwiftUI can clear the binding before invoking the selected button.
+                    if !shown { DispatchQueue.main.async { question?.cancel() } }
+                }
+            ), presenting: question) { prompt in
+                Button("Reconnect", role: .destructive) { prompt.reconnect() }
+                Button("Cancel", role: .cancel) { prompt.cancel() }
+            } message: { _ in
+                Text("If you reconnect, you’ll need to start the transfer again.")
+            }
+    }
+}
+
+extension View {
+    @MainActor func transferReconnectAlert(_ presenter: TransferReconnectPresenter, network: NetworkManager,
+                                           enabled: Bool) -> some View {
+        modifier(TransferReconnectAlert(presenter: presenter, network: network, enabled: enabled))
+    }
+}
+
+@MainActor struct RemoteAudioToggle: View {
+    @ObservedObject var network: NetworkManager
+    @Environment(\.confirmTransferReconnect) private var confirm
+    @State private var selection: Bool?
+    @State private var change = 0
+
+    var body: some View {
+        let generation = network.remoteFeatureOptions?.generation ?? network.remoteKeyboardGeneration
+        Toggle(network.capabilities.family == .phone ? "Play PC audio" : "Play PC audio on iPad",
+               isOn: Binding(get: { selection ?? network.remoteAudioPreferred }, set: { enabled in
+            change += 1
+            let current = change
+            selection = enabled
+            network.setRemoteAudioPreferred(enabled, generation: generation, confirm: confirm)
+            network.afterRequestedChanges {
+                // Render the new position once, or a refused change would leave the native switch on.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { if change == current { selection = nil } }
+            }
+        }))
+        .disabled(network.remoteAudioLocked)
+        .onChange(of: network.remoteAudioPreferred) { _, value in if selection == value { selection = nil } }
+    }
+}
+
 @MainActor struct RemoteReconnectHint: View {
     @ObservedObject var network: NetworkManager
     let feature: UInt64
-    @State private var confirmation: UInt64?
+    @Environment(\.confirmTransferReconnect) private var confirm
 
     var body: some View {
         if network.isRemoteControlSession, let options = network.remoteFeatureOptions,
@@ -820,13 +912,6 @@ extension ClientDeviceCapabilities {
                         HStack { actions(options.generation) }.fixedSize(horizontal: true, vertical: false)
                         VStack(alignment: .leading, spacing: 4) { actions(options.generation) }
                     }
-                    .alert("Stop the file transfer and reconnect?", isPresented: Binding(
-                        get: { confirmation == options.generation }, set: { if !$0 { confirmation = nil } })) {
-                        Button("Reconnect", role: .destructive) {
-                            network.reconnectForFeature(feature, generation: options.generation, confirmed: true) {}
-                        }
-                        Button("Cancel", role: .cancel) {}
-                    }
                 }
             }
             .font(.footnote)
@@ -839,7 +924,7 @@ extension ClientDeviceCapabilities {
         let controls = feature == RemoteFeatureNegotiation.enhancedInput
         Text(controls ? "Reconnect to use controls." : "Reconnect to use this.")
         Button {
-            network.reconnectForFeature(feature, generation: generation) { confirmation = generation }
+            network.reconnectForFeature(feature, generation: generation, confirm: confirm)
         } label: {
             Text("Reconnect").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
         }
@@ -957,12 +1042,13 @@ extension ClientDeviceCapabilities {
 }
 
 @MainActor struct RemoteVideoPicker: View {
+    @Environment(\.confirmTransferReconnect) private var confirm
     @ObservedObject var network: NetworkManager
 
     var body: some View {
         if let video = network.remoteVideo, network.isRemoteControlSession {
             RemoteVideoMenu(settings: video.settings, live: true, transportHint: video.transportHint,
-                            setCodec: { network.setRemoteVideoPreference($0) },
+                            setCodec: { network.setRemoteVideoPreference($0, generation: video.generation, confirm: confirm) },
                             setUDP: { network.setRemoteUDP($0, generation: video.generation) })
             Text(video.status)
                 .font(.footnote)

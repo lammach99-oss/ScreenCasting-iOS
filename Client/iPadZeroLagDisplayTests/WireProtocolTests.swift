@@ -953,8 +953,9 @@ final class ExternalPointerInputTests: XCTestCase {
         // sharing the same side with physical Ctrl. No direct-touch helper changed.
         // iPhone zoom lock: DirectTouchGestureStateMachine.zoomLocked and the external
         // pinch guard are an audited edit in this prefix (2026-12-07).
+        // Two unused touch packet constants were removed (2026-12-22). No helper changed.
         XCTAssertEqual(digest.map { String(format: "%02x", $0) }.joined(),
-                       "90af93e755e4a2cc6263a5bb06dac47f2de7c5416164d2d2f926d7bc5d03324b")
+                       "d47ba30162e1330091168c9601a1044820b3100a7e74560af88da289c7b01a3f")
     }
 
     func testInactiveSettingsAndDismantleRetireBothPointerPaths() throws {

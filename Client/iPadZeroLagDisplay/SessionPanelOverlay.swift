@@ -192,6 +192,7 @@ struct SessionConnectionPresentation {
 /// One session shell: current Screen, route and control, then the same ordered panel sections.
 /// Touches on the panel stay on the iPad.
 @MainActor struct SessionPanelOverlay: View {
+    @StateObject private var reconnect = TransferReconnectPresenter()
     @EnvironmentObject private var inputSession: IPadInputSession
     @ObservedObject var networkManager: NetworkManager
     let hostLabel: String
@@ -334,7 +335,8 @@ struct SessionConnectionPresentation {
 
     var body: some View {
         OverlaySurface(owner: self)
-        .modifier(CommandFailureAlert(network: networkManager))
+        .transferReconnectAlert(reconnect, network: networkManager, enabled: isOpen && !addingSecondPC)
+        .modifier(CommandFailureAlert(network: networkManager, enabled: reconnect.prompt == nil))
         .environment(\.colorScheme, .dark)
         .tint(Color(ink: SessionInk.accent))
         .onReceive(NotificationCenter.default.publisher(for: .showSessionSpecialKeys, object: inputSession)) { _ in
@@ -1144,11 +1146,14 @@ struct SessionConnectionPresentation {
                     switch action {
                     case let .change(route, _):
                         owner.lastInteraction = Date()
-                        owner.networkManager.requestConnectionRoute(route) { owner.remoteInput.suspend(reason: 1) }
+                        owner.networkManager.requestConnectionRoute(route, confirm: owner.reconnect.confirm) {
+                            owner.remoteInput.suspend(reason: 1)
+                        }
                     case let .ask(route):
-                        owner.networkManager.requestConnectionRoute(route, askPC: true)
+                        owner.networkManager.requestConnectionRoute(route, askPC: true,
+                            confirm: owner.reconnect.confirm, retirePanelInput: nil)
                     case .reconnect:
-                        owner.networkManager.reconnectConnectionOverWifi()
+                        owner.networkManager.reconnectConnectionOverWifi(confirm: owner.reconnect.confirm)
                     case .refresh:
                         owner.networkManager.refreshConnectionStatus()
                     case .waiting:
@@ -1239,10 +1244,7 @@ struct SessionConnectionPresentation {
             }
             RemoteClipboardSection(manager: owner.networkManager, pasteboard: owner.networkManager.remoteClipboardPasteboard)
             if let status = owner.networkManager.remoteAudioStatus {
-                Toggle("Play PC audio on iPad", isOn: Binding(
-                    get: { owner.networkManager.remoteAudioPreferred },
-                    set: { owner.networkManager.setRemoteAudioPreferred($0) }))
-                    .accessibilityHint(status)
+                RemoteAudioToggle(network: network)
                     .font(.subheadline)
                     .tint(Color(ink: SessionInk.accent))
                     .frame(minHeight: 44)
@@ -1251,7 +1253,6 @@ struct SessionConnectionPresentation {
                         .font(.footnote)
                         .foregroundStyle(Color(ink: SessionInk.secondary))
                         .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityHidden(true) // The toggle hint already says it.
                 }
             }
             SecureControlToggle(network: owner.networkManager,
@@ -2079,6 +2080,7 @@ enum PhonePanelSection: String, CaseIterable {
     private enum PanelAction { case keyboard, rightClick, middleClick }
     @State private var keyboardSpace = SessionKeyboardSpace()
     @State private var command: PCAction?
+    @StateObject private var reconnect = TransferReconnectPresenter()
     @State private var shutdownGeneration: UInt64?
 
     private enum PCAction: String { case lock = "Lock PC", restart = "Restart PC", shutdown = "Shut down PC", disconnect = "Disconnect" }
@@ -2194,12 +2196,14 @@ enum PhonePanelSection: String, CaseIterable {
             }
             .modifier(CommandFailureAlert(network: network, enabled: !panel && !panelPresented))
             .sheet(isPresented: $panel, onDismiss: {
+                reconnect.invalidate()
                 panelPresented = false
                 performPanelAction()
             }) {
                 sessionPanel.presentationDetents([.medium, .large]).modifier(PhonePrivacyCover())
                     .onAppear { panelPresented = true }
-                    .modifier(CommandFailureAlert(network: network, enabled: panel))
+                    .transferReconnectAlert(reconnect, network: network, enabled: panel && foreground)
+                    .modifier(CommandFailureAlert(network: network, enabled: panel && reconnect.prompt == nil))
             }
             .sheet(isPresented: $guide) {
                 PhoneGestureGuide(zoomLocked: zoomLocked) {
@@ -2494,11 +2498,9 @@ enum PhonePanelSection: String, CaseIterable {
         case .audio:
             if let status = network.remoteAudioStatus {
                 Section(section.rawValue) {
-                    Toggle("Play PC audio", isOn: Binding(get: { network.remoteAudioPreferred },
-                                                        set: { network.setRemoteAudioPreferred($0) }))
-                        .accessibilityHint(status)
+                    RemoteAudioToggle(network: network)
                     if !status.isEmpty {
-                        Text(status).font(.footnote).foregroundStyle(.secondary).accessibilityHidden(true)
+                        Text(status).font(.footnote).foregroundStyle(.secondary)
                     }
                 }
             }
