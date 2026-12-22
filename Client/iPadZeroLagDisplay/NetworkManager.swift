@@ -178,32 +178,6 @@ private enum TelemetryWireProtocol {
     static let packetSize    = 8
 }
 
-// MARK: - Bitrate Control Wire Protocol
-// Bitrate Control (bidirectional sync)
-// Layout: 8 bytes, little-endian:
-//   [0-1]  UInt16  Magic           0x4243  ('B','C')
-//   [2]    UInt8   IsAdaptive      0=manual, 1=adaptive
-//   [3]    UInt8   Reserved        0
-//   [4-5]  UInt16  TargetBitrateMbps
-//   [6-7]  UInt16  Reserved        0
-
-private enum BitrateWireProtocol {
-    static let magic: UInt16 = 0x4243   // 'B','C'
-    static let packetSize    = 8
-}
-
-// MARK: - Audio Wire Protocol
-// Audio streaming: PC → iPad (variable-length)
-// Layout: 4-byte header + N-byte PCM payload, little-endian:
-//   [0-1]  UInt16  Magic        0x4155  ('A','U')
-//   [2-3]  UInt16  PayloadSize  byte count of PCM data  (max 65535)
-//   [4..N] byte[]  Raw PCM      16-bit / 48 kHz / Stereo / interleaved
-
-private enum AudioWireProtocol {
-    static let magic: UInt16 = 0x4155   // 'A','U'
-    static let headerSize    = 4        // magic(2) + payloadSize(2)
-}
-
 // MARK: - NetworkManager
 
 /// High-performance, TLS-secured outbound NWConnection to the ScreenCasting Windows host.
@@ -8765,14 +8739,14 @@ public class NetworkManager: ObservableObject {
         if !ready {
             let reason: StaticString
             if remoteBackgrounded { reason = "foreground" }
-            else if remoteFeatures.videoDesktopEpoch == nil || !current { reason = "context" }
+            else if remoteFeatures.videoDesktopEpoch == nil { reason = "context" }
             else if remoteSecureDesktop.restrictsFeatures { reason = "desktop" }
             else if (remoteTimedVideoLatched && !remoteUdpTimedNegotiated) || remoteUdpAVCGeneration == connectionGeneration {
                 reason = "negotiation"
             } else if committedTransportGeneration != connectionGeneration { reason = "generation" }
             else if committedRealtimeMode != RealtimeTransportMode.legacyTLS { reason = "transport" }
-            else if peer == nil { reason = "route" }
-            else { reason = "standby" }
+            else if !remoteUdpAuthorized { reason = "standby" }
+            else { reason = current ? "route" : "context" }
             recordPhoneOffer(reason, generation: generation)
             guard capabilities.family == .pad else { return }
         }
