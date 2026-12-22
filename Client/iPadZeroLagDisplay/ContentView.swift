@@ -518,7 +518,6 @@ struct DashboardPCDisplay: Equatable {
 
     // PIN State
     @State private var enteredPIN: String = ""
-    @State private var showConnectSheet: Bool = false
     @State private var hostIP: String = ""
     @State private var selectedRoute: PhonePCRoute
     @State private var showAddPCSheet = false

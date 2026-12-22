@@ -293,22 +293,6 @@ enum HostPresence: Equatable {
     }
 }
 
-struct PresenceButton: View {
-    let title: String
-    let state: HostPresence
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack {
-                Text(title)
-                Spacer()
-                HostPresenceBadge(state: state)
-            }.accessibilityElement(children: .combine)
-        }
-    }
-}
-
 struct HostPresenceBadge: View {
     let state: HostPresence
 

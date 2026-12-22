@@ -112,11 +112,6 @@ private func touchEventType(for flags: UInt8) -> TouchEventType {
     }
 }
 
-// MARK: - Touch Wire Format constants (mirrors NetworkManager.swift)
-
-private let kTouchMagic: UInt16 = 0x5449
-private let kTouchPacketSize    = 8
-
 enum DirectTouchGestureOutput: Equatable {
     case directTouch(DirectTouchPhase, UInt64, CGPoint, UInt8)
     case pointer(PointerInputAction, CGPoint, Int16)
