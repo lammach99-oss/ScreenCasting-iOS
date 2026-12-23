@@ -1080,7 +1080,14 @@ final class RemoteFeatureCodecTests: XCTestCase {
             input.suspend(reason: 2)
             await fulfillment(of: [released], timeout: 5)
             XCTAssertNil(network.interruptedRemoteFiles)
-            XCTAssertTrue(network.remoteFileCanStart)
+            // The pause retired the input token, so files wait for the host's next context.
+            XCTAssertFalse(network.remoteFileCanStart)
+            let ready = expectation(description: "Files allowed again")
+            let allowed = network.$remoteFileCanStart.first { $0 }.sink { _ in ready.fulfill() }
+            defer { allowed.cancel() }
+            network.receiveRemoteMonitorContextForTesting(RemoteInputContextCommand(state: 1, desktop: 1, token: 13,
+                desktopEpoch: 1, left: 0, top: 0, width: 100, height: 100), keyframe: true)
+            await fulfillment(of: [ready], timeout: 5)
             return
         }
         let interrupted = expectation(description: "Pending download interrupted")
@@ -1377,7 +1384,8 @@ final class RemoteFeatureCodecTests: XCTestCase {
             let packet = TransferPacket(kind: .offer, generation: 7, id: UUID(), files: [.init(name: name, length: 1)])
             XCTAssertTrue(try postFakeFileMessage(.packet(grantId: UUID(), transfer: packet), to: manager))
             manager.drainRemoteIOForTesting()
-            if name.hasPrefix("join") {
+            // The joiner belongs to the letter before it, so a "join" prefix would not match.
+            if name == "join\u{200D}er" {
                 let consent = try XCTUnwrap(manager.consentForTesting())
                 manager.decide(true, consent: consent)
                 manager.drainRemoteIOForTesting()
