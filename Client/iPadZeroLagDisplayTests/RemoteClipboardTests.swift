@@ -368,7 +368,7 @@ final class CastingClipboardIntegrationTests: XCTestCase {
         return nonce
     }
 
-    @MainActor private func grant(_ host: Host, owner: Owner, nonce: UUID) async throws -> Wire.State {
+    @MainActor private func grant(_ host: Host, owner: Owner, nonce: UUID, formats: UInt8 = 3) async throws -> Wire.State {
         let controlCount = host.frames(86).count
         host.send(.state(.init(kind: .disabled, directions: 0, maxBytes: 10_000_000, maxChunk: 16_384,
             formats: 3, nonce: nonce, token: Wire.emptyID, epoch: 1, requestID: 0, reason: .viewerDisabled)), to: owner)
@@ -378,7 +378,7 @@ final class CastingClipboardIntegrationTests: XCTestCase {
         host.send(.state(.init(kind: .pendingConsent, directions: 0, maxBytes: 10_000_000, maxChunk: 16_384,
             formats: 3, nonce: nonce, token: Wire.emptyID, epoch: 1, requestID: 1, reason: .ok)), to: owner)
         let state = Wire.State(kind: .enabled, directions: 3, maxBytes: 10_000_000, maxChunk: 16_384,
-            formats: 3, nonce: nonce, token: UUID(), epoch: 2, requestID: 1, reason: .ok)
+            formats: formats, nonce: nonce, token: UUID(), epoch: 2, requestID: 1, reason: .ok)
         host.send(.state(state), to: owner)
         let enabled = expectation(description: "Clipboard grant published")
         let observation = host.manager.remoteClipboardPasteboard.$canSend.first(where: { $0 }).sink { _ in enabled.fulfill() }
@@ -632,6 +632,94 @@ final class CastingClipboardIntegrationTests: XCTestCase {
         XCTAssertTrue((UInt8(87)...92).allSatisfy { host.frames($0).isEmpty })
         try await acceptEmptyTextOffer(host, owner: owner, state: state)
         XCTAssertEqual(notices, 1)
+    }
+
+    @MainActor func testFileCancelPassesTwoOccupiedBulkSlotsWithoutDroppingClipboard() async throws {
+        for remote in [false, true] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let source = root.appendingPathComponent("item")
+            try Data([1]).write(to: source)
+            let host = Host(receivedFilesDirectory: root.appendingPathComponent("received"))
+            let network = host.manager
+            network.transferReceiveForTesting = { _, _ in }
+            host.start()
+            defer { host.stop(); try? FileManager.default.removeItem(at: root) }
+            let owner = remote ? network.beginRemoteClipboardForTesting(remoteFiles: true)
+                               : network.commitCastingClipboardRouteForTesting(usb: false, tls: true)
+            let nonce: UUID
+            if remote {
+                let hello = try await host.frame(WireMessageType.clipboardHello.rawValue)
+                guard case .hello(_, _, _, let value)? = Wire.decode(type: .clipboardHello, payload: hello) else {
+                    return XCTFail("Expected clipboard negotiation")
+                }
+                nonce = value
+            } else {
+                nonce = try await acknowledgeProbe(host, owner: owner)
+                _ = network.transferObserverForTesting()
+            }
+            let state = try await grant(host, owner: owner, nonce: nonce, formats: 1)
+            let shown = expectation(description: "Offer displayed")
+            let observer = network.$transferSnapshot.first { $0.phase == .offering }.sink { _ in shown.fulfill() }
+            defer { observer.cancel() }
+            network.sendTransferFiles([source], scope: network.transferActionScope)
+            if remote {
+                let bytes = try await host.frame(WireMessageType.remoteFileControl.rawValue)
+                guard case .control(.requestGrant, let id, _, _)? = RemoteFileProtocol.decode(type: .remoteFileControl, payload: bytes)
+                else { return XCTFail("Missing grant request") }
+                try host.sendFile(.state(phase: .granted, requestId: id, reason: .none, directions: .both, grantId: UUID()), to: owner)
+                _ = try await host.frame(WireMessageType.remoteFilePacket.rawValue)
+            } else {
+                _ = try await host.frame(WireMessageType.transferOffer.rawValue)
+            }
+            await fulfillment(of: [shown], timeout: 5)
+            let scope = network.transferActionScope
+            let first = expectation(description: "First clipboard reply held")
+            let second = expectation(description: "Second clipboard reply delivered")
+            let cancelled = expectation(description: "Cancel delivered before second reply")
+            var release: ((NWError?) -> Void)?
+            var sawCancel = false
+            network.networkQueueForTesting.sync {
+                network.controlSendForAudioTesting = { data, done in
+                    let payload = Data(data.dropFirst(WireProtocol.headerSize))
+                    if data[5] == WireMessageType.clipboardOfferResponse.rawValue {
+                        guard case .response(_, false, .unsupportedFormat, _)? = Wire.decode(type: .clipboardOfferResponse, payload: payload)
+                        else { done(nil); return XCTFail("Expected clipboard refusal") }
+                        if release == nil { release = done; first.fulfill(); return }
+                        XCTAssertTrue(sawCancel)
+                        second.fulfill()
+                    } else if data[5] == WireMessageType.transferCancel.rawValue ||
+                                data[5] == WireMessageType.remoteFilePacket.rawValue {
+                        let packet: TransferPacket?
+                        if remote, case .packet(_, let value)? = RemoteFileProtocol.decode(type: .remoteFilePacket, payload: payload) {
+                            packet = value
+                        } else { packet = try? TransferProtocol.decode(.cancel, payload) }
+                        XCTAssertEqual(packet?.kind, .cancel)
+                        XCTAssertEqual(packet?.id, scope.transferID)
+                        sawCancel = true
+                        cancelled.fulfill()
+                    }
+                    done(nil)
+                }
+            }
+            let origin = UUID()
+            for counter: UInt64 in [1, 2] {
+                let prefix = Wire.Prefix(token: state.token, epoch: state.epoch, update: UUID())
+                host.send(.offer(.init(prefix: prefix, format: .png, formats: 2, length: 1,
+                    origin: origin, counter: counter, revision: 1, digest: Data(count: 32))), to: owner)
+                if counter == 1 { await fulfillment(of: [first], timeout: 5) }
+            }
+            let manager = try XCTUnwrap(remote ? network.remoteFileManagerForTesting : network.transferObserverForTesting().0)
+            XCTAssertTrue(network.fillRecoveryWriterForTesting(count: 64))
+            network.cancelTransfer(scope: scope)
+            network.networkQueueForTesting.sync {}
+            manager.drainRemoteIOForTesting()
+            for _ in 0..<2 { network.networkQueueForTesting.sync {} }
+            let resume = try XCTUnwrap(release)
+            resume(nil)
+            await fulfillment(of: [cancelled, second], timeout: 5)
+            XCTAssertEqual(network.wifiLifecycleSnapshotForTesting().authenticatedGeneration, owner.generation)
+        }
     }
 
     @MainActor func testRemoteClipboardProgressesWhileQueuedFileChunkIsPaced() async throws {

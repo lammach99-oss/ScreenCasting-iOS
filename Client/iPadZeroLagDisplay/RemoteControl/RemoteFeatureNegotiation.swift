@@ -120,6 +120,9 @@ struct RemoteFeatureNegotiation {
     private static let pongTimeout: TimeInterval = 2
     static let phaseAFeaturesEnabled = false
     static let remoteFileFeature: UInt64 = 0x100
+    static let extendedCreditFeature: UInt64 = 0x80000
+    private static let fileFeatures = remoteFileFeature | extendedCreditFeature
+    var extendedCredit: Bool { accepted & Self.extendedCreditFeature != 0 }
     static let realtimeVideo: UInt64 = 0x40000
     static let realtimeTimedVideo: UInt64 = 0x200000
     private static let realtimeFeatures = realtimeVideo | realtimeTimedVideo
@@ -127,7 +130,7 @@ struct RemoteFeatureNegotiation {
     static let remoteAudioFeature: UInt64 = 0x200
     static let remoteSecureDesktopFeature: UInt64 = 0x400
     static let remoteSasAvailabilityFeature: UInt64 = 0x800
-    static let phaseAFeatures = remoteFileFeature | remoteAudioFeature | remoteSecureDesktopFeature | remoteSasAvailabilityFeature
+    static let phaseAFeatures = fileFeatures | remoteAudioFeature | remoteSecureDesktopFeature | remoteSasAvailabilityFeature
     static let videoSelection: UInt64 = 1 << 26
     static let shutdownFeature: UInt64 = 0x02000000
 
@@ -275,7 +278,7 @@ struct RemoteFeatureNegotiation {
         // Remember skipped options separately from a missing clipboard marker or a refused grant.
         if !requestClipboard { reconnectFeatures |= RemoteClipboardProtocol.features }
         if !requestSecureDesktop && !offeringAVC { reconnectFeatures |= Self.remoteSecureDesktopFeature }
-        if requestRemoteFiles, requestedFeatures & 3 == 3 { requestedFeatures |= Self.remoteFileFeature }
+        if requestRemoteFiles, requestedFeatures & 3 == 3 { requestedFeatures |= Self.fileFeatures }
         if requestSecureDesktop { requestedFeatures |= Self.remoteSecureDesktopFeature | Self.remoteSasAvailabilityFeature }
         if requestRemoteAudio { requestedFeatures |= Self.remoteAudioFeature }
         if requestRealtimeVideo { requestedFeatures |= Self.realtimeFeatures }
@@ -286,7 +289,7 @@ struct RemoteFeatureNegotiation {
         }
         if offeringAVC {
             // Keep negotiated power commands alongside ordered AVC.
-            requestedFeatures &= 0x1b | Self.remoteFileFeature | RemoteClipboardProtocol.features | RemoteWakeInfo.feature | Self.shutdownFeature
+            requestedFeatures &= 0x1b | Self.fileFeatures | RemoteClipboardProtocol.features | RemoteWakeInfo.feature | Self.shutdownFeature
             requestedFeatures |= Self.videoSelection
             deadline = now + (requestRemoteFiles ? 5 : 2)
         }
@@ -301,6 +304,7 @@ struct RemoteFeatureNegotiation {
               message.features & ~requestedFeatures == 0,
               message.features & Self.realtimeTimedVideo == 0 || message.features & Self.realtimeVideo != 0,
               message.features & Self.remoteSasAvailabilityFeature == 0 || message.features & Self.remoteSecureDesktopFeature != 0,
+              message.features & Self.extendedCreditFeature == 0 || message.features & Self.remoteFileFeature != 0,
               message.features & (4 | Self.remoteFileFeature) == 0 || message.features & 3 == 3 else { return false }
         if resultTimedOut {
             // A late grant is evidence of the host's input mode, never local authority.

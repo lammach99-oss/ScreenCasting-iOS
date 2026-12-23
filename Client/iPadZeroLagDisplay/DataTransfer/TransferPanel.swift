@@ -23,6 +23,24 @@ struct TransferPanel: View {
         .sheet(isPresented: $presented) { TransferCenterSheet(networkManager: networkManager) }
     }
 }
+struct TransferShare: UIViewControllerRepresentable {
+    let url: URL
+    let onRelease: () -> Void
+    func makeCoordinator() -> TransferExporter.Coordinator {
+        TransferExporter.Coordinator(onRelease: onRelease)
+    }
+    func controller(_ coordinator: TransferExporter.Coordinator) -> UIActivityViewController {
+        let sheet = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        sheet.completionWithItemsHandler = { _, _, _, _ in coordinator.finishOnce() }
+        return sheet
+    }
+    func makeUIViewController(context: Context) -> UIActivityViewController { controller(context.coordinator) }
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+    static func dismantleUIViewController(_ controller: UIActivityViewController, coordinator: TransferExporter.Coordinator) {
+        coordinator.finishOnce()
+    }
+}
+
 struct TransferExporter: UIViewControllerRepresentable {
     let url: URL
     let onRelease: () -> Void

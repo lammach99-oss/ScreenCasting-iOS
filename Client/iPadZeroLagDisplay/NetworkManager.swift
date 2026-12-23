@@ -294,6 +294,9 @@ public class NetworkManager: ObservableObject {
     private var cursorOwnerOnQueue: CursorOwnershipState?
     @Published private(set) var transferSnapshot = DataTransferManager.Snapshot()
     private var dataTransfers: DataTransferManager?
+    private var cancelledCast: (id: UUID, generation: UInt64)?
+    private var displayedInterruptionHost: Data?
+    @Published private(set) var interruptedRemoteFiles: (outgoing: Bool, published: Int)?
     @Published private(set) var remoteFileStatus: String?
     @Published private(set) var remoteFileWaiting = false
     @Published private(set) var remoteFileCanStart = false
@@ -657,6 +660,9 @@ public class NetworkManager: ObservableObject {
     }
     private var remoteFileAccess: RemoteFileAccess?
     private var remoteFileActivity = UUID()
+    private var remoteFileUpload = false
+    private var interruptionHost: Data?
+    private var interruption: (outgoing: Bool, published: Int)?
     private let remoteFileActionClock = ConnectionGenerationClock()
     // These fields and the file scope are isolated to networkQueue.
     private var fileSlot: SlotOrdinal?
@@ -664,9 +670,14 @@ public class NetworkManager: ObservableObject {
     private var fileSlotScope: RemoteFileSlotScope?
     private var remoteFileIO: DataTransferManager?
     private var remoteFileBackgrounded = false
+    private var remoteFileTimer: DispatchSourceTimer?
     private var remoteFilePacing = RemoteFileMediaPacing()
+    private var pausedRemoteFileWrite: DispatchWorkItem?
+    private var remoteFileResume: UUID?
     private var pendingRemoteFileWrite: DispatchWorkItem?
     private var remoteFileWriteToken: UUID?
+    private var remoteFileWriteOwner: (UUID, UInt64)?
+    private var remoteFileWriteCompletion: ((Bool) -> Void)?
     private let retainedTransferRoot: URL
     private let receivedFilesQueue = DispatchQueue(label: "ScreenCasting.ReceivedFiles.IO", qos: .utility)
     private var receivedStorage: ReceivedFileLibrary? // receivedFilesQueue only.
@@ -1029,7 +1040,8 @@ public class NetworkManager: ObservableObject {
                     (self.remoteFeatures.accepted & 2 != 0 && self.cursorOwnerOnQueue == .hostActive)
                 guard IPadTrackpadPolicy.permitsWrite(data, enabled: enabled) else { completion(nil); return }
             }
-            guard self.remoteFilePacketIsCurrent(data, startingWrite: true),
+            guard self.castFilePacketIsCurrent(data),
+                  self.remoteFilePacketIsCurrent(data, startingWrite: true),
                   self.remoteClipboardPacketIsCurrent(data, startingWrite: true) else { completion(.posix(.ECANCELED)); return }
             if self.captureAvailability.inputBlocked && (CaptureAvailabilityProtocol.isNewInputPacket(data) || self.isNewRemoteV2InputPacket(data)) {
                 completion(nil); return
@@ -1103,6 +1115,7 @@ public class NetworkManager: ObservableObject {
         allowsRemoteFiles: { [weak self] in
             self?.mayReceiveRemoteFiles == true || self?.remoteFeatures.discardLate(RemoteFeatureNegotiation.remoteFileFeature) == true
         },
+        extendedCredit: { [weak self] in self?.remoteFeatures.extendedCredit == true },
         allowsSecureDesktop: { [weak self] in
             self?.remoteSecureDesktop.supported == true ||
                 self?.remoteFeatures.discardLate(RemoteFeatureNegotiation.remoteSecureDesktopFeature) == true
@@ -2788,6 +2801,12 @@ public class NetworkManager: ObservableObject {
         updateRemoteAudioPlaybackOnQueue()
         publishRemoteSecureDesktopOnQueue()
         remoteFileAccess = nil
+        DispatchQueue.main.async { [weak self] in
+            self?.displayedInterruptionHost = nil
+            self?.interruptedRemoteFiles = nil
+        }
+        remoteFileTimer?.cancel()
+        remoteFileTimer = nil
         retireRemoteFileIOOnQueue()
         remoteFilePacing = RemoteFileMediaPacing()
         offerRemoteAVC = false
@@ -4460,10 +4479,13 @@ public class NetworkManager: ObservableObject {
         }
     }
 
-    @MainActor func endRemoteFileControl(generation: UInt64) {
+    @MainActor func endRemoteFileControl(generation: UInt64, background: Bool) {
         networkQueue.async { [weak self] in
             guard let self, self.connectionGeneration == generation else { return }
-            self.revokeRemoteFilesOnQueue()
+            // On a phone the panel also sends this reset on ordinary dismissal.
+            if background && (self.capabilities.family == .pad || !self.isForegroundActive) {
+                self.backgroundRemoteFilesOnQueue()
+            } else { self.revokeRemoteFilesOnQueue() }
         }
     }
 
@@ -6628,16 +6650,13 @@ public class NetworkManager: ObservableObject {
         // No later picture may repeat this loss. Ask again as soon as video is due.
         if !canRecover && (reportDecodeLoss || feedback.5 > 0) { remoteRecoveryPending = true }
         if mayReceiveRemoteFiles {
-            let now = ProcessInfo.processInfo.systemUptime
-            if remoteFileAccess?.expire(now: now) == true {
-                revokeRemoteFilesOnQueue()
-                remoteFileAccess?.markTimedOut()
-                publishRemoteFileAccessOnQueue()
-            }
+            let now = connectionControlNow()
+            if remoteFilePacing.active { _ = remoteFileRate(now: now) }
             remoteFilePacing.feedback(now: now, presented: feedback.0,
-                                      queueAge: feedback.4, drops: feedback.5)
-            remoteFileIO?.checkRemoteDeadline(now: now, paused: remoteFilePacing.rate(now: now, unsettled: remoteFileMediaBlocked) == 0)
-            controlChannelWriter.drain()
+                                      queueAge: feedback.4, drops: feedback.5,
+                                      unsettled: remoteFileMediaBlocked || recovery)
+            remoteFileIO?.updateRemoteRate(remoteFilePacing)
+            checkRemoteFileDeadline(now: now)
         }
         let phoneRemote = remoteInputConnection && capabilities.family == .phone
         if phoneRecovery?.generation != decoder.currentSessionGeneration { phoneRecovery = nil }
@@ -6890,7 +6909,7 @@ public class NetworkManager: ObservableObject {
     }
     func refreshReceivedFiles() { networkQueue.async { [weak self] in self?.refreshReceivedFilesOnQueue() } }
     private func refreshReceivedFilesOnQueue() {
-        guard capabilities.allowsFileTransfer else { return }
+        guard capabilities.allowsRemoteFiles else { return }
         if receivedRefreshInFlight { receivedRefreshRequested = true; return }
         receivedRefreshInFlight = true
         let revision = receivedActionClock.current
@@ -6917,7 +6936,7 @@ public class NetworkManager: ObservableObject {
         publishReceivedUI(revision: revision) { $0.receivedClearMessage = text }
     }
     func requestClearReceivedFiles() {
-        guard capabilities.allowsFileTransfer else { return }
+        guard capabilities.allowsRemoteFiles else { return }
         networkQueue.async { [weak self] in
             guard let self, self.pendingReceivedClearID == nil else { return }
             let id = UUID(), revision = self.receivedActionClock.current, session = self.connectionGeneration
@@ -6962,7 +6981,7 @@ public class NetworkManager: ObservableObject {
         }
     }
     func confirmClearReceivedFiles(id: UUID) {
-        guard capabilities.allowsFileTransfer else { return }
+        guard capabilities.allowsRemoteFiles else { return }
         networkQueue.async { [weak self] in
             guard let self, self.pendingReceivedClearID == id else { return }
             self.pendingReceivedClearID = nil // Consume before dispatch: double taps cannot enqueue a second delete.
@@ -7007,7 +7026,7 @@ public class NetworkManager: ObservableObject {
         }
     }
     func requestReceivedFileExport(_ url: URL, completion: @escaping (UUID?) -> Void) {
-        guard capabilities.allowsFileTransfer else { DispatchQueue.main.async { completion(nil) }; return }
+        guard capabilities.allowsRemoteFiles else { DispatchQueue.main.async { completion(nil) }; return }
         networkQueue.async { [weak self] in
             guard let self else { DispatchQueue.main.async { completion(nil) }; return }
             self.advanceReceivedRevisionOnQueue()
@@ -7022,7 +7041,7 @@ public class NetworkManager: ObservableObject {
         }
     }
     func releaseReceivedFileExport(_ token: UUID) {
-        guard capabilities.allowsFileTransfer else { return }
+        guard capabilities.allowsRemoteFiles else { return }
         networkQueue.async { [weak self] in
             guard let self else { return }
             self.receivedFilesQueue.async {
@@ -7105,15 +7124,21 @@ public class NetworkManager: ObservableObject {
         let remote: Bool
         let fileEpoch: UInt64
         let slotAction: RemoteFileSlotScope.Action?
+        let transferID: UUID?
+        let transferGeneration: UInt64?
+        let interruptionHost: Data?
     }
 
     @MainActor var transferActionScope: TransferActionScope {
         TransferActionScope(generation: connectionGenerationClock.current, remote: isRemoteControlSession,
-                            fileEpoch: remoteFileActionClock.current, slotAction: transferSnapshot.slotAction)
+                            fileEpoch: remoteFileActionClock.current, slotAction: transferSnapshot.slotAction,
+                            transferID: transferSnapshot.transferID, transferGeneration: transferSnapshot.transferGeneration,
+                            interruptionHost: displayedInterruptionHost)
     }
 
     private func ownsTransferAction(_ scope: TransferActionScope) -> Bool {
         scope.generation == connectionGeneration && scope.remote == remoteInputConnection &&
+            (scope.interruptionHost == nil || scope.interruptionHost == remoteFileHostID) &&
             (fileSlot == nil || fileSlotEpoch != nil) &&
             (!scope.remote || scope.fileEpoch == remoteFileActionClock.current) &&
             wireAuthenticatedGeneration == scope.generation && committedTransportGeneration == scope.generation
@@ -7137,7 +7162,12 @@ public class NetworkManager: ObservableObject {
         networkQueue.async { [weak self] in
             guard let self, scope.remote, self.ownsTransferAction(scope), self.mayStartRemoteFiles,
                   self.remoteFileAccess?.waiting == false else { return }
+            self.remoteFileActivity = UUID()
+            self.remoteFileUpload = true
+            self.interruptionHost = self.remoteFileHostID
+            self.interruption = nil
             self.remoteFileIO?.retryRemoteFiles()
+            self.armRemoteFileTimer()
         }
     }
     func decideTransfer(_ accepted: Bool, consent: DataTransferManager.Consent) {
@@ -7160,14 +7190,58 @@ public class NetworkManager: ObservableObject {
             if self.fileSlot != nil {
                 guard let action = scope.slotAction, self.fileSlotScope?.isAuthorized(action) == true else { return }
             }
-            self.controlChannelWriter.cancelBulk()
-            if scope.remote { self.remoteFileIO?.cancel(action: scope.slotAction) }
-            else { self.dataTransfers?.cancel() }
+            guard let manager = scope.remote ? self.remoteFileIO : self.dataTransfers,
+                  let (id, generation) = manager.activeWireOwner,
+                  scope.transferID == id, scope.transferGeneration == generation else { return }
+            manager.cancel(action: scope.slotAction, expectedID: id, expectedGeneration: generation)
+            self.discardTransferFrames(id: id, generation: generation, remote: scope.remote)
         }
     }
 
+    private func castFilePacketIsCurrent(_ data: Data) -> Bool {
+        guard let cancelledCast, data.count >= WireProtocol.headerSize,
+              data.loadLittleEndian(UInt32.self, at: 0) == WireProtocol.magic,
+              let kind = TransferKind(rawValue: data[5]), kind != .cancel, kind != .ack,
+              let packet = try? TransferProtocol.decode(kind, Data(data.dropFirst(WireProtocol.headerSize))) else { return true }
+        if kind == .response && !packet.accepted { return true }
+        // A later cancellation replaces this entry. Only the live owner may still send bytes.
+        if kind == .chunk, dataTransfers?.owns(packet) != true { return false }
+        return packet.id != cancelledCast.id || packet.generation != cancelledCast.generation
+    }
+
+    private func discardTransferFrames(id: UUID, generation: UInt64, remote: Bool) {
+        if !remote { cancelledCast = (id, generation) }
+        if remote, remoteFileWriteOwner?.0 == id, remoteFileWriteOwner?.1 == generation {
+            settleRemoteFileWrite()
+        }
+        let currentGrant = remoteFileAccess?.grant
+        let extended = remoteFeatures.extendedCredit
+        controlChannelWriter.discardPending(where: { data in
+            guard data.count >= WireProtocol.headerSize, let type = WireMessageType(rawValue: data[5]) else { return false }
+            if remote {
+                guard type == .remoteFilePacket || type == .remoteFileWindow,
+                      let message = RemoteFileProtocol.decode(type: type, payload: Data(data.dropFirst(WireProtocol.headerSize)),
+                                                              extended: extended) else { return false }
+                switch message {
+                case let .packet(grant, packet):
+                    return grant == currentGrant && packet.id == id && packet.generation == generation
+                case let .window(grant, offer, _, _, _, _):
+                    return grant == currentGrant && offer == id
+                default: return false
+                }
+            }
+            return !self.castFilePacketIsCurrent(data)
+        }, error: .posix(.ECANCELED))
+    }
+
+    private var remoteFileHostID: Data? {
+        guard remoteInputConnection, wireAuthenticatedGeneration == connectionGeneration else { return nil }
+        return remoteAudioHostID ?? verifiedHostFingerprint.map { Data($0.utf8) }
+    }
+
     private var mayReceiveRemoteFiles: Bool {
-        capabilities.allowsFileTransfer && remoteInputConnection && wireAuthenticatedGeneration == connectionGeneration &&
+        capabilities.allowsRemoteFiles && remoteInputConnection && wireAuthenticatedGeneration == connectionGeneration &&
+            (capabilities.family == .pad || pairedControlGeneration == connectionGeneration) &&
             remoteFeatures.accepted & RemoteFeatureNegotiation.remoteFileFeature != 0
     }
 
@@ -7185,8 +7259,12 @@ public class NetworkManager: ObservableObject {
         let status = remoteFileAccess?.status
         let waiting = remoteFileAccess?.waiting == true
         let canStart = mayStartRemoteFiles
+        let host = remoteFileHostID
+        let notice = interruptionHost != nil && interruptionHost == host ? interruption : nil
         DispatchQueue.main.async { [weak self] in
             guard let self, self.connectionGenerationClock.current == generation else { return }
+            self.displayedInterruptionHost = notice == nil ? nil : host
+            self.interruptedRemoteFiles = notice
             self.remoteFileStatus = status
             self.remoteFileWaiting = waiting
             self.remoteFileCanStart = canStart
@@ -7194,16 +7272,79 @@ public class NetworkManager: ObservableObject {
     }
 
     private func startRemoteFileActionOnQueue(_ selection: RemoteFileAccess.Selection) {
-        guard capabilities.allowsFileTransfer else { return }
+        guard capabilities.allowsRemoteFiles else { return }
         guard mayStartRemoteFiles, remoteFileIO?.hasActiveTransfer != true,
               remoteFileAccess?.waiting == false else { return }
         if case let .upload(urls) = selection, let access = remoteFileAccess, access.grant != nil, access.mayUpload {
-            remoteFileIO?.sendFiles(urls)
+            remoteFileActivity = UUID()
+            remoteFileUpload = true
+            remoteFileIO?.sendFiles(urls, activity: remoteFileActivity)
         } else if let request = remoteFileAccess?.start(selection) {
             remoteFileActivity = UUID()
+            if case .upload = selection { remoteFileUpload = true } else { remoteFileUpload = false }
             sendRemoteFileMessage(request)
+        } else {
+            publishRemoteFileAccessOnQueue()
+            return
         }
+        armRemoteFileTimer()
+        interruption = nil
+        interruptionHost = remoteFileHostID
         publishRemoteFileAccessOnQueue()
+    }
+
+    private func armRemoteFileTimer() {
+        guard remoteFileTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: networkQueue)
+        timer.schedule(deadline: .now() + 1, repeating: 1)
+        let tick = { [weak self] in
+            guard let self else { return }
+            self.checkRemoteFileDeadline(now: self.connectionControlNow())
+        }
+        #if targetEnvironment(simulator)
+        remoteFileTimerTickForTesting = tick
+        #endif
+        timer.setEventHandler(handler: tick)
+        remoteFileTimer = timer
+        timer.resume()
+    }
+
+    private func remoteFileRate(now: TimeInterval) -> Double {
+        let rate = remoteFilePacing.rate(now: now, unsettled: remoteFileMediaBlocked)
+        if rate == 0 { remoteFileResume = UUID() }
+        return rate
+    }
+
+    private func checkRemoteFileDeadline(now: TimeInterval) {
+        if remoteFileAccess?.expire(now: now) == true {
+            revokeRemoteFilesOnQueue()
+            remoteFileAccess?.markTimedOut()
+            publishRemoteFileAccessOnQueue()
+        } else if let manager = remoteFileIO, manager.hasActiveTransfer {
+            let paused = remoteFileRate(now: now) == 0
+            guard !paused, let token = remoteFileResume, let (id, generation) = manager.activeWireOwner else {
+                manager.checkRemoteDeadline(now: now, paused: paused)
+                return
+            }
+            let session = connectionGeneration
+            manager.checkRemoteDeadline(now: now, paused: false) { [weak self, weak manager] checkedID, checkedGeneration in
+                guard checkedID == id, checkedGeneration == generation else { return }
+                self?.networkQueue.async { [weak self, weak manager] in
+                    guard let self, let manager, self.remoteFileIO === manager, self.connectionGeneration == session,
+                          self.remoteFileResume == token, let current = manager.activeWireOwner,
+                          current.0 == id, current.1 == generation,
+                          self.remoteFileRate(now: self.connectionControlNow()) > 0 else { return }
+                    self.remoteFileResume = nil
+                    let work = self.pausedRemoteFileWrite
+                    self.pausedRemoteFileWrite = nil
+                    work?.perform()
+                    self.controlChannelWriter.drain()
+                }
+            }
+        } else if remoteFileAccess?.waiting != true {
+            remoteFileTimer?.cancel()
+            remoteFileTimer = nil
+        }
     }
 
     private func revokeRemoteFilesOnQueue() {
@@ -7217,6 +7358,10 @@ public class NetworkManager: ObservableObject {
 
     private func backgroundRemoteFilesOnQueue() {
         remoteFileBackgrounded = true
+        if remoteFileAccess?.waiting == true ||
+            (remoteFileIO?.activeTransferID == nil && remoteFileIO?.transferActivities.isEmpty == false) {
+            interruption = (remoteFileUpload, 0)
+        }
         revokeRemoteFilesOnQueue()
     }
 
@@ -7224,10 +7369,20 @@ public class NetworkManager: ObservableObject {
         guard let manager = remoteFileIO else { return }
         fileSlotScope = nil
         remoteFileIO = nil
-        pendingRemoteFileWrite?.cancel()
-        pendingRemoteFileWrite = nil
-        remoteFileWriteToken = nil
-        manager.retire()
+        remoteFileResume = nil
+        remoteFilePacing.end()
+        let activity = remoteFileActivity
+        let background = remoteFileBackgrounded
+        manager.retire { [weak self] outgoing, published in
+            guard background else { return }
+            self?.networkQueue.async { [weak self] in
+                guard let self, self.remoteFileActivity == activity else { return }
+                self.advanceReceivedRevisionOnQueue()
+                self.interruption = (outgoing, published)
+                self.publishRemoteFileAccessOnQueue()
+            }
+        }
+        settleRemoteFileWrite()
         controlChannelWriter.discardPending(where: { data in
             guard data.count >= WireProtocol.headerSize else { return false }
             return data[5] == WireMessageType.remoteFilePacket.rawValue ||
@@ -7240,8 +7395,23 @@ public class NetworkManager: ObservableObject {
         }
     }
 
+    private func settleRemoteFileWrite() {
+        let completion = remoteFileWriteCompletion
+        remoteFileWriteCompletion = nil
+        remoteFileWriteOwner = nil
+        remoteFileWriteToken = nil
+        pausedRemoteFileWrite?.cancel()
+        pausedRemoteFileWrite = nil
+        pendingRemoteFileWrite?.cancel()
+        pendingRemoteFileWrite = nil
+        completion?(false)
+    }
+
     private func sendRemoteFileMessage(_ message: RemoteFileProtocol.Message, completion: @escaping (Bool) -> Void = { _ in }) {
-        guard mayReceiveRemoteFiles, let payload = RemoteFileProtocol.encode(message) else { completion(false); return }
+        guard mayReceiveRemoteFiles, let payload = RemoteFileProtocol.encode(message, extended: remoteFeatures.extendedCredit) else { completion(false); return }
+        if case let .packet(_, packet) = message, packet.kind == .cancel {
+            discardTransferFrames(id: packet.id, generation: packet.generation, remote: true)
+        }
         let pacedBytes: Int
         switch message {
         case let .packet(_, packet) where packet.kind == .chunk: pacedBytes = packet.bytes.count
@@ -7252,39 +7422,53 @@ public class NetworkManager: ObservableObject {
             sendWireMessage(type: message.type, payload: payload, sequence: 0) { completion($0 == nil) }
             return
         }
+        guard mayWriteRemoteFileMessage(message, startingWrite: false) else { completion(false); return }
+        if !remoteFilePacing.active {
+            remoteFilePacing.begin(now: connectionControlNow(), extended: remoteFeatures.extendedCredit)
+            remoteFileIO?.updateRemoteRate(remoteFilePacing)
+        }
         let generation = connectionGeneration
         let token = UUID()
-        pendingRemoteFileWrite?.cancel()
+        settleRemoteFileWrite()
         remoteFileWriteToken = token
+        remoteFileWriteOwner = remoteFileIO?.activeWireOwner
+        remoteFileWriteCompletion = completion
         sendPacedRemoteFile(message, payload: payload, bytes: pacedBytes, generation: generation,
-                            token: token, started: ProcessInfo.processInfo.systemUptime, completion: completion)
+                            token: token, started: connectionControlNow())
     }
 
     private func sendPacedRemoteFile(_ message: RemoteFileProtocol.Message, payload: Data, bytes: Int, generation: UInt64,
-                                    token: UUID, started: TimeInterval, completion: @escaping (Bool) -> Void) {
-        guard remoteFileWriteToken == token else { completion(false); return }
+                                    token: UUID, started: TimeInterval) {
+        guard remoteFileWriteToken == token, let completion = remoteFileWriteCompletion else { return }
         pendingRemoteFileWrite = nil
         guard connectionGeneration == generation, mayWriteRemoteFileMessage(message, startingWrite: false) else {
-            remoteFileWriteToken = nil
-            completion(false)
+            settleRemoteFileWrite()
             return
         }
-        let now = ProcessInfo.processInfo.systemUptime
-        let rate = remoteFilePacing.rate(now: now, unsettled: remoteFileMediaBlocked)
-        if rate > 0, now >= remoteFilePacing.nextWrite {
-            remoteFilePacing.reserve(bytes: bytes, now: now, rate: rate)
+        let now = connectionControlNow()
+        let mediaRate = remoteFileRate(now: now)
+        let rate = remoteFileResume == nil ? min(mediaRate, remoteFileIO?.remoteDeliveryLimit ?? 40_000_000) : 0
+        let delay = rate > 0 ? remoteFilePacing.delay(bytes: bytes, now: now, rate: rate,
+                                                       extended: remoteFeatures.extendedCredit) : 0
+        if now - started >= 300 {
+            checkRemoteFileDeadline(now: now)
+            settleRemoteFileWrite()
+        } else if rate > 0, delay == 0 {
             remoteFileWriteToken = nil
+            remoteFileWriteCompletion = nil
+            remoteFileWriteOwner = nil
             sendWireMessage(type: message.type, payload: payload, sequence: 0, bulk: true) { completion($0 == nil) }
-        } else if now - started < 300 {
+        } else {
             let work = DispatchWorkItem { [weak self] in
                 self?.sendPacedRemoteFile(message, payload: payload, bytes: bytes, generation: generation,
-                                          token: token, started: started, completion: completion)
+                                          token: token, started: started)
             }
-            pendingRemoteFileWrite = work
-            networkQueue.asyncAfter(deadline: .now() + 0.05, execute: work)
-        } else {
-            remoteFileWriteToken = nil
-            completion(false)
+            if rate > 0 {
+                pendingRemoteFileWrite = work
+                networkQueue.asyncAfter(deadline: .now() + delay, execute: work)
+            } else {
+                pausedRemoteFileWrite = work
+            }
         }
     }
 
@@ -7297,12 +7481,12 @@ public class NetworkManager: ObservableObject {
               data.loadLittleEndian(UInt32.self, at: 0) == WireProtocol.magic,
               let type = WireMessageType(rawValue: data[5]), (100...103).contains(type.rawValue) else { return true }
         guard mayReceiveRemoteFiles,
-              let message = RemoteFileProtocol.decode(type: type, payload: Data(data.dropFirst(WireProtocol.headerSize)), flags: 0) else { return false }
+              let message = RemoteFileProtocol.decode(type: type, payload: Data(data.dropFirst(WireProtocol.headerSize)), extended: remoteFeatures.extendedCredit) else { return false }
         return mayWriteRemoteFileMessage(message, startingWrite: startingWrite)
     }
 
     private func mayWriteRemoteFileMessage(_ message: RemoteFileProtocol.Message, startingWrite: Bool) -> Bool {
-        guard capabilities.allowsFileTransfer else { return false }
+        guard capabilities.allowsRemoteFiles else { return false }
         switch message {
         case .control(let operation, let request, _, let grant):
             if operation == .release { return true }
@@ -7323,7 +7507,7 @@ public class NetworkManager: ObservableObject {
     }
 
     private func beginRemoteFileIOOnQueue(grant: UUID) {
-        guard capabilities.allowsFileTransfer else { return }
+        guard capabilities.allowsRemoteFiles else { return }
         retireRemoteFileIOOnQueue()
         let generation = connectionGeneration
         let identity = remoteFileAccess?.identity
@@ -7339,7 +7523,7 @@ public class NetworkManager: ObservableObject {
                                           receivedLibrary: retainedFileLibrary,
                                           onLibraryReady: { [weak self] library in
             self?.networkQueue.async { [weak self] in self?.retainedFileLibrary = library }
-        }, remoteWindowSender: { window, completion in
+        }, extendedCredit: remoteFeatures.extendedCredit, remoteWindowSender: { window, completion in
             send(.window(grantId: grant, offerId: window.offer, fileIndex: window.file, consumedOffset: window.consumed,
                          maxOffset: window.limit, maxChunkIndexExclusive: window.chunks), completion)
         }) { packet, completion in
@@ -7355,8 +7539,8 @@ public class NetworkManager: ObservableObject {
     }
 
     private func receiveRemoteFileOnQueue(_ header: WireHeader, payload: Data) {
-        guard capabilities.allowsFileTransfer else { return }
-        guard mayReceiveRemoteFiles, let message = RemoteFileProtocol.decode(type: header.type, payload: payload, flags: header.flags) else {
+        guard capabilities.allowsRemoteFiles else { return }
+        guard mayReceiveRemoteFiles, let message = RemoteFileProtocol.decode(type: header.type, payload: payload, flags: header.flags, extended: remoteFeatures.extendedCredit) else {
             handleStreamError("Invalid remote file message."); return
         }
         switch message {
@@ -7379,13 +7563,22 @@ public class NetworkManager: ObservableObject {
                 guard remoteFileAccess?.takeIncomingOffer(grant: grant, offer: packet.id) == true else { return }
                 publishRemoteFileAccessOnQueue()
             }
-            if packet.kind == .cancel && manager.owns(packet) { controlChannelWriter.cancelBulk() }
+            let cancelling = packet.kind == .cancel && manager.owns(packet)
             let activity = remoteFileActivity
             postRemoteFileWork { manager.post(packet, activity: activity, completion: $0) }
+            if cancelling { discardTransferFrames(id: packet.id, generation: packet.generation, remote: true) }
         case let .window(grant, offer, file, consumed, limit, chunks):
             guard grant == remoteFileAccess?.grant, !remoteFileBackgrounded, let manager = remoteFileIO else { return }
             let window = DataTransferManager.FileWindow(offer: offer, file: file, consumed: consumed, limit: limit, chunks: chunks)
-            postRemoteFileWork { manager.postRemoteFileWindow(window, completion: $0) }
+            postRemoteFileWork { done in
+                manager.postRemoteFileWindow(window, protocolError: { [weak self, weak manager] in
+                    self?.networkQueue.async { [weak self, weak manager] in
+                        guard let self, let manager, self.remoteFileIO === manager,
+                              self.remoteFileAccess?.grant == grant else { return }
+                        self.handleStreamError("Invalid file transfer direction.")
+                    }
+                }, completion: done)
+            }
         case .control: handleStreamError("Unexpected remote file command.")
         }
     }
@@ -7417,9 +7610,14 @@ public class NetworkManager: ObservableObject {
                 guard generation == self.connectionGeneration, self.wireAuthenticatedGeneration == generation,
                       self.committedTransportGeneration == generation, let kind = WireMessageType(rawValue: packet.kind.rawValue),
                       let payload = try? TransferProtocol.encode(packet) else { completion(false); return }
-                self.sendWireMessage(type: kind, payload: payload, sequence: 0, bulk: true) { completion($0 == nil) }
+                if packet.kind == .chunk, self.dataTransfers?.owns(packet) != true { completion(false); return }
+                if packet.kind == .cancel {
+                    self.discardTransferFrames(id: packet.id, generation: packet.generation, remote: false)
+                }
+                self.sendWireMessage(type: kind, payload: payload, sequence: 0, bulk: packet.kind != .cancel) { completion($0 == nil) }
             }
         }
+        cancelledCast = nil
         dataTransfers = manager
         observeDataTransfer(manager, generation: generation, transport: activeTransportKind == .usb ? "USBC" : "WiFi", remote: false)
         refreshAutoAcceptPolicyOnQueue()
@@ -7434,6 +7632,7 @@ public class NetworkManager: ObservableObject {
             self.networkQueue.async {
                 guard let manager, (remote ? self.remoteFileIO : self.dataTransfers) === manager,
                       self.connectionGeneration == generation else { return }
+                if remote, !TransferPresentation.active(snapshot.phase) { self.remoteFilePacing.end() }
                 let event = "\(generation)|\(snapshot.phase.rawValue)|\(snapshot.published)|\(snapshot.count)|\(snapshot.outgoing)"
                 if self.receivedTransferEvent != event {
                     self.receivedTransferEvent = event; self.advanceReceivedRevisionOnQueue()
@@ -7487,16 +7686,21 @@ public class NetworkManager: ObservableObject {
         let sendGeneration = connectionGeneration
         let sendConnection = connection
         let sendTransport = activeTransportKind
+        let sendFailure: (NWError) -> Void = { [weak self] error in
+            self?.handleControlSendError(error, generation: sendGeneration, connection: sendConnection,
+                                         transport: sendTransport)
+        }
         let message = wirePacket(type: type, payload: payload, sequence: sequence, flags: flags)
         enqueueControlData(
             message,
             telemetry: coalesceFeedback && type == .videoFeedback && flags != CaptureTargetProtocol.recoveryFlag,
             movement: movement,
             bulk: bulk,
-            completion: { [weak self] error in
+            sendFailure: sendFailure,
+            completion: { error in
                 // Queued bulk cancellation is terminal for its transfer owner,
                 // not a transport send failure. Preserve the authenticated session.
-                if bulk || Self.isClipboardPacket(type.rawValue, flags: flags) || (100...103).contains(type.rawValue),
+                if bulk || type == .transferCancel || Self.isClipboardPacket(type.rawValue, flags: flags) || (100...103).contains(type.rawValue),
                    case .posix(.ECANCELED)? = error {
                     completion(error)
                     return
@@ -7505,12 +7709,7 @@ public class NetworkManager: ObservableObject {
                     completion(error)
                     return
                 }
-                if let error {
-                    self?.handleControlSendError(
-                        error, generation: sendGeneration,
-                        connection: sendConnection,
-                        transport: sendTransport)
-                }
+                if let error { sendFailure(error) }
                 completion(error)
             })
     }
@@ -7541,29 +7740,43 @@ public class NetworkManager: ObservableObject {
         telemetry: Bool = false,
         movement: Bool = false,
         bulk: Bool = false,
+        sendFailure: ((NWError) -> Void)? = nil,
         completion: @escaping (NWError?) -> Void = { _ in }
     ) {
         let generation = connectionGeneration
+        let file = data.count >= WireProtocol.headerSize && data.loadLittleEndian(UInt32.self, at: 0) == WireProtocol.magic &&
+            ((43...50).contains(data[5]) || (100...103).contains(data[5]))
+        let fileCancel = file && (data[5] == WireMessageType.transferCancel.rawValue ||
+            (data[5] == WireMessageType.remoteFilePacket.rawValue && data.count > WireProtocol.headerSize + 1 &&
+             data[WireProtocol.headerSize + 1] == TransferKind.cancel.rawValue))
         let controlRevision = Self.isControlOn(data) ? secureControlRevision : nil
         networkQueue.async { [weak self] in
-            guard let self, generation == self.connectionGeneration, self.adaptivePacketIsCurrent(data) else { return }
+            guard let self, generation == self.connectionGeneration, self.adaptivePacketIsCurrent(data) else {
+                if file { completion(.posix(.ECANCELED)) }
+                return
+            }
             if let controlRevision, controlRevision != self.secureControlRevision { completion(nil); return }
-            guard self.remoteFilePacketIsCurrent(data), self.remoteClipboardPacketIsCurrent(data) else {
+            guard self.castFilePacketIsCurrent(data), self.remoteFilePacketIsCurrent(data),
+                  self.remoteClipboardPacketIsCurrent(data) else {
                 completion(.posix(.ECANCELED)); return
             }
             if bulk {
                 let paced = data.count >= WireProtocol.headerSize && (100...103).contains(data[5])
                 let ready: (() -> Bool)? = paced ? { [weak self] in
                     guard let self, self.remoteFilePacketIsCurrent(data) else { return true }
-                    return self.remoteFilePacing.rate(now: ProcessInfo.processInfo.systemUptime,
-                                                     unsettled: self.remoteFileMediaBlocked) > 0
+                    return self.remoteFileRate(now: self.connectionControlNow()) > 0 && self.remoteFileResume == nil
                 } : nil
-                if !self.controlChannelWriter.enqueueBulk(data, ready: ready, completion: completion) { completion(.posix(.ENOBUFS)) }
+                if !self.controlChannelWriter.enqueueBulk(data, ready: ready, settleFile: file,
+                                                           sendFailure: sendFailure, completion: completion) {
+                    completion(.posix(.ENOBUFS))
+                }
             } else if telemetry {
                 self.controlChannelWriter.enqueueTelemetry(data, completion: completion)
             } else if movement {
                 self.controlChannelWriter.enqueueMovement(data, completion: completion)
-            } else if !self.controlChannelWriter.enqueue(data, completion: completion) {
+            } else if !self.controlChannelWriter.enqueue(data, settleFile: file, fileCancel: fileCancel,
+                                                          sendFailure: sendFailure, completion: completion) {
+                if file { completion(.posix(.ECANCELED)) }
                 if data.count >= WireProtocol.headerSize, Self.isClipboardPacket(data[5], flags: Self.wireFlags(data)) {
                     completion(.posix(.ECANCELED))
                     return
@@ -7909,7 +8122,7 @@ public class NetworkManager: ObservableObject {
                 }
                 if let manager = dataTransfers {
                     refreshAutoAcceptPolicyOnQueue()
-                    if kind == .cancel && manager.owns(packet) { controlChannelWriter.cancelBulk() }
+                    let cancelling = kind == .cancel && manager.owns(packet)
                     transferReceivePending += 1
                     let post: (TransferPacket, @escaping () -> Void) -> Bool
                     #if targetEnvironment(simulator)
@@ -7925,6 +8138,7 @@ public class NetworkManager: ObservableObject {
                             if self.transferReceiveHasCapacity { self.receiveWireChunk(generation:generation) }
                         }
                     }) { transferReceivePending -= 1 }
+                    if cancelling { discardTransferFrames(id: packet.id, generation: packet.generation, remote: false) }
                 }
             }
             catch { dataTransfers?.cancel(failed: true) }
@@ -8326,7 +8540,9 @@ public class NetworkManager: ObservableObject {
                     remoteUdpRequested = remoteUDPPreferred(hostID: id)
                 }
                 if let request = remoteFeatures.pong(flags: header.flags, now: connectionControlNow(),
-                                                     requestRemoteFiles: capabilities.allowsFileTransfer, requestSecureDesktop: remoteSecureDesktopEnabled,
+                                                     requestRemoteFiles: capabilities.allowsRemoteFiles && targetOnQueue == nil &&
+                                                         (capabilities.family == .pad || pairedControlGeneration == generation),
+                                                     requestSecureDesktop: remoteSecureDesktopEnabled,
                                                      requestRemoteAudio: audioPreferred,
                                                      requestWake: pairedControlGeneration == generation,
                                                      requestClipboard: clipboardProbe && wantsRemoteClipboard,
@@ -8356,6 +8572,12 @@ public class NetworkManager: ObservableObject {
                 let rttMs = max(
                     0,
                     (ProcessInfo.processInfo.systemUptime - pending.sentAt) * 1_000.0)
+                if mayReceiveRemoteFiles {
+                    let now = connectionControlNow()
+                    if remoteFilePacing.active { _ = remoteFileRate(now: now) }
+                    remoteFilePacing.pong(now: now, milliseconds: rttMs)
+                    remoteFileIO?.updateRemoteRate(remoteFilePacing)
+                }
                 transportTelemetry.recordRtt(durationMs: rttMs)
                 qualityRttSeconds = rttMs / 1000
                 qualityWindow.recordRtt(us: AdaptiveMediaWindow.us(rttMs / 1000), now: CACurrentMediaTime())
@@ -10341,17 +10563,22 @@ public class NetworkManager: ObservableObject {
     }
 
     var hasReservedRemoteFileWriteForTesting: Bool {
-        networkQueue.sync { remoteFilePacing.nextWrite > 0 }
+        networkQueue.sync { remoteFilePacing.reserved }
     }
 
     func setRemoteFilePacingForTesting(healthy: Bool) {
         networkQueue.sync {
             remoteFilePacing = RemoteFileMediaPacing()
             if healthy {
-                let now = ProcessInfo.processInfo.systemUptime
+                let now = connectionControlNow()
                 remoteFilePacing.feedback(now: now - 1.25, presented: 0, queueAge: 0, drops: 0)
+                remoteFilePacing.begin(now: now, extended: remoteFeatures.extendedCredit)
+                remoteFilePacing.pong(now: now, milliseconds: 20)
                 remoteFilePacing.received(bytes: 1_000_000)
                 remoteFilePacing.feedback(now: now, presented: 1, queueAge: 0, drops: 0)
+                checkRemoteFileDeadline(now: now)
+            } else {
+                remoteFileResume = UUID()
             }
             controlChannelWriter.drain()
         }
@@ -10476,8 +10703,11 @@ public class NetworkManager: ObservableObject {
                 payloadLength: payload.count, sequence: 0), payload: payload, firstByteAt: 0), generation: connectionGeneration)
         }
     }
-    func backgroundRemoteFilesForTesting() {
-        networkQueue.sync { backgroundRemoteFilesOnQueue() }
+    var remoteFileTimerTickForTesting: (() -> Void)?
+    var remoteFileManagerForTesting: DataTransferManager? { networkQueue.sync { remoteFileIO } }
+
+    func sendRemoteFileForTesting(_ message: RemoteFileProtocol.Message, completion: @escaping (Bool) -> Void) {
+        networkQueue.sync { sendRemoteFileMessage(message, completion: completion) }
     }
     func beginMirrorControlForTesting(generation:UInt64, monitorSelection:Bool=false, terminal:Bool=false) {
         mirrorControl.beginSession(generation)
@@ -10604,6 +10834,10 @@ public class NetworkManager: ObservableObject {
     func sendDesiredSettingsForTesting() -> DesiredSettingsSendResult {
         networkQueue.sync { sendDesiredSettingsIfPossible(reason: "test_explicit_change") }
     }
+    func queueBulkForTesting(_ frame: Data, completion: @escaping (NWError?) -> Void) -> Bool {
+        networkQueue.sync { controlChannelWriter.enqueueBulk(frame, completion: completion) }
+    }
+
     func enqueueTransferWireForTesting(bulk: Bool, completion: @escaping (NWError?) -> Void) {
         networkQueue.async {
             self.sendWireMessage(type: bulk ? .transferEnd : .ping, payload: Data(count: bulk ? 25 : 16), sequence: 0, bulk: bulk, completion: completion)
@@ -12424,8 +12658,14 @@ public class NetworkManager: ObservableObject {
         }
     }
 
-    func setConnectionIdentityForTesting(verified: Bool) {
-        networkQueue.sync { pairedControlGeneration = verified ? connectionGeneration : nil }
+    func setConnectionIdentityForTesting(verified: Bool, hostID: Data? = nil) {
+        networkQueue.sync {
+            pairedControlGeneration = verified ? connectionGeneration : nil
+            if let hostID {
+                trustedCredential = TrustedHostCredential(fingerprint: "", hostID: hostID, deviceID: Data(),
+                                                          secret: Data(), sessionID: Data())
+            }
+        }
     }
     private var castingFixturePort: NWEndpoint.Port?
     func seedRouteEndpointForTesting(host: NWEndpoint.Host = .ipv4(.loopback), port: NWEndpoint.Port = 27015) {
@@ -13801,7 +14041,7 @@ struct RemoteSessionInputConfiguration: Equatable {
 
     func suspend(reason: UInt8, preserveMonitorContext: Bool = false) {
         if reason == 1 || reason == 2 {
-            boundNetwork?.endRemoteFileControl(generation: generation)
+            boundNetwork?.endRemoteFileControl(generation: generation, background: reason == 2)
         }
         guard enabled || monitorSelectionEnabled, usesScanKeyboard || usesEnhancedPointer else { return }
         defer { publishMonitorControl() }

@@ -9,6 +9,7 @@ struct ClientDeviceCapabilities: Equatable {
     var allowsCasting: Bool { family == .pad }
     var allowsUSB: Bool { family == .pad }
     var allowsSecondPC: Bool { family == .pad }
+    var allowsRemoteFiles: Bool { allowsRemoteControl }
     var allowsFileTransfer: Bool { family == .pad }
     var allowsPencil: Bool { family == .pad }
     var allowsRemoteControl: Bool { family == .pad || family == .phone }

@@ -29,6 +29,7 @@ final class RemoteHostDirectoryTests: XCTestCase {
         for (idiom, family, flags) in rows {
             let caps = ClientDeviceCapabilities.resolve(idiom)
             XCTAssertEqual(caps.family, family)
+            XCTAssertEqual(caps.allowsRemoteFiles, family != .unknown)
             XCTAssertEqual([caps.allowsCasting, caps.allowsUSB, caps.allowsSecondPC,
                             caps.allowsFileTransfer, caps.allowsPencil, caps.allowsRemoteControl], flags)
         }

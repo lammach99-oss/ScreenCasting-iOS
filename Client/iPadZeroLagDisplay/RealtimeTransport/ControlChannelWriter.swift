@@ -17,6 +17,7 @@ final class ControlChannelWriter {
 
     private enum Priority {
         case reliable
+        case fileCancel
         case telemetry
         case movement
         case bulk
@@ -32,7 +33,9 @@ final class ControlChannelWriter {
         let diagnostic: DiagnosticContext?
         let ready: (() -> Bool)?
         var notifyDiscard = false
-        let completion: (NWError?) -> Void
+        var settleFile = false
+        var sendFailure: ((NWError) -> Void)? = nil
+        var completion: ((NWError?) -> Void)?
     }
 
     private static let reliableCapacity = 64
@@ -51,11 +54,13 @@ final class ControlChannelWriter {
 
     func begin(generation: UInt64) {
         dispatchPrecondition(condition: .onQueue(queue))
-        let discarded = self.generation == generation ? pending.filter { $0.notifyDiscard } : []
+        let discarded = pending.filter { $0.settleFile || (self.generation == generation && $0.notifyDiscard) }
+        let active = self.generation == generation ? nil : detachActiveFile()
         self.generation = generation
         pending.removeAll(keepingCapacity: true)
+        active?.completion?(.posix(.ECANCELED))
         // Only opted-in controls need to retry on a same-connection reset.
-        for item in discarded { item.completion(.posix(.ECANCELED)) }
+        for item in discarded { item.completion?(.posix(.ECANCELED)) }
         if !sending { drain() }
     }
 
@@ -71,19 +76,24 @@ final class ControlChannelWriter {
         _ data: Data,
         diagnostic: DiagnosticContext? = nil,
         notifyDiscard: Bool = false,
+        settleFile: Bool = false,
+        fileCancel: Bool = false,
+        sendFailure: ((NWError) -> Void)? = nil,
         completion: @escaping (NWError?) -> Void = { _ in }
     ) -> Bool {
         dispatchPrecondition(condition: .onQueue(queue))
-        guard canEnqueueReliable else {
-            return false
-        }
+        // The single transfer owner can always stop without consuming an input slot.
+        let reserve = fileCancel && !pending.contains { $0.priority == .fileCancel }
+        guard reserve || canEnqueueReliable else { return false }
         pending.append(Pending(
             data: data,
-            priority: .reliable,
+            priority: reserve ? .fileCancel : .reliable,
             generation: generation,
             diagnostic: diagnostic,
             ready: nil,
             notifyDiscard: notifyDiscard,
+            settleFile: settleFile,
+            sendFailure: sendFailure,
             completion: completion))
         drain()
         return true
@@ -91,12 +101,14 @@ final class ControlChannelWriter {
 
     /// A readiness predicate places the frame on the independently bounded paced lane.
     @discardableResult
-    func enqueueBulk(_ data: Data, ready: (() -> Bool)? = nil, completion: @escaping (NWError?) -> Void) -> Bool {
+    func enqueueBulk(_ data: Data, ready: (() -> Bool)? = nil, settleFile: Bool = false,
+                     sendFailure: ((NWError) -> Void)? = nil, completion: @escaping (NWError?) -> Void) -> Bool {
         dispatchPrecondition(condition: .onQueue(queue))
         let priority: Priority = ready == nil ? .bulk : .pacedBulk
         let count = pending.filter { $0.priority == priority }.count + (inFlight?.priority == priority ? 1 : 0)
         guard count < 2 else { return false }
-        pending.append(Pending(data: data, priority: priority, generation: generation, diagnostic: nil, ready: ready, completion: completion))
+        pending.append(Pending(data: data, priority: priority, generation: generation, diagnostic: nil, ready: ready,
+                               settleFile: settleFile, sendFailure: sendFailure, completion: completion))
         drain()
         return true
     }
@@ -162,24 +174,40 @@ final class ControlChannelWriter {
         sender(next.data, next.diagnostic) { [weak self] error in
             guard let self else { return }
             self.queue.async {
-                guard self.sending, self.activeSendID == sendID else { return }
+                guard self.sending, self.activeSendID == sendID, let item = self.inFlight else { return }
                 self.sending = false
                 self.inFlight = nil
-                if next.generation == self.generation {
-                    next.completion(error)
+                if item.completion == nil {
+                    if let error { item.sendFailure?(error) }
+                } else if item.generation == self.generation {
+                    item.completion?(error)
                 }
                 self.drain()
             }
         }
     }
 
+    // Keep the socket serialized even when the file owner has already retired.
+    private func detachActiveFile() -> Pending? {
+        guard let item = inFlight, item.settleFile, item.completion != nil else { return nil }
+        inFlight?.completion = nil
+        return item
+    }
+
     /// Drop unsent input at a local eligibility boundary, retaining terminal events
     /// and the active write. Settle discarded work successfully: suspension is not a socket fault.
     func discardPending(where predicate: (Data) -> Bool, error: NWError? = nil) {
         dispatchPrecondition(condition: .onQueue(queue))
+        let active: Pending?
+        if error != nil, let item = inFlight, item.settleFile, predicate(item.data) {
+            active = detachActiveFile()
+        } else {
+            active = nil
+        }
         let removed = pending.filter { predicate($0.data) }
         pending.removeAll { predicate($0.data) }
-        for item in removed { item.completion(error) }
+        active?.completion?(error)
+        for item in removed { item.completion?(error) }
     }
 
     /// Retires queued transfer frames without disturbing reliable input or the active write.
@@ -188,24 +216,31 @@ final class ControlChannelWriter {
         let removed = pending.filter { $0.priority.isBulk }
         pending.removeAll { $0.priority.isBulk }
         // Settle ownership after queue mutation so callbacks may safely enqueue.
-        for item in removed { item.completion(.posix(.ECANCELED)) }
+        for item in removed { item.completion?(.posix(.ECANCELED)) }
     }
 
     /// Keeps an in-flight send serialized, but drops all stale queued work.
-    func cancel() {
+    func cancel() { cancel(abandon: false) }
+
+    private func cancel(abandon: Bool) {
         dispatchPrecondition(condition: .onQueue(queue))
         generation &+= 1
+        let discarded = pending.filter { $0.settleFile }
         pending.removeAll(keepingCapacity: true)
+        let active = detachActiveFile()
+        if abandon {
+            activeSendID &+= 1
+            sending = false
+            inFlight = nil
+        }
+        active?.completion?(.posix(.ECANCELED))
+        for item in discarded { item.completion?(.posix(.ECANCELED)) }
     }
 
     /// Use only after retiring the underlying connection. Ordinary cancel()
     /// retains serialization when the same socket may still be in use.
     func abandonConnection() {
-        dispatchPrecondition(condition: .onQueue(queue))
-        cancel()
-        activeSendID &+= 1
-        sending = false
-        inFlight = nil
+        cancel(abandon: true)
     }
 
     private var reliableCount: Int {

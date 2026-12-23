@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 @MainActor struct TransferCenterSheet: View {
     @ObservedObject var networkManager: NetworkManager
+    var receivedOnly = false
     @Environment(\.dismiss) private var dismiss
     @State private var importing = false
     @State private var importScope: NetworkManager.TransferActionScope?
@@ -14,13 +15,13 @@ import UniformTypeIdentifiers
     @State private var visible = false
     @State private var clearDialogPresented = false
     @State private var clearApprovedID: UUID?
-    private struct ExportFile: Identifiable { let id: UUID; let url: URL }
+    private struct ExportFile: Identifiable { let id: UUID; let url: URL; let share: Bool }
     private var retained: NetworkManager.ReceivedFilesViewState { networkManager.receivedFilesViewState }
     private func finishExport() {
         if let token = exportLease { networkManager.releaseReceivedFileExport(token) }
         exportLease = nil; exportSheetActive = false; exportRequest = nil
     }
-    private func startExport(_ url: URL) {
+    private func startExport(_ url: URL, share: Bool = false) {
         guard exportRequest == nil, exportLease == nil else { return }
         let request = UUID(); exportRequest = request
         networkManager.requestReceivedFileExport(url) { token in
@@ -29,7 +30,7 @@ import UniformTypeIdentifiers
             }
             exportRequest = nil
             guard let token else { localError = "This file is unavailable while another operation is active."; return }
-            exportLease = token; exportFile = ExportFile(id: token, url: url)
+            exportLease = token; exportFile = ExportFile(id: token, url: url, share: share)
         }
     }
     private let background = Color(uiColor: SessionInk.canvas)
@@ -39,13 +40,23 @@ import UniformTypeIdentifiers
 
     var body: some View {
         NavigationStack {
-            TransferSections(owner: self)
+            Group {
+                if receivedOnly {
+                    ScrollView {
+                        if let localError { Text(localError) }
+                        received.padding(12)
+                    }
+                } else {
+                    TransferSections(owner: self)
+                }
+            }
+            .lineLimit(nil)
             .background(background)
-            .navigationTitle("File Transfer")
+            .navigationTitle(receivedOnly ? "Received Files" : "File Transfer")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button { dismiss() } label: { Image(systemName: "xmark") }.accessibilityLabel("Close File Transfer")
+                    Button { dismiss() } label: { Image(systemName: "xmark") }.accessibilityLabel(receivedOnly ? "Close Received Files" : "Close File Transfer")
                         .frame(minWidth: 44, minHeight: 44)
                 }
             }
@@ -65,16 +76,21 @@ import UniformTypeIdentifiers
         .onAppear { visible = true; networkManager.refreshReceivedFiles() }
         .onDisappear {
             visible = false; exportRequest = nil
-            if let prompt = networkManager.receivedClearPrompt { networkManager.cancelClearReceivedFiles(id: prompt.id) }
+            if !receivedOnly, let prompt = networkManager.receivedClearPrompt { networkManager.cancelClearReceivedFiles(id: prompt.id) }
             // A built picker owns its lease through UIKit completion/dismantle, even if this view disappears.
             if !exportSheetActive { finishExport() }
         }
         .sheet(item: $exportFile, onDismiss: { finishExport() }) { item in
-            TransferExporter(url: item.url) {
-                networkManager.releaseReceivedFileExport(item.id)
+            Group {
+                if item.share {
+                    TransferShare(url: item.url) { networkManager.releaseReceivedFileExport(item.id) }
+                } else {
+                    TransferExporter(url: item.url) { networkManager.releaseReceivedFileExport(item.id) }
+                }
             }.onAppear { exportSheetActive = true }
         }
         .onChange(of: networkManager.receivedClearPrompt?.id) { _, newID in
+            guard !receivedOnly else { return }
             clearApprovedID = nil; clearDialogPresented = newID != nil
         }
         .confirmationDialog("Delete files stored in ScreenCasting?", isPresented: $clearDialogPresented, titleVisibility: .visible) {
@@ -103,12 +119,25 @@ import UniformTypeIdentifiers
             .disabled(!canStart)
     }
     private var canStart: Bool {
-        networkManager.isConnected && !TransferPresentation.active(state.phase) &&
+        networkManager.isConnected && (networkManager.isRemoteControlSession || networkManager.capabilities.allowsCasting) &&
+            !TransferPresentation.active(state.phase) &&
             (!networkManager.isRemoteControlSession || (networkManager.remoteFileCanStart && !networkManager.remoteFileWaiting))
     }
     private var remoteActions: some View {
         VStack(alignment: .leading) {
             let scope = networkManager.transferActionScope
+            if let stopped = networkManager.interruptedRemoteFiles {
+                Text("Transfer interrupted").font(.headline)
+                Text(stopped.outgoing ? "Files confirmed by PC · \(stopped.published)" : "Files received · \(stopped.published)")
+                Button("Choose files again") {
+                    if stopped.outgoing {
+                        importScope = scope
+                        importing = true
+                    } else {
+                        networkManager.requestRemoteFiles(scope: scope)
+                    }
+                }.buttonStyle(.bordered).disabled(!canStart).frame(minHeight: 44)
+            }
             Button { networkManager.requestRemoteFiles(scope: scope) } label: {
                 Label("Request files", systemImage: "arrow.down.doc").frame(minHeight: 44)
             }
@@ -120,7 +149,7 @@ import UniformTypeIdentifiers
             } else if !networkManager.remoteFileCanStart {
                 Text("Turn on Control on the PC to transfer files.").font(.footnote).foregroundStyle(.secondary)
             } else {
-                Text("The person at the PC approves access and chooses files to send.").font(.footnote).foregroundStyle(.secondary)
+                Text("The PC may ask for approval.").font(.footnote).foregroundStyle(.secondary)
             }
         }
     }
@@ -155,11 +184,11 @@ import UniformTypeIdentifiers
                         Label(owner.networkManager.isConnected ? "Connected to PC · \(owner.state.transport)" : "PC disconnected", systemImage: owner.networkManager.isConnected ? "checkmark.circle.fill" : "wifi.slash")
                             .foregroundStyle(Color(uiColor: owner.networkManager.isConnected ? SessionInk.positive : SessionInk.secondary))
                         ViewThatFits(in: .horizontal) {
-                            HStack { owner.sendButton; owner.receivedButton { reader.scrollTo("received", anchor: .top) } }
+                            HStack { owner.sendButton; owner.receivedButton { reader.scrollTo("received", anchor: .top) } }.fixedSize(horizontal: true, vertical: false)
                             VStack(alignment: .leading) { owner.sendButton; owner.receivedButton { reader.scrollTo("received", anchor: .top) } }
                         }
                         if owner.networkManager.isRemoteControlSession { owner.remoteActions }
-                        else { CastingConsent(owner: owner) }
+                        else if owner.networkManager.capabilities.allowsCasting { CastingConsent(owner: owner) }
                         if !owner.networkManager.isConnected {
                             Text("Connect to your PC before sending or accepting files. Saved files remain available.").foregroundStyle(.secondary)
                         }
@@ -170,7 +199,7 @@ import UniformTypeIdentifiers
                             Text(TransferPresentation.failure(owner.state)).foregroundStyle(Color(uiColor: SessionInk.warning))
                         }
                         owner.received.id("received")
-                    }.padding(24).frame(maxWidth: 700, alignment: .leading).frame(maxWidth: .infinity)
+                    }.padding(owner.networkManager.capabilities.family == .phone ? 12 : 24).frame(maxWidth: 700, alignment: .leading).frame(maxWidth: .infinity)
                 }
             }
         }
@@ -196,11 +225,18 @@ import UniformTypeIdentifiers
         var body: some View {
             VStack(alignment: .leading, spacing: 14) {
                 Label("Incoming from PC", systemImage: "arrow.down.doc").font(.headline)
-                Text(owner.state.name).font(.title3).fixedSize(horizontal: false, vertical: true)
-                Text("\(owner.state.count) files · \(TransferPresentation.size(owner.state.total))").foregroundStyle(.secondary)
-                Text("Received files stay in ScreenCasting until saved to Files.").font(.subheadline).foregroundStyle(.secondary)
+                let manifest = owner.state.manifest
+                ForEach(manifest.indices, id: \.self) { index in
+                    let file = manifest[index]
+                    VStack(alignment: .leading) {
+                        Text(verbatim: TransferPresentation.fileName(file.name)).fixedSize(horizontal: false, vertical: true)
+                        Text(TransferPresentation.size(file.length)).font(.subheadline).foregroundStyle(.secondary)
+                    }
+                }
+                Text("Total · \(TransferPresentation.size(owner.state.total))").font(.headline)
+                Text("Files are saved in this app.").font(.subheadline).foregroundStyle(.secondary)
                 ViewThatFits(in: .horizontal) {
-                    HStack { owner.consentButtons }
+                    HStack { owner.consentButtons }.fixedSize(horizontal: true, vertical: false)
                     VStack(alignment: .leading) { owner.consentButtons }
                 }
             }.padding(18).background(Color(uiColor: SessionInk.raised), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -212,7 +248,7 @@ import UniformTypeIdentifiers
         var body: some View {
             VStack(alignment: .leading, spacing: 12) {
                 Label(owner.state.outgoing ? "Sending to PC" : "Receiving from PC", systemImage: owner.state.outgoing ? "arrow.up.doc" : "arrow.down.doc").font(.headline)
-                Text(owner.state.name).font(.title3).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: TransferPresentation.fileName(owner.state.name)).font(.title3).fixedSize(horizontal: false, vertical: true)
                 Text("\(min(owner.state.index+1,owner.state.count)) of \(owner.state.count) files · \(TransferPresentation.size(owner.state.total))").foregroundStyle(.secondary)
                 Text(owner.state.phase.rawValue).font(.headline)
                 if let rejection = TransferPresentation.rejection(owner.state) {
@@ -245,35 +281,45 @@ import UniformTypeIdentifiers
         var body: some View {
             VStack(alignment: .leading, spacing: 14) {
                 Label("Received Files", systemImage: "tray.full").font(.headline)
-                if let message = owner.networkManager.receivedClearMessage {
+                if !owner.receivedOnly, let message = owner.networkManager.receivedClearMessage {
                     Text(message).foregroundStyle(.secondary).accessibilityLabel(message)
                 }
                 if !owner.retained.loaded {
                     Text(owner.retained.storageWarning ?? "Loading saved files…").foregroundStyle(.secondary)
                     Button("Refresh Received Files") { owner.networkManager.refreshReceivedFiles() }.frame(minHeight: 44)
                 } else {
-                    Text("\(owner.retained.retainedCount) of 256 files · \(TransferPresentation.size(owner.retained.retainedBytes)) of 8 GB retained")
-                    if owner.retained.busy { Text("Cannot clear while a transfer or Save to Files is active.").foregroundStyle(.secondary) }
-                    Button(role: .destructive) { owner.networkManager.requestClearReceivedFiles() } label: {
-                        Label("Clear Received Files", systemImage: "trash").frame(minHeight: 44)
-                    }.disabled(owner.retained.retainedCount == 0 || owner.retained.busy || !owner.retained.loaded)
-                        .accessibilityLabel("Clear received files stored in ScreenCasting")
+                    Text("\(owner.retained.retainedCount) of 256 files · \(TransferPresentation.size(owner.retained.retainedBytes)) retained")
+                    if owner.retained.busy { Text("Wait for the current file action to finish.").foregroundStyle(.secondary) }
+                    if !owner.receivedOnly {
+                        Button(role: .destructive) { owner.networkManager.requestClearReceivedFiles() } label: {
+                            Label("Clear Received Files", systemImage: "trash").frame(minHeight: 44)
+                        }.disabled(owner.retained.retainedCount == 0 || owner.retained.busy || !owner.retained.loaded)
+                            .accessibilityLabel("Clear received files stored in this app")
+                    }
                     ForEach(owner.retained.files, id: \.self) { url in
                         VStack(alignment: .leading, spacing: 6) {
-                            Text(url.lastPathComponent).fixedSize(horizontal: false, vertical: true)
+                            Text(verbatim: TransferPresentation.fileName(url.lastPathComponent)).fixedSize(horizontal: false, vertical: true)
                             Text(TransferPresentation.size(owner.retained.fileBytes[url] ?? 0)).font(.subheadline).foregroundStyle(.secondary)
                             Text(owner.retained.eligibleNames.contains(url.lastPathComponent) ? "Verified received copy" : "Older/unclassified received file")
                                 .font(.caption).foregroundStyle(.secondary)
-                            Button { owner.startExport(url) } label: {
-                                Label("Save to Files", systemImage: "square.and.arrow.up").frame(minHeight: 44)
+                            if !owner.receivedOnly {
+                                Button { owner.startExport(url) } label: {
+                                    Label("Save to Files", systemImage: "square.and.arrow.up").frame(minHeight: 44)
+                                }.disabled(owner.retained.busy || owner.exportRequest != nil || owner.exportLease != nil)
+                                    .accessibilityLabel("Save \(TransferPresentation.fileName(url.lastPathComponent)) to Files")
+                            }
+                            Button { owner.startExport(url, share: true) } label: {
+                                Label("Share", systemImage: "square.and.arrow.up").frame(minHeight: 44)
                             }.disabled(owner.retained.busy || owner.exportRequest != nil || owner.exportLease != nil)
-                                .accessibilityLabel("Save \(url.lastPathComponent) to Files")
+                                .accessibilityLabel("Share \(TransferPresentation.fileName(url.lastPathComponent))")
                             Divider()
                         }
                     }
                 }
-                Text("Saving to Files creates a separate copy. Clear removes files stored in ScreenCasting; exported copies stay untouched.")
-                    .font(.footnote).foregroundStyle(.secondary)
+                if !owner.receivedOnly {
+                    Text("Saving to Files creates a separate copy. Clearing received files keeps exported copies.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
             }
         }
     }

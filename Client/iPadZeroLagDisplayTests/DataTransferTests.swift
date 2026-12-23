@@ -1,3 +1,4 @@
+import Combine
 import CryptoKit
 import Network
 import XCTest
@@ -16,7 +17,8 @@ final class DataTransferTests: XCTestCase {
                 packets += count > 0 ? 1 : -1; bytes += count
             }
             let held = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
-            audio.audioQueueForTesting.async { held.signal(); release.wait() }
+            defer { release.signal() }
+            audio.audioQueueForTesting.async { held.signal(); XCTAssertEqual(release.wait(timeout: .now() + 10), .success) }
             XCTAssertEqual(held.wait(timeout: .now() + 1), .success)
             for index in 0..<100 {
                 let data = Data(repeating: 0, count: size)
@@ -509,6 +511,46 @@ final class DataTransferTests: XCTestCase {
         end.fileIndex = index; end.offset = UInt64(bytes.count); end.bytes = digest ?? Data(SHA256.hash(data: bytes))
         try await ux03Post(end, to: receiver.manager)
     }
+
+    #if targetEnvironment(simulator)
+    func testIncomingConsentIncludesEveryFileOnlyWhilePending() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let receiver = UX03Receiver(root: root, library: try ReceivedFileLibrary(directory: root))
+        let files = [TransferFile(name: "first", length: 0), TransferFile(name: "second", length: 3141)]
+        try await ux03Post(.init(kind: .offer, generation: 7, id: UUID(), files: files), to: receiver.manager)
+        XCTAssertEqual(receiver.snapshot.manifest, files)
+        XCTAssertEqual(receiver.snapshot.total, 3141)
+        XCTAssertTrue(receiver.packets.isEmpty)
+        receiver.manager.decide(true, consent: try XCTUnwrap(receiver.snapshot.consent))
+        await ux03Barrier(receiver.manager)
+        XCTAssertTrue(receiver.snapshot.manifest.isEmpty)
+        receiver.manager.retire()
+        await ux03Barrier(receiver.manager)
+    }
+
+    func testVerificationKeepsStagedBytesWithoutCountingThemTwice() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let receiver = UX03Receiver(root: root, library: try ReceivedFileLibrary(directory: root))
+        let id = UUID()
+        let files = [TransferFile(name: "first", length: 2), TransferFile(name: "second", length: 3)]
+        try await ux03Offer(files, id: id, receiver: receiver)
+        var checks: [UInt64] = []
+        let observe = receiver.manager.changed
+        receiver.manager.changed = { value in
+            if value.phase == .verifying { checks.append(value.bytes) }
+            observe?(value)
+        }
+        try await ux03File(Data([1, 2]), index: 0, id: id, receiver: receiver)
+        try await ux03File(Data([3, 4, 5]), index: 1, id: id, receiver: receiver)
+        XCTAssertEqual(checks, [2, 5])
+        XCTAssertEqual(receiver.snapshot.bytes, 5)
+        receiver.manager.retire()
+        await ux03Barrier(receiver.manager)
+    }
+
+    #endif
 
     func testUX03FileAckOccursOnlyAfterReceiptIsDurablyReadable() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -1122,6 +1164,32 @@ final class DataTransferTests: XCTestCase {
         }
         await fulfillment(of:[done],timeout:2)
     }
+    func testMaximumNameCollisionKeepsWholeCharactersAndOriginalBytes() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cluster = "q\u{301}"
+        let names = [String(repeating: "a", count: 251) + ".bin",
+                     String(repeating: cluster, count: 83) + "xy.bin",
+                     "b." + String(repeating: "z", count: 253)]
+        for name in names {
+            XCTAssertEqual(name.utf8.count, 255)
+            func save(_ byte: UInt8) throws -> URL {
+                let store = try TransferStore(directory: root, metadata: .init(name: name, length: 1), id: UUID())
+                let data = Data([byte])
+                try store.append(chunk: 0, offset: 0, bytes: data)
+                return try store.publish(length: 1, digest: Data(SHA256.hash(data: data)))
+            }
+            let first = try save(1), second = try save(2)
+            XCTAssertEqual(try Data(contentsOf: first), Data([1]))
+            XCTAssertEqual(try Data(contentsOf: second), Data([2]))
+            XCTAssertLessThanOrEqual(second.lastPathComponent.utf8.count, 255)
+            XCTAssertTrue(second.lastPathComponent.contains(" (1)"))
+            if name.hasPrefix(cluster) {
+                XCTAssertEqual(second.lastPathComponent, String(repeating: cluster, count: 82) + " (1).bin")
+            }
+        }
+    }
+
     func testStoreBoundarySizesCollisionAndInvalidOffsets() throws {
         let root=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer{try? FileManager.default.removeItem(at:root)}
@@ -1227,6 +1295,77 @@ final class DataTransferTests: XCTestCase {
         await fulfillment(of: [done], timeout: 3)
     }
 
+    func testFileSettlementCanSynchronouslyEnqueueReplacementWork() {
+        for operation in ["begin", "discard", "cancel", "abandon"] {
+            let queue = DispatchQueue(label: "transfer-test")
+            var callbacks: [(NWError?) -> Void] = []
+            var sent: [UInt8] = [], settled: [Int] = []
+            let writer = ControlChannelWriter(queue: queue) { data, _, done in
+                sent.append(data[0])
+                callbacks.append(done)
+            }
+            queue.sync {
+                writer.begin(generation: 1)
+                XCTAssertTrue(writer.enqueueBulk(Data([1]), settleFile: true) { error in
+                    XCTAssertNotNil(error)
+                    settled.append(1)
+                    XCTAssertTrue(writer.enqueueBulk(Data([3]), settleFile: true) { error in
+                        XCTAssertNil(error)
+                        settled.append(3)
+                    })
+                })
+                XCTAssertTrue(writer.enqueue(Data([2]), settleFile: true) { error in
+                    XCTAssertNotNil(error)
+                    settled.append(2)
+                })
+                switch operation {
+                case "begin": writer.begin(generation: 2)
+                case "discard": writer.discardPending(where: { _ in true }, error: .posix(.ECANCELED))
+                case "cancel": writer.cancel()
+                default: writer.abandonConnection()
+                }
+                XCTAssertEqual(settled.sorted(), [1, 2])
+                XCTAssertEqual(sent, operation == "abandon" ? [1, 3] : [1])
+                callbacks[0](.posix(.ECONNRESET))
+                callbacks[0](nil)
+            }
+            queue.sync {
+                XCTAssertEqual(sent, [1, 3])
+                XCTAssertEqual(settled.sorted(), [1, 2])
+                if callbacks.count == 2 { callbacks[1](nil) }
+            }
+            queue.sync {
+                XCTAssertEqual(settled.sorted(), [1, 2, 3])
+                XCTAssertTrue(writer.isIdle)
+            }
+        }
+    }
+
+    func testFileWriteCompletionsSurviveGenerationReplacementAndLateSocketCompletion() throws {
+        let queue = DispatchQueue(label: "transfer-test")
+        var release: ((NWError?) -> Void)?
+        let writer = ControlChannelWriter(queue: queue) { _, _, done in release = done }
+        var results: [Int] = []
+        queue.sync {
+            writer.begin(generation: 1)
+            XCTAssertTrue(writer.enqueueBulk(Data([1]), settleFile: true) { error in
+                XCTAssertNotNil(error)
+                results.append(1)
+            })
+            XCTAssertTrue(writer.enqueue(Data([2]), settleFile: true) { error in
+                XCTAssertNotNil(error)
+                results.append(2)
+            })
+            writer.begin(generation: 2)
+            XCTAssertEqual(results.sorted(), [1, 2])
+        }
+        try XCTUnwrap(release)(nil)
+        queue.sync {
+            XCTAssertEqual(results.sorted(), [1, 2])
+            XCTAssertTrue(writer.isIdle)
+        }
+    }
+
     func testCancelBulkPreservesActiveAndRejectsStaleGenerationCallback() async {
         let q = DispatchQueue(label: "F01.generation")
         let done = expectation(description: "replacement control")
@@ -1305,7 +1444,7 @@ final class DataTransferTests: XCTestCase {
             }
         }
         manager.diagnostic = { line in
-            if line.contains("stage=first_chunk ") { blocked.fulfill(); release.wait() }
+            if line.contains("stage=first_chunk ") { blocked.fulfill(); XCTAssertEqual(release.wait(timeout: .now() + 10), .success) }
         }
         var reads: [(Data?, NWConnection.ContentContext?, Bool, NWError?) -> Void] = []
         network.transferReceiveForTesting = { _, callback in reads.append(callback); XCTAssertEqual(reads.count, 1) }
@@ -1388,16 +1527,204 @@ final class DataTransferTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("coalesced.bin")), payload)
     }
 
-    @MainActor func testBulkCancellationDoesNotRetireAuthenticatedSession() async {
-        let network = NetworkManager(), session = network.simulateCommittedWifiSessionForTesting()
-        defer { network.stopForTesting() }
+    @MainActor func testCastCancelFencesChunkBetweenSubmissionAndAdmissionAndAtSend() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appendingPathComponent("item")
+        try Data([1]).write(to: file)
+        let network = NetworkManager(receivedFilesDirectory: root.appendingPathComponent("received"))
+        let session = network.simulateCommittedWifiSessionForTesting()
+        network.beginTransferWriterForTesting()
+        let (manager, _) = network.transferObserverForTesting()
+        let allowSubmission = DispatchSemaphore(value: 0)
+        let allowCancel = DispatchSemaphore(value: 0)
+        defer {
+            allowSubmission.signal()
+            allowCancel.signal()
+            network.stopForTesting()
+            manager.drainRemoteIOForTesting()
+            try? FileManager.default.removeItem(at: root)
+        }
+        let offered = expectation(description: "Offer written")
+        let shown = expectation(description: "Offer displayed")
+        let cancelled = expectation(description: "Cancel written")
+        let observer = network.$transferSnapshot.first { $0.phase == .offering }.sink { _ in shown.fulfill() }
+        defer { observer.cancel() }
+        network.controlSendForAudioTesting = { data, done in
+            done(nil)
+            switch data[5] {
+            case WireMessageType.transferOffer.rawValue: offered.fulfill()
+            case WireMessageType.transferChunk.rawValue: XCTFail("Cancelled chunk reached socket")
+            case WireMessageType.transferCancel.rawValue: cancelled.fulfill()
+            default: break
+            }
+        }
+        network.sendTransferFiles([file], scope: network.transferActionScope)
+        await fulfillment(of: [offered, shown], timeout: 5)
+        let scope = network.transferActionScope
+        let id = try XCTUnwrap(scope.transferID)
+        let generation = session.generation
+        network.networkQueueForTesting.async {
+            XCTAssertEqual(allowSubmission.wait(timeout: .now() + 5), .success)
+        }
+        XCTAssertTrue(manager.post(.init(kind: .response, generation: generation, id: id, accepted: true)))
+        manager.drainRemoteIOForTesting()
+        manager.enqueueIOForTesting { XCTAssertEqual(allowCancel.wait(timeout: .now() + 5), .success) }
+        network.cancelTransfer(scope: scope)
+        allowSubmission.signal()
+        for _ in 0..<2 { network.networkQueueForTesting.sync {} }
+        XCTAssertEqual(manager.activeTransferID, id)
+        let chunk = TransferPacket(kind: .chunk, generation: generation, id: id, bytes: Data([1]))
+        let frame = transferTestFrame(.transferChunk, try TransferProtocol.encode(chunk))
+        let dropped = expectation(description: "Writer rechecked ownership")
+        XCTAssertTrue(network.queueBulkForTesting(frame) { error in
+            if case .posix(.ECANCELED)? = error { dropped.fulfill() }
+            else { XCTFail("Expected a local cancellation") }
+        })
+        await fulfillment(of: [dropped], timeout: 2)
+        allowCancel.signal()
+        await fulfillment(of: [cancelled], timeout: 5)
+        XCTAssertEqual(network.wifiLifecycleSnapshotForTesting().authenticatedGeneration, generation)
+    }
+
+    @MainActor func testSocketFailureAfterOfferCancellationRetiresConnectionBeforeNextSend() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let source = root.appendingPathComponent("item")
+        try Data([1]).write(to: source)
+        let network = NetworkManager(receivedFilesDirectory: root.appendingPathComponent("received"))
+        let session = network.simulateCommittedWifiSessionForTesting()
+        network.beginTransferWriterForTesting()
+        let (manager, _) = network.transferObserverForTesting()
+        defer {
+            network.stopForTesting()
+            manager.drainRemoteIOForTesting()
+            try? FileManager.default.removeItem(at: root)
+        }
+        let offered = expectation(description: "Offer in flight")
+        let shown = expectation(description: "Offer displayed")
+        let observer = network.$transferSnapshot.first { $0.phase == .offering }.sink { _ in shown.fulfill() }
+        defer { observer.cancel() }
+        var release: ((NWError?) -> Void)?
+        network.controlSendForAudioTesting = { data, done in
+            guard data[5] == WireMessageType.transferOffer.rawValue else {
+                XCTFail("Writer drained after socket failure")
+                done(nil)
+                return
+            }
+            release = done
+            offered.fulfill()
+        }
+        network.sendTransferFiles([source], scope: network.transferActionScope)
+        await fulfillment(of: [offered, shown], timeout: 5)
+        network.cancelTransfer(scope: network.transferActionScope)
+        network.networkQueueForTesting.sync {}
+        manager.drainRemoteIOForTesting()
+        for _ in 0..<2 { network.networkQueueForTesting.sync {} }
+        XCTAssertNil(manager.activeTransferID)
+        XCTAssertEqual(network.wifiLifecycleSnapshotForTesting().authenticatedGeneration, session.generation)
+        try XCTUnwrap(release)(.posix(.ECONNRESET))
+        let retired = network.wifiLifecycleSnapshotForTesting()
+        XCTAssertNil(retired.connection)
+        XCTAssertGreaterThan(retired.generation, session.generation)
+    }
+
+    @MainActor func testFileCancellationPreservesQueuedClipboardAndOtherOffers() async throws {
+        for sameID in [true, false] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let file = root.appendingPathComponent("a")
+            try Data([1]).write(to: file)
+            let network = NetworkManager(receivedFilesDirectory: root.appendingPathComponent("received"))
+            let session = network.simulateCommittedWifiSessionForTesting()
+            network.beginTransferWriterForTesting()
+            let (manager, _) = network.transferObserverForTesting()
+            defer {
+                network.stopForTesting()
+                manager.drainRemoteIOForTesting()
+                try? FileManager.default.removeItem(at: root)
+            }
+            var release: ((NWError?) -> Void)?
+            let offered = expectation(description: "Held real offer")
+            let cancelled = expectation(description: "Reliable cancellation")
+            let kept = expectation(description: "Unrelated frame retained until drain")
+            var cancelledID: UUID?
+            network.controlSendForAudioTesting = { data, done in
+                if data[5] == WireMessageType.transferOffer.rawValue {
+                    release = done
+                    offered.fulfill()
+                    return
+                }
+                if data[5] == WireMessageType.transferCancel.rawValue {
+                    cancelledID = (try? TransferProtocol.decode(.cancel, Data(data.dropFirst(16))))?.id
+                    cancelled.fulfill()
+                }
+                done(nil)
+            }
+            let shown = expectation(description: "Offer displayed")
+            let subscription = network.$transferSnapshot.first { $0.phase == .offering }.sink { _ in shown.fulfill() }
+            defer { subscription.cancel() }
+            network.sendTransferFiles([file], scope: network.transferActionScope)
+            await fulfillment(of: [offered, shown], timeout: 5)
+            let scope = network.transferActionScope
+            let id = try XCTUnwrap(manager.activeTransferID)
+            let other = try TransferProtocol.encode(.init(kind: .end, generation: session.generation + 1,
+                                                          id: sameID ? id : UUID()))
+            let keep = transferTestFrame(.transferEnd, other)
+            var drained = false
+            XCTAssertTrue(network.queueBulkForTesting(keep) { error in XCTAssertNil(error); drained = true; kept.fulfill() })
+            network.cancelTransfer(scope: scope)
+            network.networkQueueForTesting.sync {}
+            manager.drainRemoteIOForTesting()
+            for _ in 0..<2 { network.networkQueueForTesting.sync {} }
+            XCTAssertFalse(drained)
+            try XCTUnwrap(release)(nil)
+            await fulfillment(of: [cancelled, kept], timeout: 5)
+            XCTAssertEqual(cancelledID, id)
+            XCTAssertEqual(network.wifiLifecycleSnapshotForTesting().authenticatedGeneration, session.generation)
+            let next = UUID()
+            XCTAssertTrue(manager.post(.init(kind: .offer, generation: 7, id: next, files: [.init(name: "b", length: 1)])))
+            manager.drainRemoteIOForTesting()
+            network.cancelTransfer(scope: scope)
+            network.networkQueueForTesting.sync {}
+            manager.drainRemoteIOForTesting()
+            XCTAssertEqual(manager.activeTransferID, next)
+        }
+    }
+
+    @MainActor func testBulkCancellationDoesNotRetireAuthenticatedSession() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let network = NetworkManager(receivedFilesDirectory: root)
+        let session = network.simulateCommittedWifiSessionForTesting()
+        let (manager, _) = network.transferObserverForTesting()
+        defer {
+            network.stopForTesting()
+            manager.drainRemoteIOForTesting()
+            try? FileManager.default.removeItem(at: root)
+        }
+        let id = UUID()
+        XCTAssertTrue(manager.post(.init(kind: .offer, generation: 7, id: id, files: [.init(name: "x", length: 1)])))
+        manager.drainRemoteIOForTesting()
+        let shown = expectation(description: "Pending offer shown")
+        let subscription = network.$transferSnapshot.first { $0.phase == .awaitingDecision }.sink { _ in shown.fulfill() }
+        defer { subscription.cancel() }
+        await fulfillment(of: [shown], timeout: 5)
+        let end = try TransferProtocol.encode(.init(kind: .end, generation: 7, id: id))
         var sends: [UInt8] = [], callbacks: [(NWError?) -> Void] = []
         var active = 0, queued = 0, control = 0
         let done = expectation(description: "urgent control completes")
-        network.controlSendForAudioTesting = { data, completion in sends.append(data[5]); callbacks.append(completion) }
+        network.controlSendForAudioTesting = { data, completion in
+            if data[5] == WireMessageType.transferCancel.rawValue { completion(nil); return }
+            sends.append(data[5])
+            callbacks.append(completion)
+        }
         network.beginTransferWriterForTesting()
         network.enqueueTransferWireForTesting(bulk: true) { error in active += 1; XCTAssertNil(error) }
-        network.enqueueTransferWireForTesting(bulk: true) { error in queued += 1; XCTAssertNotNil(error) }
+        network.networkQueueForTesting.sync {}
+        XCTAssertTrue(network.queueBulkForTesting(transferTestFrame(.transferEnd, end)) { error in
+            queued += 1
+            XCTAssertNotNil(error)
+        })
         network.enqueueTransferWireForTesting(bulk: false) { error in control += 1; XCTAssertNil(error); done.fulfill() }
         network.networkQueueForTesting.sync {}
         network.cancelTransfer(scope: network.transferActionScope); network.networkQueueForTesting.sync {}
@@ -1418,8 +1745,9 @@ final class DataTransferTests: XCTestCase {
         let manager = DataTransferManager(generation: session.generation, directory: root) { _, completion in completion(true) }
         let blocked = expectation(description: "first accepted offer held"), rearmed = expectation(description: "accepted work releases receive"), failed = expectation(description: "overflow fails transfer closed")
         let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
         manager.changed = { snapshot in
-            if snapshot.phase == .awaitingDecision { blocked.fulfill(); release.wait() }
+            if snapshot.phase == .awaitingDecision { blocked.fulfill(); XCTAssertEqual(release.wait(timeout: .now() + 10), .success) }
             if snapshot.phase == .failed { failed.fulfill() }
         }
         var reads: [(Data?, NWConnection.ContentContext?, Bool, NWError?) -> Void] = [], arms = 0

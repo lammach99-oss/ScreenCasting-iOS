@@ -13,7 +13,10 @@ final class DataTransferManager {
     private let sessionID = UUID()
     struct Snapshot {
         var slotAction: RemoteFileSlotScope.Action?
+        var transferID: UUID?
+        var transferGeneration: UInt64?
         var consent: Consent?
+        var manifest: [TransferFile] = []
         var outgoing = false
         var stage = "idle"
         var transport = "Connected to PC"
@@ -59,12 +62,13 @@ final class DataTransferManager {
         let window: FileWindow
         var offset: UInt64
         var chunk: UInt64
+        var extended = false
 
         mutating func admit(_ packet: TransferPacket) -> Bool {
             guard packet.id == window.offer, packet.generation == generation, packet.fileIndex == window.file,
                   packet.chunkIndex == chunk, packet.offset == offset, offset <= window.limit,
                   chunk < window.chunks, !packet.bytes.isEmpty,
-                  packet.bytes.count <= RemoteFileProtocol.maxChunkBytes,
+                  packet.bytes.count <= RemoteFileProtocol.chunkLimit(extended),
                   UInt64(packet.bytes.count) <= window.limit - offset else { return false }
             offset += UInt64(packet.bytes.count)
             chunk += 1
@@ -85,13 +89,13 @@ final class DataTransferManager {
         var lastProgress: TimeInterval = 0
         var waiting: TransferKind?
         var credit: FileWindow?
+        var flight = RemoteFileFlight()
         var sentEnds: [UInt64] = []
         var consumedChunks: UInt64 = 0
         var chunkInFlight = false
         var windowInFlight = false
         var nextWindow: (consumed: UInt64, chunks: UInt64)?
         var progressAt = ProcessInfo.processInfo.systemUptime
-        var pausedAt: TimeInterval?
         var received: [URL] = []
         var releaseStorage: (() -> Void)?
         init(id: UUID, generation: UInt64, outgoing: Bool, files: [TransferFile]) { self.id=id;self.generation=generation;self.outgoing=outgoing;self.files=files }
@@ -109,7 +113,20 @@ final class DataTransferManager {
     // Local identities survive queue-to-owner promotion, independent of peer packet IDs.
     private var queuedTransfers = Set<UUID>()
     private var ownedTransfer: UUID?
-    // One manager per DS5 grant. Both host versions advertise the same grant limits.
+    // The negotiated limits are fixed for this grant.
+    private let extendedCredit: Bool
+    private var deliveryLimit = 40_000_000.0
+    var remoteDeliveryLimit: Double {
+        admission.lock(); defer { admission.unlock() }
+        return deliveryLimit
+    }
+    private var uploadRate = 1_000_000.0
+    private var baselineRTT: TimeInterval = 0
+    func updateRemoteRate(_ pacing: RemoteFileMediaPacing) {
+        admission.lock(); defer { admission.unlock() }
+        uploadRate = pacing.bytesPerSecond
+        baselineRTT = pacing.baseline
+    }
     private var remotePeerUsesWideWindows = false
     private var downloadCredit: DownloadCredit?
     private var proposedDownloadCredit: DownloadCredit?
@@ -141,6 +158,11 @@ final class DataTransferManager {
     private var fileFocusTicket: FileFocus? {
         admission.lock(); defer { admission.unlock() }
         return slotFocus
+    }
+
+    var activeWireOwner: (UUID, UInt64)? {
+        admission.lock(); defer { admission.unlock() }
+        return wireOwner
     }
 
     var activeTransferID: UUID? {
@@ -177,6 +199,9 @@ final class DataTransferManager {
     }
     func owns(_ packet: TransferPacket) -> Bool {admission.lock();defer{admission.unlock()};return wireOwner?.0 == packet.id && wireOwner?.1 == packet.generation}
     private let generation: UInt64, directory: URL, sender: Sender
+    private var nameValidator: (String) -> Bool {
+        remoteWindowSender == nil ? TransferProtocol.validName : RemoteFileProtocol.validV1Name
+    }
     private let transport: String
     private var receivedLibrary: ReceivedFileLibrary? // IO-queue owned; shared app-storage authority.
     private var owner: Owner?, retired = false
@@ -192,9 +217,11 @@ final class DataTransferManager {
     private var retrySources: [URL] = []
     init(generation: UInt64, directory: URL, transport: String = "Connected to PC",
          receivedLibrary: ReceivedFileLibrary? = nil, onLibraryReady: ((ReceivedFileLibrary) -> Void)? = nil,
+         extendedCredit: Bool = false,
          remoteWindowSender: ((FileWindow, @escaping (Bool) -> Void) -> Void)? = nil,
          sender: @escaping Sender) {
         self.generation=generation;self.directory=directory;self.sender=sender;self.transport=transport
+        self.extendedCredit = extendedCredit
         self.remoteWindowSender = remoteWindowSender
         self.receivedLibrary = receivedLibrary
         queue.async {
@@ -251,7 +278,9 @@ final class DataTransferManager {
                 self.admission.unlock()
                 completion()
             }
-            guard let focusTicket, self.fileFocusTicket == focusTicket else {
+            // An admitted receipt precedes retirement on this queue. It cannot authorize another write.
+            let receipt = packet.kind == .fileAck && self.remoteWindowSender != nil
+            guard let focusTicket, self.fileFocusTicket == focusTicket || receipt else {
                 if packet.kind == .offer {
                     var refused = TransferPacket(kind: .response, generation: packet.generation, id: packet.id)
                     refused.reason = .busy
@@ -261,6 +290,7 @@ final class DataTransferManager {
             }
             do { try self.receive(packet, activity: offer, autoAcceptToken: policyToken, focus: focusTicket) }
             catch {
+                guard self.remoteIsLive else { return }
                 let reason: TransferReason
                 if self.remoteWindowSender != nil, let problem = error as? TransferStore.VerificationFailure {
                     switch problem {
@@ -273,7 +303,8 @@ final class DataTransferManager {
         }
         return true
     }
-    func postRemoteFileWindow(_ window: FileWindow, completion: @escaping () -> Void) -> Bool {
+    func postRemoteFileWindow(_ window: FileWindow, protocolError: @escaping () -> Void = {},
+                              completion: @escaping () -> Void) -> Bool {
         admission.lock()
         guard remoteWindowSender != nil, !remoteRetired, pending < Self.maxPendingPackets else {
             admission.unlock(); return false
@@ -284,30 +315,43 @@ final class DataTransferManager {
             defer { completion() }
             guard let self else { return }
             defer { self.admission.lock(); self.pending -= 1; self.admission.unlock() }
-            guard let active = self.owner, self.current(active), active.outgoing,
-                  window.offer == active.id else { return }
+            guard let active = self.owner, self.current(active), window.offer == active.id else { return }
+            guard active.outgoing else { protocolError(); return }
             self.applySendCredit(window, active: active)
         }
         return true
     }
 
     private func applySendCredit(_ window: FileWindow, active: Owner) {
+        if extendedCredit, active.index < active.files.count, Int(window.file) < active.index { return }
         let previous = active.credit
         let consumed = active.sentEnds.prefix { $0 <= window.consumed }
         guard active.index < active.files.count, window.file == UInt16(active.index),
               active.waiting == nil || active.waiting == .fileAck,
               window.limit <= active.files[active.index].length,
+              window.consumed <= window.limit,
+              window.limit - window.consumed <= UInt64(RemoteFileProtocol.slots(extendedCredit) * RemoteFileProtocol.chunkLimit(extendedCredit)),
               window.consumed == (consumed.last ?? previous?.consumed ?? 0),
               window.consumed >= (previous?.consumed ?? 0), window.limit >= (previous?.limit ?? 0),
-              window.chunks >= (previous?.chunks ?? 0),
-              window.chunks <= active.consumedChunks + UInt64(consumed.count + RemoteFileProtocol.maxPendingChunks) else {
+              window.chunks >= (previous?.chunks ?? 0) else {
             fail(reason: .invalidOffset)
             return
         }
+        guard window.chunks <= active.consumedChunks + UInt64(consumed.count + RemoteFileProtocol.slots(extendedCredit)) else {
+            fail(reason: extendedCredit ? .invalidChunk : .invalidOffset)
+            return
+        }
         active.consumedChunks += UInt64(consumed.count)
+        if extendedCredit {
+            admission.lock()
+            let baseline = baselineRTT
+            admission.unlock()
+            active.flight.consume(count: consumed.count, now: ProcessInfo.processInfo.systemUptime, baseline: baseline)
+            admission.lock(); deliveryLimit = active.flight.ceiling; admission.unlock()
+        }
         active.sentEnds.removeFirst(consumed.count)
         active.credit = window
-        if window.chunks == active.consumedChunks + UInt64(RemoteFileProtocol.maxPendingChunks) {
+        if !extendedCredit, window.chunks == active.consumedChunks + UInt64(RemoteFileProtocol.maxPendingChunks) {
             remotePeerUsesWideWindows = true
         }
         if active.waiting == nil { pump(active) }
@@ -317,19 +361,27 @@ final class DataTransferManager {
         guard let remoteWindowSender, current(active), active.index < active.files.count else { return }
         let length = active.files[active.index].length
         guard consumed < length else { active.nextWindow = nil; return }
+        if extendedCredit, let credit = active.credit {
+            // Short chunks spend a slot too. No renewal when both limits cover the tail.
+            let remaining = credit.chunks - chunks
+            if credit.limit == length && remaining >= length - consumed { return }
+            guard remaining <= 24 else { return }
+        }
         if active.windowInFlight {
             active.nextWindow = (consumed, chunks)
             return
         }
-        let slots = min(UInt64(remotePeerUsesWideWindows ? RemoteFileProtocol.maxPendingChunks : 1), length - consumed)
+        let capacity = extendedCredit || remotePeerUsesWideWindows ? RemoteFileProtocol.slots(extendedCredit) : 1
+        let slots = min(UInt64(capacity), length - consumed)
         let file = active.index
         let window = FileWindow(offer: active.id, file: UInt16(file), consumed: consumed,
-                                limit: min(length, consumed + slots * UInt64(RemoteFileProtocol.maxChunkBytes)),
+                                limit: min(length, consumed + slots * UInt64(RemoteFileProtocol.chunkLimit(extendedCredit))),
                                 chunks: chunks + slots)
         admission.lock()
         guard !remoteRetired else { admission.unlock(); return }
-        proposedDownloadCredit = DownloadCredit(generation: active.generation, window: window, offset: consumed, chunk: chunks)
+        proposedDownloadCredit = DownloadCredit(generation: active.generation, window: window, offset: consumed, chunk: chunks, extended: extendedCredit)
         admission.unlock()
+        active.credit = window
         active.windowInFlight = true
         remoteWindowSender(window) { [weak self, weak active] ok in
             guard let self, let active else { return }
@@ -360,7 +412,7 @@ final class DataTransferManager {
         return true
     }
 
-    func checkRemoteDeadline(now: TimeInterval, paused: Bool) {
+    func checkRemoteDeadline(now: TimeInterval, paused: Bool, resume: ((UUID, UInt64) -> Void)? = nil) {
         admission.lock()
         guard !remoteRetired, !deadlineCheckQueued else { admission.unlock(); return }
         deadlineCheckQueued = true
@@ -370,18 +422,14 @@ final class DataTransferManager {
             defer { self.admission.lock(); self.deadlineCheckQueued = false; self.admission.unlock() }
             guard let active = self.owner, self.current(active) else { return }
             let transferring = active.accepted || (active.outgoing && active.waiting != .response)
-            if transferring && paused {
-                if active.pausedAt == nil { active.pausedAt = now }
-                if let start = active.pausedAt, now - start >= 300 { self.fail() }
-                return
+            let limit: TimeInterval = transferring ? (paused ? 300 : 120) : 60
+            // A held IO queue can cross the deadline before it evaluates the request.
+            if max(now, ProcessInfo.processInfo.systemUptime) - active.progressAt >= limit {
+                self.snapshot.failure = FailureDetail(reason: "TIMEOUT", domain: "Transfer", code: 0)
+                self.fail()
+            } else if !paused {
+                resume?(active.id, active.generation)
             }
-            if let start = active.pausedAt {
-                active.progressAt = max(now, active.progressAt)
-                active.pausedAt = nil
-                if now - start >= 300 { self.fail() }
-                return
-            }
-            if now - active.progressAt >= (transferring ? 120 : 60) { self.fail() }
         }
     }
     func sendFiles(_ urls: [URL], activity: UUID = UUID()) {
@@ -444,7 +492,7 @@ final class DataTransferManager {
                       remoteWindowSender == nil || values.isSymbolicLink != true else { throw TransferProtocol.Failure.invalid }
                 return TransferFile(name: url.lastPathComponent, length: UInt64(size))
             }
-            _ = try TransferProtocol.validate(files)
+            _ = try TransferProtocol.validate(files, nameValidator: nameValidator)
             let active = Owner(id: UUID(), generation: generation, outgoing: true, files: files)
             active.focus = focus
             if remoteWindowSender != nil {
@@ -513,14 +561,14 @@ final class DataTransferManager {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 guard let receivedLibrary, active.releaseStorage != nil else { throw CocoaError(.fileReadUnknown) }
                 let values=try directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-                let total=try TransferProtocol.validate(active.files)
+                let total=try TransferProtocol.validate(active.files, nameValidator: nameValidator)
                 let inventory=try receivedLibrary.snapshot()
                 try Self.validateRetainedQuota(count: inventory.retainedCount, bytes: inventory.retainedBytes,
                                               incomingCount: active.files.count, incomingBytes: total,
                                               availableCapacity: values.volumeAvailableCapacityForImportantUsage)
                 if let policyToken, !ownsAutoAcceptToken(policyToken) { return }
                 event("stage_create")
-                active.store=try TransferStore(directory:directory,metadata:active.files[0],id:active.id)
+                active.store=try TransferStore(directory:directory,metadata:active.files[0],id:active.id, nameValidator: nameValidator)
                 if let policyToken, !ownsAutoAcceptToken(policyToken) {
                     active.store?.retire(); active.store = nil; return
                 }
@@ -538,12 +586,20 @@ final class DataTransferManager {
         } catch {
             let failure = error as NSError
             let storageFull = failure.domain == NSCocoaErrorDomain && failure.code == CocoaError.fileWriteOutOfSpace.rawValue
-            fail(error: error, reason: remoteWindowSender != nil && storageFull ? .insufficientStorage : .cancelled)
+            if remoteWindowSender != nil {
+                var refused = packet(active, .response)
+                refused.reason = storageFull ? .insufficientStorage : .destinationUnavailable
+                sender(refused) { _ in }
+                snapshot.failure = FailureDetail.classify(error, stage: diagnosticStage)
+                finish(.failed)
+            } else { fail(error: error) }
         }
     }
-    func cancel(failed: Bool = false, action: RemoteFileSlotScope.Action? = nil) {
+    func cancel(failed: Bool = false, action: RemoteFileSlotScope.Action? = nil, expectedID: UUID? = nil, expectedGeneration: UInt64? = nil) {
         queue.async { [weak self] in
             guard let self else { return }
+            if let expectedID, self.owner?.id != expectedID { return }
+            if let expectedGeneration, self.owner?.generation != expectedGeneration { return }
             if let action {
                 guard let active = self.owner, self.current(active),
                       active.focus.action(id: active.id) == action else { return }
@@ -551,23 +607,40 @@ final class DataTransferManager {
             self.fail(phase: failed ? .failed : .cancelled)
         }
     }
-    func retire() {
+    func retire(interrupted: ((Bool, Int) -> Void)? = nil) {
         setAutoAccept(false, localGeneration: generation)
+        admission.lock()
+        let hadOwner = wireOwner != nil
         if remoteWindowSender != nil {
-            admission.lock(); remoteRetired = true; downloadCredit = nil; proposedDownloadCredit = nil; admission.unlock()
+            remoteRetired = true; downloadCredit = nil; proposedDownloadCredit = nil
         }
-        queue.async { self.retired = true; self.finish(.retired) }
+        admission.unlock()
+        queue.async {
+            self.retired = true
+            // Revocation can fail a pending link or race a successful receipt. Drain both first.
+            let report = self.owner != nil || (hadOwner && self.snapshot.phase == .failed)
+            self.finish(.retired)
+            if report { interrupted?(self.snapshot.outgoing, self.snapshot.published) }
+        }
     }
     private func packet(_ active: Owner,_ kind: TransferKind) -> TransferPacket {TransferPacket(kind:kind,generation:active.generation,id:active.id)}
     private func current(_ active: Owner) -> Bool {!retired && owner === active && remoteIsLive && fileFocusTicket == active.focus}
     private func publish(_ phase: Phase, rejectionReason: TransferReason? = nil) {
+        snapshot.transferID = owner?.id
+        snapshot.transferGeneration = owner?.generation
         snapshot.slotAction = owner.flatMap { $0.focus.action(id: $0.id) }
         snapshot.consent = owner.flatMap { !$0.outgoing && !$0.accepted && phase == .awaitingDecision ? Consent(sessionID: sessionID, transferID: $0.id, slotAction: snapshot.slotAction) : nil }
+        snapshot.manifest = snapshot.consent == nil ? [] : (owner?.files ?? [])
         snapshot.phase=phase
         snapshot.rejectionReason = rejectionReason
         snapshot.transport=transport
         snapshot.stage = diagnosticStage
         if let active=owner {snapshot.outgoing=active.outgoing;snapshot.count=active.files.count;snapshot.index=active.index;snapshot.published=active.published;snapshot.bytes=active.bytes;snapshot.total=active.files.reduce(0){$0+$1.length};snapshot.name=active.index<active.files.count ? active.files[active.index].name : snapshot.name}
+        if phase == .verifying, let active = owner {
+            snapshot.bytes += active.store?.written ?? 0
+        } else if phase == .awaitingAck, let active = owner, active.waiting == .fileAck {
+            snapshot.bytes += active.offset
+        }
         snapshot.received = verifiedFiles
         event(phase.rawValue.replacingOccurrences(of: " ", with: "_"), updateStage: false)
         let value=snapshot;changed?(value)
@@ -611,12 +684,23 @@ final class DataTransferManager {
         var p=packet(active,kind);if kind == .offer {p.files=active.files};write(active,p,done)
     }
     private func receive(_ p: TransferPacket, activity: UUID?, autoAcceptToken: UInt64?, focus: FileFocus) throws {
-        guard !retired, remoteIsLive else {return}
+        guard !retired, remoteIsLive || p.kind == .fileAck else {return}
         if p.kind == .offer {
             guard !retiredIDs.contains(p.id), peerGeneration == nil || peerGeneration == p.generation else {return}
             peerGeneration = p.generation
             guard owner == nil else {var busy=TransferPacket(kind:.response,generation:p.generation,id:p.id);busy.reason = .busy;sender(busy){_ in};return}
-            _ = try TransferProtocol.validate(p.files)
+            if remoteWindowSender != nil {
+                let visible = p.files.allSatisfy { file in
+                    file.name.unicodeScalars.contains { !$0.properties.isWhitespace && $0.properties.generalCategory != .format }
+                }
+                guard visible, RemoteFileProtocol.validTransfer(p), receivedLibrary != nil else {
+                    var refused = TransferPacket(kind: .response, generation: p.generation, id: p.id)
+                    refused.reason = receivedLibrary == nil ? .destinationUnavailable : .invalidMetadata
+                    sender(refused) { _ in }
+                    return
+                }
+            }
+            _ = try TransferProtocol.validate(p.files, nameValidator: nameValidator)
             let active=Owner(id:p.id,generation:p.generation,outgoing:false,files:p.files)
             active.focus = focus
             // Invalid storage preserves the existing F03 manual admission failure stage.
@@ -652,6 +736,7 @@ final class DataTransferManager {
             if p.kind == .fileAck {
                 guard p.reason == .ok, p.fileIndex==active.index else {throw TransferProtocol.Failure.invalid}
                 active.bytes+=active.files[active.index].length;active.published+=1;active.index+=1;active.waiting=nil
+                guard current(active) else { return }
                 if active.index==active.files.count {active.waiting = .ack;publish(.awaitingAck);send(active,.end){_ in}} else {try openNext(active)}
                 return
             }
@@ -691,11 +776,12 @@ final class DataTransferManager {
                 refreshRetainedFiles();throw error
             }
             active.received.append(final);active.bytes+=p.offset;active.published+=1;active.index+=1
+            active.credit = nil
             active.windowInFlight = false
             active.nextWindow = nil
             admission.lock(); downloadCredit = nil; proposedDownloadCredit = nil; admission.unlock()
             refreshRetainedFiles();event("published")
-            if active.index<active.files.count {active.store=try TransferStore(directory:directory,metadata:active.files[active.index],id:active.id)}
+            if active.index<active.files.count {active.store=try TransferStore(directory:directory,metadata:active.files[active.index],id:active.id, nameValidator: nameValidator)}
             var ack=packet(active,.fileAck);ack.fileIndex=p.fileIndex;publish(.receiving)
             let nextIndex = active.index
             write(active,ack) { [weak self, weak active] _ in
@@ -715,6 +801,8 @@ final class DataTransferManager {
         guard remoteWindowSender == nil || (values.isRegularFile == true && values.isSymbolicLink != true) else { throw TransferProtocol.Failure.invalid }
         guard let size=values.fileSize,UInt64(size)==active.files[active.index].length else {throw TransferProtocol.Failure.invalid}
         active.initialDate=values.contentModificationDate;active.handle=try FileHandle(forReadingFrom:url);active.offset=0;active.chunk=0;active.hash=SHA256()
+        active.flight = RemoteFileFlight()
+        admission.lock(); deliveryLimit = active.flight.ceiling; admission.unlock()
         active.credit = nil; active.sentEnds = []; active.consumedChunks = 0; active.chunkInFlight = false
         publish(.sending);pump(active)
     }
@@ -726,7 +814,20 @@ final class DataTransferManager {
                 var size = min(UInt64(TransferProtocol.defaultChunkBytes), length - active.offset)
                 if remoteWindowSender != nil {
                     guard let credit = active.credit, active.offset < credit.limit, active.chunk < credit.chunks else { return }
-                    size = min(UInt64(RemoteFileProtocol.maxChunkBytes), credit.limit - active.offset, length - active.offset)
+                    size = min(UInt64(RemoteFileProtocol.chunkLimit(extendedCredit)), credit.limit - active.offset, length - active.offset)
+                    if extendedCredit {
+                        admission.lock()
+                        let rate = uploadRate
+                        admission.unlock()
+                        let available = active.flight.available(rate: rate)
+                        if available > 0 {
+                            size = min(size, UInt64(available))
+                        } else {
+                            // Older receivers skip renewal if even one byte per slot finishes the file.
+                            guard credit.limit == length,
+                                  length - active.offset <= min(16, credit.chunks - active.chunk) else { return }
+                        }
+                    }
                 }
                 guard let bytes=try active.handle?.read(upToCount:Int(size)),!bytes.isEmpty else {throw TransferProtocol.Failure.invalid}
                 active.hash.update(data:bytes);var p=packet(active,.chunk);p.fileIndex=UInt16(active.index);p.offset=active.offset;p.chunkIndex=active.chunk;p.bytes=bytes
@@ -736,6 +837,7 @@ final class DataTransferManager {
                     active.offset += UInt64(bytes.count)
                     active.chunk += 1
                     active.sentEnds.append(active.offset)
+                    if extendedCredit { active.flight.sent(bytes: bytes.count, now: ProcessInfo.processInfo.systemUptime) }
                 }
                 write(active, p) { [weak self, weak active] _ in
                     guard let self, let active else { return }

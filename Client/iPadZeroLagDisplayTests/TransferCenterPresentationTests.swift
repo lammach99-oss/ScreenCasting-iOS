@@ -141,6 +141,37 @@ final class TransferCenterPresentationTests: XCTestCase {
         await uxWait(network.$receivedFilesViewState) { $0.loaded && $0.retainedCount == 0 }
         XCTAssertFalse(network.receivedClearMessage?.contains("All") == true)
     }
+    #if targetEnvironment(simulator)
+    @MainActor func testPhoneShareKeepsExportLeaseUntilDismissal() async throws {
+        let root = uxRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let library = try ReceivedFileLibrary(directory: root)
+        let file = try uxRecord(library, root: root)
+        let network = NetworkManager(receivedFilesDirectory: root, capabilities: .init(family: .phone))
+        defer { network.stopForTesting() }
+        await uxWait(network.$receivedFilesViewState) { $0.loaded && $0.retainedCount == 1 }
+        let acquired = expectation(description: "Share lease")
+        var token: UUID?
+        network.requestReceivedFileExport(file) { token = $0; acquired.fulfill() }
+        await fulfillment(of: [acquired], timeout: 5)
+        let lease = try XCTUnwrap(token)
+        var releases = 0
+        let share = TransferShare(url: file) {
+            releases += 1
+            network.releaseReceivedFileExport(lease)
+        }
+        let coordinator = share.makeCoordinator()
+        let controller = share.controller(coordinator)
+        XCTAssertThrowsError(try library.confirmClear())
+        controller.completionWithItemsHandler?(nil, false, nil, nil)
+        TransferShare.dismantleUIViewController(controller, coordinator: coordinator)
+        XCTAssertEqual(releases, 1)
+        await uxWait(network.$receivedFilesViewState) { $0.loaded && !$0.busy }
+        XCTAssertEqual(try Data(contentsOf: file), Data([1, 2]))
+    }
+
+    #endif
+
     @MainActor func testUX03ExportLeaseHeldAcrossPickerPresentationAndDismissal() async throws {
         let root = uxRoot(); defer { try? FileManager.default.removeItem(at: root) }
         let library = try ReceivedFileLibrary(directory: root), file = try uxRecord(library, root: root)
@@ -208,6 +239,15 @@ final class TransferCenterPresentationTests: XCTestCase {
         state.outgoing=true
         XCTAssertEqual(TransferPresentation.nextAction(state), "Choose files to start a new transfer.")
     }
+    func testFileLabelsExposeDirectionControlsAndKeepExtensions() {
+        XCTAssertEqual(TransferPresentation.fileName("safe\u{202E}cod.exe"), "safe[U+202E]cod.exe")
+        XCTAssertEqual(TransferPresentation.fileName("plain.bin"), "plain.bin")
+        XCTAssertEqual(TransferPresentation.size(1), "0.001 KB")
+        XCTAssertEqual(TransferPresentation.size(1000), "1 KB")
+        XCTAssertEqual(TransferPresentation.size(1_000_000), "1 MB")
+        XCTAssertEqual(TransferPresentation.size(1_000_000_000), "1 GB")
+    }
+
     func testProgressBoundedIncludingEmptyAndHugeFiles() {
         var state=DataTransferManager.Snapshot()
         XCTAssertEqual(TransferPresentation.progress(state),0)

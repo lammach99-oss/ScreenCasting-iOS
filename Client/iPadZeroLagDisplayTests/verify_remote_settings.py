@@ -1,5 +1,6 @@
 """H1 remote settings compatibility guards; XCTest is the runtime gate."""
 from pathlib import Path
+import re
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +29,22 @@ class RemoteSettingsChecks(unittest.TestCase):
         self.assertIn('.foregroundStyle(Color(uiColor: SessionInk.text))', row)
         self.assertIn('LabeledContent("PC is using"', view)
         self.assertIn('LabeledContent("Effective quality", value: summary)', view)
+
+    def test_phone_settings_opens_only_local_received_files(self):
+        settings = read('SettingsView.swift')
+        phone = settings.split('private var phoneSections:', 1)[1].split('case .trusted:', 1)[0]
+        self.assertIn('Button("Received Files") { isTransferPresented = true }', phone)
+        self.assertIn('showsFiles: false', phone)
+        self.assertIn('TransferCenterSheet(networkManager: networkManager, receivedOnly: phone)', settings)
+        sheet = read('DataTransfer/TransferCenterSheet.swift')
+        local = sheet.split('if receivedOnly {', 1)[1].split('} else {', 1)[0]
+        self.assertIn('received.padding', local)
+        self.assertNotIn('TransferSections(', local)
+        rows = sheet.split('struct ReceivedSection: View', 1)[1].split('struct TransferShare', 1)[0]
+        for action in ('owner.networkManager.requestClearReceivedFiles()', 'owner.startExport(url)'):
+            self.assertRegex(rows, r'if !owner\.receivedOnly \{\s*Button[^\n]*' + re.escape(action))
+        self.assertIn('owner.startExport(url, share: true)', rows)
+        self.assertIn('guard !receivedOnly else { return }', sheet)
 
     def test_showing_row_feedback(self):
         view = read('SessionPanelOverlay.swift')

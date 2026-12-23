@@ -2,7 +2,22 @@ import Foundation
 
 enum TransferPresentation {
     static func size(_ bytes: UInt64) -> String {
-        ByteCountFormatter.string(fromByteCount: Int64(clamping: bytes), countStyle: .file)
+        let unit: (scale: UInt64, label: String) = bytes >= 1_000_000_000 ? (1_000_000_000, "GB") :
+            bytes >= 1_000_000 ? (1_000_000, "MB") : (1_000, "KB")
+        let amount = Decimal(bytes) / Decimal(unit.scale)
+        return "\(amount) \(unit.label)"
+    }
+
+    static func fileName(_ name: String) -> String {
+        var result = ""
+        for scalar in name.unicodeScalars {
+            switch scalar.value {
+            case 0x061C, 0x200E, 0x200F, 0x202A...0x202E, 0x2066...0x2069:
+                result += String(format: "[U+%04X]", scalar.value)
+            default: result.unicodeScalars.append(scalar)
+            }
+        }
+        return result
     }
     static func progress(_ state: DataTransferManager.Snapshot) -> Double {
         guard state.total > 0 else { return state.phase == .completed ? 1 : 0 }
@@ -10,6 +25,7 @@ enum TransferPresentation {
     }
     static func failure(_ state: DataTransferManager.Snapshot) -> String {
         switch state.failure?.reason {
+        case "TIMEOUT": return "File transfer timed out. Try again."
         case "STORAGE_FULL": return "Not enough storage. Save retained files to Files and free app or device storage."
         case "STAGING_CREATE": return "The receiving file could not be created. Check available device storage."
         case "WRITE_FAILED": return "The file could not be written. Check device storage."

@@ -131,6 +131,7 @@ import SwiftUI
             case .clipboard:
                 ClipboardSection(manager: networkManager, pasteboard: networkManager.remoteClipboardPasteboard,
                                  isTransferPresented: $isTransferPresented, showsFiles: false)
+                Button("Received Files") { isTransferPresented = true }
             case .trusted:
                 Section("Trusted PCs") {
                     if let code = networkManager.hostIdentityCode {
@@ -213,7 +214,7 @@ import SwiftUI
             .scrollContentBackground(.hidden)
             .background(phone ? Color(uiColor: .systemGroupedBackground) : Color(uiColor: SessionInk.canvas))
             .sheet(isPresented: $isTransferPresented) {
-                TransferCenterSheet(networkManager: networkManager)
+                TransferCenterSheet(networkManager: networkManager, receivedOnly: phone)
             }
             .sheet(isPresented: Binding(get: { diagnosticsURL != nil }, set: { if !$0 { diagnosticsURL = nil } })) {
                 if let url = diagnosticsURL {

@@ -61,8 +61,8 @@ final class RemoteFeatureCodecTests: XCTestCase {
             var features = RemoteFeatureNegotiation(requestedFeatures: capabilities.remoteInputFeatureMask)
             XCTAssertTrue(features.begin(now: 0))
             let bytes = try XCTUnwrap(features.pong(flags: RemoteClipboardProtocol.marker, now: 1,
-                requestRemoteFiles: capabilities.allowsFileTransfer, requestClipboard: true))
-            let expected: UInt64 = family == .phone ? 0x17 : 0x11f
+                requestRemoteFiles: capabilities.allowsRemoteFiles, requestClipboard: true))
+            let expected: UInt64 = family == .phone ? 0x80117 : 0x8011f
             XCTAssertEqual(RemoteFeaturesMessage.decode(bytes)?.features, expected | RemoteClipboardProtocol.features)
         }
     }
@@ -152,7 +152,7 @@ final class RemoteFeatureCodecTests: XCTestCase {
     }
 
     func testPhaseARecognizesButDoesNotRequestNewFeatures() throws {
-        let new: UInt64 = 0x700
+        let new: UInt64 = 0x80700
         XCTAssertEqual(RemoteFeatureNegotiation.knownFeatures & new, new)
         var negotiation = RemoteFeatureNegotiation(requestedFeatures: 0x1f | new)
         XCTAssertTrue(negotiation.begin(now: 0))
@@ -370,18 +370,19 @@ final class RemoteFeatureCodecTests: XCTestCase {
             XCTAssertNil(late.consumeProbeReply(initialProbe))
             XCTAssertNil(late.consumeProbeReply(retryProbe))
             let lateRequest = try XCTUnwrap(late.pong(flags: 0x4000, now: 2.5, requestRemoteFiles: true))
-            XCTAssertEqual(RemoteFeaturesMessage.decode(lateRequest)?.features, 0x11f)
+            XCTAssertEqual(RemoteFeaturesMessage.decode(lateRequest)?.features, 0x8011f)
             XCTAssertTrue(late.result(flags: 0, payload: RemoteFeaturesMessage(features: 0x11f).encode()))
             XCTAssertEqual(late.accepted, 0x11f)
         }
-        for mask in [UInt64(0x1f), 0x11f] {
+        for mask in [UInt64(0x1f), 0x11f, 0x8011f] {
             var peer = RemoteFeatureNegotiation(requestedFeatures: 0x1f)
             XCTAssertTrue(peer.begin(now: 0))
             let request = try XCTUnwrap(peer.pong(flags: 0x4000, now: 1, requestRemoteFiles: true))
-            XCTAssertEqual(RemoteFeaturesMessage.decode(request)?.features, 0x11f)
+            XCTAssertEqual(RemoteFeaturesMessage.decode(request)?.features, 0x8011f)
             XCTAssertEqual(peer.accepted, 0)
             XCTAssertTrue(peer.result(flags: 0, payload: RemoteFeaturesMessage(features: mask).encode()))
-            XCTAssertEqual(peer.accepted & 0x100, mask & 0x100)
+            XCTAssertEqual(peer.accepted, mask)
+            XCTAssertEqual(peer.extendedCredit, mask == 0x8011f)
         }
     }
 
@@ -438,6 +439,47 @@ final class RemoteFeatureCodecTests: XCTestCase {
         let vector = try XCTUnwrap(fixture.vectors.first { $0.name == name && $0.valid })
         let type = try XCTUnwrap(WireMessageType(rawValue: vector.id))
         return try XCTUnwrap(RemoteFileProtocol.decode(type: type, payload: vector.payload(), flags: vector.flags))
+    }
+
+    func testExtendedCreditRequiresFilesAndMatchingLimits() throws {
+        var peer = RemoteFeatureNegotiation()
+        XCTAssertTrue(peer.begin(now: 0))
+        XCTAssertNotNil(peer.pong(flags: 0x4000, now: 1, requestRemoteFiles: true))
+        XCTAssertFalse(peer.result(flags: 0, payload: RemoteFeaturesMessage(features: 0x80003).encode()))
+        XCTAssertFalse(peer.extendedCredit)
+        for name in ["file-granted", "file-host-files-ready", "file-window", "file-chunk"] {
+            let message = try goldenFile(name)
+            var bytes = try XCTUnwrap(RemoteFileProtocol.encode(message))
+            switch message {
+            case .state:
+                XCTAssertNil(RemoteFileProtocol.decode(type: message.type, payload: bytes, extended: true))
+                bytes.storeLittleEndian(UInt32(65536), at: 32)
+            case .window:
+                bytes.storeLittleEndian(UInt64(0), at: 40)
+                bytes.storeLittleEndian(UInt64(2097152), at: 48)
+                bytes.storeLittleEndian(UInt64(32), at: 56)
+            case .packet:
+                bytes.storeLittleEndian(UInt32(65536), at: 63)
+                bytes.append(Data(count: 65535))
+                let frame = ConnectionControlProtocol.frame(type: 102, payload: bytes)
+                for allowed in [false, true] {
+                    let parser = WireStreamParser(generation: 1, allowsRemoteFiles: { true }, extendedCredit: { allowed })
+                    var delivered = false
+                    parser.consume(frame, generation: 1) {
+                        if case .message = $0 { delivered = true }
+                    }
+                    XCTAssertEqual(delivered, allowed)
+                }
+            default: return XCTFail("Unexpected fixture")
+            }
+            XCTAssertNil(RemoteFileProtocol.decode(type: message.type, payload: bytes))
+            let decoded = try XCTUnwrap(RemoteFileProtocol.decode(type: message.type, payload: bytes, extended: true))
+            XCTAssertEqual(RemoteFileProtocol.encode(decoded, extended: true), bytes)
+            if message.type == .remoteFileWindow {
+                bytes.storeLittleEndian(UInt64(2097153), at: 48)
+                XCTAssertNil(RemoteFileProtocol.decode(type: message.type, payload: bytes, extended: true))
+            }
+        }
     }
 
     func testRemoteFileParserBoundsPrefixBeforeAllocation() throws {
@@ -504,20 +546,468 @@ final class RemoteFeatureCodecTests: XCTestCase {
         XCTAssertEqual(credit.chunk, 1)
     }
 
+    func testRemoteFileRateFollowsPresentationAndStopsOnLoss() {
+        var pacing = RemoteFileMediaPacing()
+        pacing.begin(now: 0, extended: true)
+        func sample(_ now: Double, _ sequence: UInt32, age: UInt16 = 0, drops: UInt16 = 0) -> Double {
+            pacing.pong(now: now, milliseconds: 20)
+            pacing.received(bytes: 4096)
+            pacing.feedback(now: now, presented: sequence, queueAge: age, drops: drops)
+            return pacing.rate(now: now, unsettled: false)
+        }
+        XCTAssertEqual(sample(0, 0), 0)
+        XCTAssertEqual(sample(1, 1), 1_000_000)
+        XCTAssertEqual(sample(1.25, 2), 2_000_000)
+        XCTAssertEqual(sample(1.5, 3, age: 70), 1_000_000)
+        XCTAssertEqual(sample(1.51, 4, drops: 1), 0)
+        XCTAssertEqual(sample(2, 5), 500_000)
+        XCTAssertEqual(sample(3, 5), 0)
+        XCTAssertEqual(sample(4, 6, age: 101), 0)
+    }
+
+    func testRemoteFileRateHalvesOnRttPressureBeforeNextGrowthInterval() {
+        var pacing = RemoteFileMediaPacing()
+        func sample(_ now: Double, _ rtt: Double?, drops: UInt16 = 0) -> Double {
+            if let rtt { pacing.pong(now: now, milliseconds: rtt) }
+            pacing.received(bytes: 4096)
+            pacing.feedback(now: now, presented: UInt32(now * 100) + 1, queueAge: 0, drops: drops)
+            return pacing.rate(now: now, unsettled: false)
+        }
+        XCTAssertEqual(sample(0, nil), 0)
+        XCTAssertEqual(sample(1, 20), 1_000_000)
+        XCTAssertEqual(sample(2, 20), 1_000_000)
+        pacing.begin(now: 2, extended: true)
+        XCTAssertEqual(sample(3, nil), 1_000_000)
+        XCTAssertEqual(sample(4, 20), 2_000_000)
+        XCTAssertEqual(sample(4.1, 80), 1_000_000)
+        XCTAssertEqual(sample(4.2, 110), 0)
+        XCTAssertEqual(sample(5, 20), 500_000)
+        XCTAssertEqual(sample(5.1, nil, drops: 1), 0)
+        for i in 6...15 { _ = sample(Double(i), 20) }
+        XCTAssertEqual(pacing.rate(now: 15, unsettled: false), 40_000_000)
+        pacing.begin(now: 15, extended: true)
+        XCTAssertEqual(pacing.rate(now: 15, unsettled: false), 1_000_000)
+        XCTAssertEqual(sample(18, nil), 0)
+    }
+
     func testRemoteFilePacingSuspendsForQualityAndStaleVideo() {
         var pacing = RemoteFileMediaPacing()
-        pacing.feedback(now: 0, presented: 0, queueAge: 0, drops: 0)
-        pacing.received(bytes: 1_000_000)
-        pacing.feedback(now: 1, presented: 10, queueAge: 0, drops: 0)
-        XCTAssertEqual(pacing.rate(now: 1, unsettled: false), 100_000)
-        XCTAssertEqual(pacing.rate(now: 1, unsettled: true), 0)
-        XCTAssertEqual(pacing.rate(now: 4, unsettled: false), 0)
+        pacing.begin(now: 0, extended: true)
+        for i in 1...10 {
+            let now = Double(i)
+            pacing.pong(now: now, milliseconds: 20)
+            pacing.feedback(now: now, presented: 7, queueAge: 0, drops: 0)
+            XCTAssertGreaterThan(pacing.rate(now: now, unsettled: false), 0)
+        }
+        XCTAssertEqual(pacing.rate(now: 10, unsettled: true), 0)
+        pacing.pong(now: 13, milliseconds: 20)
+        XCTAssertEqual(pacing.rate(now: 13, unsettled: false), 0)
+        pacing.received(bytes: 1)
+        pacing.feedback(now: 13, presented: 7, queueAge: 0, drops: 0)
+        XCTAssertEqual(pacing.rate(now: 13, unsettled: false), 0)
+    }
+
+    func testFeedbackGapRestartsRateAndBurstInBothModes() {
+        for extended in [false, true] {
+            var pacing = RemoteFileMediaPacing()
+            pacing.begin(now: 0, extended: extended)
+            func sample(_ now: Double) {
+                pacing.pong(now: now, milliseconds: 20)
+                pacing.feedback(now: now, presented: 1, queueAge: 0, drops: 0)
+            }
+            for tick in 0...6 { sample(Double(tick)) }
+            XCTAssertEqual(pacing.bytesPerSecond, 40_000_000)
+            let burst = extended ? 65_536 : 16_384
+            func delay(_ bytes: Int, _ now: Double) -> Double {
+                let rate = pacing.bytesPerSecond
+                return pacing.delay(bytes: bytes, now: now, rate: rate, extended: extended)
+            }
+            XCTAssertEqual(delay(burst, 6), 0)
+            XCTAssertEqual(delay(1, 6.5), 0)
+            sample(9)
+            XCTAssertEqual(pacing.rate(now: 9, unsettled: false), 1_000_000)
+            XCTAssertEqual(delay(1, 9), 0)
+            XCTAssertEqual(delay(burst - 1, 9), 0)
+            XCTAssertGreaterThan(delay(1, 9), 0)
+            sample(9.1)
+            XCTAssertEqual(pacing.bytesPerSecond, 1_000_000)
+            sample(9.25)
+            XCTAssertEqual(pacing.bytesPerSecond, 2_000_000)
+        }
+    }
+
+    func testShortWritesRetainAFullExtendedChunkAtTheFloor() {
+        var pacing = RemoteFileMediaPacing()
+        pacing.begin(now: 0, extended: true)
+        for _ in 0..<64 {
+            XCTAssertEqual(pacing.delay(bytes: 1024, now: 0, rate: 64_000, extended: true), 0)
+        }
+        XCTAssertGreaterThan(pacing.delay(bytes: 1, now: 0, rate: 64_000, extended: true), 0)
+    }
+
+    func testRemoteFileBurstIsBounded() {
+        var pacing = RemoteFileMediaPacing()
+        pacing.begin(now: 0, extended: true)
+        func delay(_ now: Double) -> Double {
+            pacing.delay(bytes: 65536, now: now, rate: 40_000_000, extended: true)
+        }
+        XCTAssertEqual(delay(0), 0)
+        XCTAssertGreaterThan(delay(0), 0)
+        for _ in 0..<8 { XCTAssertEqual(delay(1), 0) }
+        XCTAssertGreaterThan(delay(1), 0)
+    }
+
+    func testSmallTailCanFinishIfReceiverNeedsNoMoreCreditAfterRateCut() {
+        var flight = RemoteFileFlight()
+        for _ in 0..<15 { flight.sent(bytes: 1500, now: 0) }
+        // A new window is optional when the remaining bytes fit in the unused slots.
+        XCTAssertGreaterThanOrEqual(flight.available(rate: 64_000), 17)
+    }
+
+    func testRemoteUploadQueueAndCompletion() {
+        for mbps in [1, 10, 100] {
+            for ms in [20, 80, 200] {
+                for cadence in [8, 16] {
+                    let link = Double(mbps) * 125_000
+                    let trip = Double(ms) / 1000
+                    var pacing = RemoteFileMediaPacing()
+                    var flight = RemoteFileFlight()
+                    var now = 0.0, tail = 0.0, longest = 0.0, ping = 0.0, tick = 0.0
+                    var pong = Double.infinity
+                    var credits: [(time: Double, count: Int)] = []
+                    var sent = 0, chunks = 0, size = 0
+                    let length = 16 * 1024 * 1024
+                    pacing.pong(now: 0, milliseconds: Double(ms))
+                    pacing.begin(now: 0, extended: true)
+                    while sent < length && now < 600 {
+                        if now >= pong {
+                            pacing.pong(now: now, milliseconds: (pong - ping + 1) * 1000)
+                            pong = .infinity
+                        }
+                        if now >= ping {
+                            pong = max(tail, now) + trip
+                            ping += 1
+                        }
+                        if now >= tick {
+                            pacing.feedback(now: now, presented: 1, queueAge: 0, drops: 0)
+                            tick += 0.5
+                        }
+                        while let first = credits.first, first.time <= now {
+                            flight.consume(count: first.count, now: now, baseline: pacing.baseline)
+                            credits.removeFirst()
+                        }
+                        let rate = pacing.rate(now: now, unsettled: false)
+                        var next = min(tick, pong, ping, credits.first?.time ?? .infinity)
+                        if size == 0 {
+                            size = min(length - sent, flight.available(rate: pacing.bytesPerSecond))
+                            if size > 0 { flight.sent(bytes: size, now: now) }
+                        }
+                        if rate > 0, size > 0 {
+                            let delay = pacing.delay(bytes: size, now: now, rate: min(rate, flight.ceiling), extended: true)
+                            if delay == 0 {
+                                sent += size
+                                chunks += 1
+                                tail = max(tail, now) + Double(size + 83) / link
+                                size = 0
+                                longest = max(longest, tail - now)
+                                if chunks % cadence == 0 { credits.append((tail + trip, cadence)) }
+                                continue
+                            }
+                            next = min(next, now + max(0.000001, delay))
+                        }
+                        now = next
+                    }
+                    XCTAssertEqual(sent, length)
+                    XCTAssertLessThan(longest, 0.27)
+                    print("Upload", mbps, ms, cadence, longest, tail + trip)
+                }
+            }
+        }
     }
 
     #if targetEnvironment(simulator)
+    @MainActor func testFocusBackgroundReportsPendingDownloadBeforeDemotion() async throws {
+        let focus = FocusCoordinator.forTesting(primary: NetworkManager(role: .secondaryRemote))
+        let network = focus.primary
+        defer { network.stopForTesting(); focus.secondary.stopForTesting() }
+        let request = expectation(description: "File request sent")
+        network.controlSendForAudioTesting = { data, done in
+            if data[5] == WireMessageType.remoteFileControl.rawValue { request.fulfill() }
+            done(nil)
+        }
+        let owner = network.beginRemoteClipboardForTesting(remoteFiles: true)
+        let slot = try XCTUnwrap(focus.connect(.one, route: .wifi))
+        XCTAssertTrue(focus.authenticate(slot, transport: owner.generation,
+            peer: try XCTUnwrap(TrustedPeerReference(String(repeating: "1", count: 64)))))
+        focus.claimSurface("scene")
+        let binding = try XCTUnwrap(focus.binding)
+        focus.contextReady(binding)
+        focus.presented(binding)
+        let ready = expectation(description: "File controls available")
+        let observed = network.$remoteFileCanStart.first(where: { $0 }).sink { _ in ready.fulfill() }
+        defer { observed.cancel() }
+        await fulfillment(of: [ready], timeout: 5)
+        network.requestRemoteFiles(scope: network.transferActionScope)
+        await fulfillment(of: [request], timeout: 5)
+        let note = expectation(description: "Download interrupted")
+        let notice = network.$interruptedRemoteFiles.compactMap { $0 }.first().sink { value in
+            XCTAssertFalse(value.outgoing)
+            XCTAssertEqual(value.published, 0)
+            note.fulfill()
+        }
+        defer { notice.cancel() }
+        focus.appLifecycleChanged(active: false)
+        await fulfillment(of: [note], timeout: 5)
+    }
+
+    func testFeedbackLossAndRepeatedPausesDoNotMoveTheDeadline() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = DataTransferManager(generation: 1, directory: root,
+            remoteWindowSender: { _, done in done(true) }) { _, done in done(true) }
+        defer { manager.retire(); manager.drainRemoteIOForTesting() }
+        var failure: String?
+        manager.changed = { if $0.phase == .failed { failure = TransferPresentation.failure($0) } }
+        let id = UUID()
+        XCTAssertTrue(manager.post(.init(kind: .offer, generation: 5, id: id, files: [.init(name: "a", length: 4)])))
+        manager.drainRemoteIOForTesting()
+        manager.decide(true)
+        manager.drainRemoteIOForTesting()
+        manager.drainRemoteIOForTesting()
+        let start = ProcessInfo.processInfo.systemUptime
+        for offset in [1, 20, 30, 290, 301] {
+            manager.checkRemoteDeadline(now: start + Double(offset), paused: offset != 20)
+            manager.drainRemoteIOForTesting()
+            if offset < 300 { XCTAssertNil(failure) }
+        }
+        XCTAssertEqual(failure, "File transfer timed out. Try again.")
+    }
+
     @MainActor func testRemoteFileRealWriterKeepsGrantDuringUIPauseAndReleasesOnBackground() async throws {
-        let network = NetworkManager()
+        try await checkFileWriter(.pad)
+    }
+
+    @MainActor func testPhoneGrantRequiresActiveControlAndEndsOnBackground() async throws {
+        try await checkFileWriter(.phone)
+    }
+
+    @MainActor func testPhoneUploadUsesAcceptedCreditOnTheWriter() async throws {
+        try await checkPhoneUpload()
+    }
+
+    @MainActor func testQueuedUploadWaitsForDeadlineVerdictBeforeResuming() async throws {
+        for queued in [true, false] {
+            try await checkPhoneUpload(resumeAfter: 10, queued: queued)
+            try await checkPhoneUpload(resumeAfter: 121, queued: queued)
+        }
+    }
+
+    @MainActor private func checkPhoneUpload(resumeAfter: TimeInterval? = nil, queued: Bool = true) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let source = root.appendingPathComponent("sample.bin")
+        let bytes = Data(repeating: 7, count: 65536)
+        try bytes.write(to: source)
+        let network = NetworkManager(receivedFilesDirectory: root.appendingPathComponent("received"),
+                                     capabilities: .init(family: .phone))
+        defer { network.stopForTesting(); try? FileManager.default.removeItem(at: root) }
+        network.transferReceiveForTesting = { _, _ in }
         let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.setConnectionIdentityForTesting(verified: true)
+        let request = expectation(description: "Grant requested")
+        let offered = expectation(description: "Upload offered")
+        let expired = (resumeAfter ?? 0) >= 120
+        let sent = expectation(description: "Initial credit paced or expired")
+        var releasePing: (() -> Void)?
+        var received = Data()
+        var requestID: UInt64?
+        var offer: TransferPacket?
+        network.controlSendForAudioTesting = { data, done in
+            if queued, resumeAfter != nil, offer != nil, data[5] == WireMessageType.ping.rawValue, releasePing == nil {
+                releasePing = { done(nil) }
+                return
+            }
+            defer { done(nil) }
+            guard let type = WireMessageType(rawValue: data[5]),
+                  let message = RemoteFileProtocol.decode(type: type, payload: Data(data.dropFirst(16)), extended: true) else { return }
+            switch message {
+            case .control(.requestGrant, let id, _, _):
+                requestID = id
+                request.fulfill()
+            case .packet(_, let packet) where packet.kind == .offer:
+                offer = packet
+                offered.fulfill()
+            case .packet(_, let packet) where packet.kind == .chunk:
+                received.append(packet.bytes)
+                XCTAssertEqual(received, bytes.prefix(received.count))
+                XCTAssertLessThanOrEqual(received.count, 25000)
+                if packet.chunkIndex == 15 { sent.fulfill() }
+            case .packet(_, let packet) where packet.kind == .cancel:
+                XCTAssertTrue(expired)
+                sent.fulfill()
+            default: break
+            }
+        }
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 0x80103, requestRemoteFiles: true)
+        network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: 12, desktopEpoch: 1,
+            left: 0, top: 0, width: 100, height: 100), keyframe: true)
+        let ready = expectation(description: "Phone file controls available")
+        let subscription = network.$remoteFileCanStart.first(where: { $0 }).sink { _ in ready.fulfill() }
+        defer { subscription.cancel() }
+        await fulfillment(of: [ready], timeout: 5)
+        network.sendTransferFiles([source], scope: network.transferActionScope)
+        await fulfillment(of: [request], timeout: 5)
+        let grant = UUID()
+        func deliver(_ message: RemoteFileProtocol.Message) throws {
+            let payload = try XCTUnwrap(RemoteFileProtocol.encode(message, extended: true))
+            network.receiveMirrorWireForTesting(type: message.type, payload: payload,
+                                                generation: owner.generation, connection: owner.connection)
+        }
+        try deliver(.state(phase: .granted, requestId: XCTUnwrap(requestID), reason: .none, directions: .both, grantId: grant))
+        await fulfillment(of: [offered], timeout: 5)
+        let batch = try XCTUnwrap(offer)
+        let manager = try XCTUnwrap(network.remoteFileManagerForTesting)
+        if queued, resumeAfter != nil {
+            network.enqueueTransferWireForTesting(bulk: false) { XCTAssertNil($0) }
+            for _ in 0..<2 { network.networkQueueForTesting.sync {} }
+            XCTAssertNotNil(releasePing)
+        }
+        network.setRemoteFilePacingForTesting(healthy: queued)
+        try deliver(.packet(grantId: grant, transfer: .init(kind: .response, generation: batch.generation,
+                                                            id: batch.id, accepted: true)))
+        try deliver(.window(grantId: grant, offerId: batch.id, fileIndex: 0, consumedOffset: 0,
+                            maxOffset: 65536, maxChunkIndexExclusive: 32))
+        if let resumeAfter {
+            manager.drainRemoteIOForTesting()
+            for _ in 0..<2 { network.networkQueueForTesting.sync {} }
+            XCTAssertEqual(network.hasReservedRemoteFileWriteForTesting, queued)
+            if queued {
+                network.setRemoteFilePacingForTesting(healthy: false)
+                try XCTUnwrap(releasePing)()
+                network.networkQueueForTesting.sync {}
+            }
+            let gate = DispatchSemaphore(value: 0)
+            defer { gate.signal() }
+            manager.enqueueIOForTesting { XCTAssertEqual(gate.wait(timeout: .now() + 5), .success) }
+            let now = ProcessInfo.processInfo.systemUptime + resumeAfter
+            network.networkQueueForTesting.sync { network.connectionControlNowForTesting = { now } }
+            network.setRemoteFilePacingForTesting(healthy: true)
+            network.networkQueueForTesting.sync { XCTAssertTrue(received.isEmpty) }
+        }
+        await fulfillment(of: [sent], timeout: 5)
+        if expired {
+            XCTAssertTrue(received.isEmpty)
+            manager.drainRemoteIOForTesting()
+            XCTAssertNil(manager.activeTransferID)
+        }
+    }
+
+    @MainActor func testRemotePacedReplacementsAndCancelSettleOnce() async throws {
+        try await checkPacedWrites(revoke: false)
+    }
+
+    @MainActor func testScheduledWriteSettlesOnceOnRevocation() async throws {
+        try await checkPacedWrites(revoke: true)
+    }
+
+    @MainActor private func checkPacedWrites(revoke: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appendingPathComponent("item")
+        try Data([1]).write(to: file)
+        let network = NetworkManager(receivedFilesDirectory: root.appendingPathComponent("received"))
+        defer { network.stopForTesting(); try? FileManager.default.removeItem(at: root) }
+        network.transferReceiveForTesting = { _, _ in }
+        let request = expectation(description: "Request written")
+        let offer = expectation(description: "Offer written")
+        let cancelled = revoke ? nil : expectation(description: "Remote cancellation sent")
+        var id: UInt64?
+        var batch: TransferPacket?
+        network.controlSendForAudioTesting = { data, done in
+            defer { done(nil) }
+            guard let type = WireMessageType(rawValue: data[5]),
+                  let message = RemoteFileProtocol.decode(type: type, payload: Data(data.dropFirst(16))) else { return }
+            switch message {
+            case .control(.requestGrant, let value, _, _): id = value; request.fulfill()
+            case .packet(_, let packet) where packet.kind == .offer: batch = packet; offer.fulfill()
+            case .packet(_, let packet) where packet.kind == .cancel:
+                XCTAssertEqual(packet.id, batch?.id)
+                XCTAssertFalse(revoke)
+                cancelled?.fulfill()
+            default: break
+            }
+        }
+        let owner = network.beginRemoteClipboardForTesting(remoteFiles: true)
+        let ready = expectation(description: "Remote files ready")
+        let readyObserver = network.$remoteFileCanStart.first(where: { $0 }).sink { _ in ready.fulfill() }
+        let shown = expectation(description: "Offer displayed")
+        let shownObserver = network.$transferSnapshot.first { $0.phase == .offering }.sink { _ in shown.fulfill() }
+        defer { readyObserver.cancel(); shownObserver.cancel() }
+        await fulfillment(of: [ready], timeout: 5)
+        network.sendTransferFiles([file], scope: network.transferActionScope)
+        await fulfillment(of: [request], timeout: 5)
+        let grant = UUID()
+        let reply = RemoteFileProtocol.Message.state(phase: .granted, requestId: try XCTUnwrap(id), reason: .none,
+                                                       directions: .both, grantId: grant)
+        network.receiveMirrorWireForTesting(type: reply.type, payload: try XCTUnwrap(RemoteFileProtocol.encode(reply)),
+                                            generation: owner.generation, connection: owner.connection)
+        await fulfillment(of: [offer, shown], timeout: 5)
+        let active = try XCTUnwrap(batch)
+        let chunk = TransferPacket(kind: .chunk, generation: active.generation, id: active.id, bytes: Data([1]))
+        var results: [Int] = []
+        if revoke {
+            let frozen = ProcessInfo.processInfo.systemUptime
+            network.networkQueueForTesting.sync { network.connectionControlNowForTesting = { frozen } }
+            network.setRemoteFilePacingForTesting(healthy: true)
+            var full = chunk
+            full.bytes = Data(count: 8192)
+            let settled = expectation(description: "Two submitted and one scheduled write settled")
+            settled.expectedFulfillmentCount = 3
+            for i in 1...3 {
+                network.sendRemoteFileForTesting(.packet(grantId: grant, transfer: full)) { ok in
+                    if i == 3 { XCTAssertFalse(ok) }
+                    results.append(i)
+                    settled.fulfill()
+                }
+            }
+            let revoked = RemoteFileProtocol.Message.state(phase: .revoked, requestId: 0, reason: .scopeLost,
+                                                           directions: .none, grantId: grant)
+            network.receiveMirrorWireForTesting(type: revoked.type, payload: try XCTUnwrap(RemoteFileProtocol.encode(revoked)),
+                                                generation: owner.generation, connection: owner.connection)
+            await fulfillment(of: [settled], timeout: 5)
+            network.networkQueueForTesting.sync { XCTAssertEqual(results.sorted(), [1, 2, 3]) }
+            return
+        }
+        for i in 1...2 {
+            network.sendRemoteFileForTesting(.packet(grantId: grant, transfer: chunk)) { ok in
+                XCTAssertFalse(ok)
+                results.append(i)
+            }
+        }
+        XCTAssertEqual(results, [1])
+        network.cancelTransfer(scope: network.transferActionScope)
+        network.networkQueueForTesting.sync {}
+        XCTAssertEqual(results, [1, 2])
+        let cancellation = try XCTUnwrap(cancelled)
+        await fulfillment(of: [cancellation], timeout: 5)
+        XCTAssertEqual(results, [1, 2])
+        XCTAssertEqual(network.wifiLifecycleSnapshotForTesting().authenticatedGeneration, owner.generation)
+    }
+
+    @MainActor func testRequestExpiresWithoutVideoFeedback() async throws {
+        try await checkFileWriter(.pad, expire: true)
+    }
+
+    @MainActor func testPhonePanelDismissalDoesNotBackgroundTheNextFileRequest() async throws {
+        try await checkFileWriter(.phone, dismiss: true)
+    }
+
+    @MainActor private func checkFileWriter(_ family: ClientDeviceCapabilities.Family, expire: Bool = false,
+                                            dismiss: Bool = false) async throws {
+        let network = NetworkManager(capabilities: .init(family: family))
+        let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.setConnectionIdentityForTesting(verified: true, hostID: Data(repeating: 1, count: 16))
         defer { network.stopForTesting() }
         var writes: [Data] = []
         network.controlSendForAudioTesting = { data, done in writes.append(data); done(nil) }
@@ -546,6 +1036,20 @@ final class RemoteFeatureCodecTests: XCTestCase {
         guard case let .control(.requestGrant, request, .both, _)? = controls().first else {
             return XCTFail("Expected RequestGrant on the authenticated writer")
         }
+        if expire {
+            let expired = expectation(description: "Independent deadline reached")
+            let timeout = network.$remoteFileStatus.first { $0 == "The PC did not answer the file request in time." }
+                .sink { _ in expired.fulfill() }
+            defer { timeout.cancel() }
+            try network.networkQueueForTesting.sync {
+                let tick = try XCTUnwrap(network.remoteFileTimerTickForTesting)
+                network.connectionControlNowForTesting = { ProcessInfo.processInfo.systemUptime + 61 }
+                tick()
+            }
+            await fulfillment(of: [expired], timeout: 5)
+            XCTAssertFalse(network.remoteFileWaiting)
+            return
+        }
         let grant = UUID()
         let reply = RemoteFileProtocol.Message.state(phase: .granted, requestId: request, reason: .none,
                                                      directions: .both, grantId: grant)
@@ -568,7 +1072,30 @@ final class RemoteFeatureCodecTests: XCTestCase {
                 RemoteInputResetCommand.decode(Data($0.dropFirst(16)))?.reason == 0 }
         }
         XCTAssertTrue(sentFocusReset)
-        network.backgroundRemoteFilesForTesting()
+        XCTAssertNil(network.interruptedRemoteFiles)
+        if dismiss {
+            let released = expectation(description: "Panel closed in foreground")
+            let observer = network.$remoteFileWaiting.drop(while: { !$0 }).first { !$0 }.sink { _ in released.fulfill() }
+            defer { observer.cancel() }
+            input.suspend(reason: 2)
+            await fulfillment(of: [released], timeout: 5)
+            XCTAssertNil(network.interruptedRemoteFiles)
+            XCTAssertTrue(network.remoteFileCanStart)
+            return
+        }
+        let interrupted = expectation(description: "Pending download interrupted")
+        let notice = network.$interruptedRemoteFiles.compactMap { $0 }.first().sink { value in
+            XCTAssertFalse(value.outgoing)
+            XCTAssertEqual(value.published, 0)
+            interrupted.fulfill()
+        }
+        defer { notice.cancel() }
+        if family == .pad {
+            network.applicationWillResignActive()
+            input.suspend(reason: 2)
+        }
+        network.applicationDidEnterBackground()
+        await fulfillment(of: [interrupted], timeout: 5)
         for _ in 0..<3 { network.networkQueueForTesting.sync {} }
         guard case let .control(.release, _, _, released)? = controls().last else {
             return XCTFail("Background must release the grant")
@@ -578,6 +1105,13 @@ final class RemoteFeatureCodecTests: XCTestCase {
         network.requestRemoteFiles(scope: scope)
         for _ in 0..<3 { network.networkQueueForTesting.sync {} }
         XCTAssertEqual(controls().count, 3)
+        network.setConnectionIdentityForTesting(verified: true, hostID: Data(repeating: 2, count: 16))
+        network.applicationDidBecomeActive()
+        network.networkQueueForTesting.sync {}
+        let cleared = expectation(description: "No previous transfer on the other PC")
+        let observer = network.$interruptedRemoteFiles.first(where: { $0 == nil }).sink { _ in cleared.fulfill() }
+        defer { observer.cancel() }
+        await fulfillment(of: [cleared], timeout: 5)
     }
 
     func testRemoteFileFakeHostUploadWaitsForCreditAndResendStartsAtZero() throws {
@@ -649,6 +1183,300 @@ final class RemoteFeatureCodecTests: XCTestCase {
             XCTFail("Expected DS5 transfer data")
             return false
         }
+    }
+
+    func testAdmittedFileAckCountsBeforeRetirementWithoutSendingEnd() throws {
+        for index: UInt16 in [0, 1] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let source = root.appendingPathComponent("empty")
+            try Data().write(to: source)
+            var sent: [TransferKind] = []
+            let manager = DataTransferManager(generation: 4, directory: root.appendingPathComponent("received"),
+                remoteWindowSender: { _, done in done(true) }) { packet, done in
+                sent.append(packet.kind)
+                done(true)
+            }
+            manager.sendFiles([source])
+            manager.drainRemoteIOForTesting()
+            let id = try XCTUnwrap(manager.activeTransferID)
+            XCTAssertTrue(manager.post(.init(kind: .response, generation: 4, id: id, accepted: true)))
+            manager.drainRemoteIOForTesting()
+            manager.drainRemoteIOForTesting()
+            XCTAssertEqual(sent, [.offer, .fileEnd])
+            let release = DispatchSemaphore(value: 0)
+            defer { release.signal() }
+            manager.enqueueIOForTesting { XCTAssertEqual(release.wait(timeout: .now() + 5), .success) }
+            let ack = TransferPacket(kind: .fileAck, generation: 4, id: id, fileIndex: index)
+            XCTAssertTrue(manager.post(ack))
+            var count: Int?
+            manager.retire { outgoing, published in
+                XCTAssertTrue(outgoing)
+                count = published
+            }
+            XCTAssertFalse(manager.post(ack))
+            release.signal()
+            manager.drainRemoteIOForTesting()
+            XCTAssertEqual(count, index == 0 ? 1 : 0)
+            XCTAssertEqual(sent, [.offer, .fileEnd])
+        }
+    }
+
+    func testOlderReceiverSkipsRenewalWhenBothLimitsCoverTheTail() throws {
+        for length in [25_000, 25_001, 25_016, 25_017, 16_001] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let source = root.appendingPathComponent("sample")
+            let content = Data(repeating: 2, count: length)
+            try content.write(to: source)
+            var sent: [TransferPacket] = []
+            var release: ((Bool) -> Void)?
+            let manager = DataTransferManager(generation: 4, directory: root.appendingPathComponent("received"),
+                extendedCredit: true, remoteWindowSender: { _, _ in XCTFail("Unexpected credit") }) { packet, done in
+                sent.append(packet)
+                if packet.kind == .chunk { release = done } else { done(true) }
+            }
+            defer { manager.retire(); manager.drainRemoteIOForTesting() }
+            if length == 16_001 {
+                var pacing = RemoteFileMediaPacing()
+                pacing.begin(now: 0, extended: true)
+                pacing.pong(now: 0, milliseconds: 20)
+                for _ in 0..<4 { pacing.pong(now: 1, milliseconds: 60) }
+                XCTAssertEqual(pacing.bytesPerSecond, 64_000)
+                manager.updateRemoteRate(pacing)
+            }
+            manager.sendFiles([source])
+            manager.drainRemoteIOForTesting()
+            let offer = try XCTUnwrap(sent.first)
+            XCTAssertTrue(manager.post(.init(kind: .response, generation: 4, id: offer.id, accepted: true)))
+            var offset: UInt64 = 0, chunks: UInt64 = 0, window: UInt64 = 32
+            func grant() {
+                XCTAssertTrue(manager.postRemoteFileWindow(.init(offer: offer.id, file: 0, consumed: offset,
+                    limit: UInt64(length), chunks: window)) {})
+            }
+            grant()
+            manager.drainRemoteIOForTesting()
+            while let done = release {
+                release = nil
+                let packet = try XCTUnwrap(sent.last)
+                XCTAssertEqual(packet.offset, offset)
+                XCTAssertEqual(packet.chunkIndex, chunks)
+                guard chunks < window, !packet.bytes.isEmpty else { return XCTFail("Invalid chunk") }
+                offset += UInt64(packet.bytes.count)
+                chunks += 1
+                guard offset <= UInt64(length) else { return XCTFail("Exceeded file length") }
+                if window - chunks <= 16, window - chunks < UInt64(length) - offset {
+                    window = chunks + 32
+                    grant()
+                }
+                done(true)
+                manager.drainRemoteIOForTesting()
+            }
+            XCTAssertEqual(window, length == 25_017 ? 48 : 32)
+            XCTAssertEqual(chunks, length == 25_000 ? 16 : 17)
+            XCTAssertEqual(sent.last?.kind, .fileEnd)
+            XCTAssertEqual(sent.last?.bytes, Data(SHA256.hash(data: content)))
+        }
+    }
+
+    func testSmallTailStillWaitsIfEitherCreditLimitIsShort() throws {
+        for (limit, slots) in [(25_001, 32), (25_002, 17)] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let file = root.appendingPathComponent("item")
+            try Data(count: 25_002).write(to: file)
+            var sent: [TransferPacket] = []
+            let manager = DataTransferManager(generation: 4, directory: root.appendingPathComponent("received"),
+                extendedCredit: true, remoteWindowSender: { _, _ in XCTFail("Unexpected credit") }) { packet, done in
+                sent.append(packet)
+                done(true)
+            }
+            defer { manager.retire(); manager.drainRemoteIOForTesting() }
+            manager.sendFiles([file])
+            manager.drainRemoteIOForTesting()
+            let id = try XCTUnwrap(sent.first?.id)
+            XCTAssertTrue(manager.post(.init(kind: .response, generation: 4, id: id, accepted: true)))
+            XCTAssertTrue(manager.postRemoteFileWindow(.init(offer: id, file: 0, consumed: 0,
+                limit: UInt64(limit), chunks: UInt64(slots))) {})
+            for _ in 0..<20 { manager.drainRemoteIOForTesting() }
+            XCTAssertEqual(sent.count, 17)
+            XCTAssertEqual(sent.last?.kind, .chunk)
+            XCTAssertEqual(sent.dropFirst().reduce(0) { $0 + $1.bytes.count }, 25_000)
+        }
+    }
+
+    func testExtendedUploadStopsAtCreditAndRejectsPartialConsumption() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("sample.bin")
+        try Data(repeating: 2, count: 2097153).write(to: source)
+        var sent: [TransferPacket] = []
+        let manager = DataTransferManager(generation: 4, directory: root.appendingPathComponent("received"),
+            extendedCredit: true, remoteWindowSender: { _, _ in XCTFail("Unexpected credit") }) { packet, done in
+            sent.append(packet)
+            done(true)
+        }
+        defer { manager.retire(); manager.drainRemoteIOForTesting() }
+        manager.sendFiles([source])
+        manager.drainRemoteIOForTesting()
+        let offer = try XCTUnwrap(sent.first)
+        XCTAssertTrue(manager.post(.init(kind: .response, generation: 4, id: offer.id, accepted: true)))
+        func credit(_ consumed: UInt64, _ limit: UInt64, _ slots: UInt64) {
+            XCTAssertTrue(manager.postRemoteFileWindow(.init(offer: offer.id, file: 0, consumed: consumed,
+                                                             limit: limit, chunks: slots)) {})
+            for _ in 0..<35 { manager.drainRemoteIOForTesting() }
+        }
+        credit(0, 2097152, 32)
+        XCTAssertEqual(sent.count, 17)
+        XCTAssertLessThanOrEqual(sent.dropFirst().reduce(0) { $0 + $1.bytes.count }, 25000)
+        let first = try XCTUnwrap(sent.dropFirst().first)
+        credit(UInt64(first.bytes.count - 1), 2097153, 32)
+        XCTAssertEqual(sent.last?.kind, .cancel)
+    }
+
+    func testRemoteStorageFullAfterPromptRefusesBeforeGrantingCredit() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var sent: [TransferPacket] = []
+        let manager = DataTransferManager(generation: 1, directory: root,
+            remoteWindowSender: { _, _ in XCTFail("No credit before acceptance") }) { packet, done in
+            sent.append(packet)
+            done(true)
+        }
+        defer { manager.retire(); manager.drainRemoteIOForTesting() }
+        let packet = TransferPacket(kind: .offer, generation: 7, id: UUID(), files: [.init(name: "a", length: 1)])
+        XCTAssertTrue(try postFakeFileMessage(.packet(grantId: UUID(), transfer: packet), to: manager))
+        manager.drainRemoteIOForTesting()
+        let consent = try XCTUnwrap(manager.consentForTesting())
+        for index in 0..<256 { try Data().write(to: root.appendingPathComponent(String(index))) }
+        manager.decide(true, consent: consent)
+        manager.drainRemoteIOForTesting()
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(sent.first?.kind, .response)
+        XCTAssertEqual(sent.first?.accepted, false)
+        XCTAssertEqual(sent.first?.reason, .insufficientStorage)
+        XCTAssertNil(manager.activeTransferID)
+    }
+
+    func testWireNameReachesConsentAndStorageOrGetsAnExplicitRefusal() throws {
+        for name in ["join\u{200D}er", "\u{200D}", "item"] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            if name == "item" { try Data().write(to: root) }
+            var sent: [TransferPacket] = []
+            let manager = DataTransferManager(generation: 1, directory: root,
+                remoteWindowSender: { _, done in done(true) }) { packet, done in
+                sent.append(packet)
+                done(true)
+            }
+            defer { manager.retire(); manager.drainRemoteIOForTesting() }
+            let packet = TransferPacket(kind: .offer, generation: 7, id: UUID(), files: [.init(name: name, length: 1)])
+            XCTAssertTrue(try postFakeFileMessage(.packet(grantId: UUID(), transfer: packet), to: manager))
+            manager.drainRemoteIOForTesting()
+            if name.hasPrefix("join") {
+                let consent = try XCTUnwrap(manager.consentForTesting())
+                manager.decide(true, consent: consent)
+                manager.drainRemoteIOForTesting()
+                XCTAssertTrue(try XCTUnwrap(sent.first).accepted)
+            } else {
+                XCTAssertNil(manager.activeTransferID)
+                XCTAssertEqual(sent.count, 1)
+                XCTAssertEqual(sent.first?.kind, .response)
+                XCTAssertEqual(sent.first?.id, packet.id)
+                XCTAssertEqual(sent.first?.reason, name == "item" ? .destinationUnavailable : .invalidMetadata)
+            }
+        }
+    }
+
+    @MainActor func testExtendedReceiverRejectsReverseCreditOnlyForItsOwnOffer() async throws {
+        for extended in [false, true] {
+            let network = NetworkManager()
+            defer { network.stopForTesting() }
+            network.transferReceiveForTesting = { _, _ in }
+            let request = expectation(description: "Request sent")
+            let picker = expectation(description: "Picker requested")
+            var requestID: UInt64?
+            network.controlSendForAudioTesting = { data, done in
+                defer { done(nil) }
+                guard data[5] == WireMessageType.remoteFileControl.rawValue,
+                      case let .control(op, id, _, _)? = RemoteFileProtocol.decode(type: .remoteFileControl,
+                          payload: Data(data.dropFirst(16))) else { return }
+                requestID = id
+                if op == .requestGrant { request.fulfill() }
+                if op == .requestHostFiles { picker.fulfill() }
+            }
+            let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+            network.beginTransferWriterForTesting()
+            network.beginRemoteMonitorForTesting(acceptedFeatures: extended ? 0x80103 : 0x103, requestRemoteFiles: true)
+            network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: 12, desktopEpoch: 1,
+                left: 0, top: 0, width: 100, height: 100), keyframe: true)
+            let ready = expectation(description: "Files ready")
+            let observed = network.$remoteFileCanStart.first(where: { $0 }).sink { _ in ready.fulfill() }
+            defer { observed.cancel() }
+            await fulfillment(of: [ready], timeout: 5)
+            network.requestRemoteFiles(scope: network.transferActionScope)
+            await fulfillment(of: [request], timeout: 5)
+            let grant = UUID(), id = UUID()
+            func deliver(_ message: RemoteFileProtocol.Message) throws {
+                let payload = try XCTUnwrap(RemoteFileProtocol.encode(message, extended: extended))
+                network.receiveMirrorWireForTesting(type: message.type, payload: payload,
+                                                    generation: owner.generation, connection: owner.connection)
+            }
+            try deliver(.state(phase: .granted, requestId: XCTUnwrap(requestID), reason: .none, directions: .both, grantId: grant))
+            await fulfillment(of: [picker], timeout: 5)
+            try deliver(.state(phase: .hostFilesReady, requestId: XCTUnwrap(requestID), reason: .none,
+                               directions: .toController, grantId: grant))
+            let offered = expectation(description: "Pending consent")
+            let subscription = network.$transferSnapshot.first { $0.phase == .awaitingDecision }.sink { _ in offered.fulfill() }
+            defer { subscription.cancel() }
+            try deliver(.packet(grantId: grant, transfer: .init(kind: .offer, generation: 7, id: id,
+                                                                files: [.init(name: "item", length: 1)])))
+            await fulfillment(of: [offered], timeout: 5)
+            let manager = try XCTUnwrap(network.remoteFileManagerForTesting)
+            for offer in [UUID(), id] {
+                try deliver(.window(grantId: grant, offerId: offer, fileIndex: 0, consumedOffset: 0,
+                                    maxOffset: 1, maxChunkIndexExclusive: 1))
+                manager.drainRemoteIOForTesting()
+                network.networkQueueForTesting.sync {}
+                XCTAssertEqual(network.wifiLifecycleSnapshotForTesting().authenticatedGeneration == owner.generation, offer != id)
+            }
+        }
+    }
+
+    func testExtendedDownloadRenewsAfterEightShortChunksAndRejectsReplay() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        var windows: [DataTransferManager.FileWindow] = []
+        var manager: DataTransferManager!
+        manager = DataTransferManager(generation: 4, directory: root, extendedCredit: true,
+            remoteWindowSender: { window, done in
+                windows.append(window)
+                done(manager.authorizeRemoteWindow(window, beginWrite: true))
+            }) { _, done in done(true) }
+        defer { manager.retire(); manager.drainRemoteIOForTesting(); manager = nil }
+        func drain() { for _ in 0..<4 { manager.drainRemoteIOForTesting() } }
+        var offer = TransferPacket(kind: .offer, generation: 7, id: UUID())
+        offer.files = [.init(name: "sample.bin", length: 2097160)]
+        XCTAssertTrue(manager.post(offer))
+        drain()
+        XCTAssertTrue(windows.isEmpty)
+        manager.decide(true, consent: try XCTUnwrap(manager.consentForTesting()))
+        drain()
+        XCTAssertEqual(windows, [.init(offer: offer.id, file: 0, consumed: 0, limit: 2097152, chunks: 32)])
+        var chunk = TransferPacket(kind: .chunk, generation: 7, id: offer.id, bytes: Data([1]))
+        for i in 0..<8 {
+            XCTAssertEqual(windows.count, 1)
+            chunk.offset = UInt64(i)
+            chunk.chunkIndex = UInt64(i)
+            XCTAssertTrue(manager.post(chunk))
+            drain()
+        }
+        XCTAssertEqual(windows.last, .init(offer: offer.id, file: 0, consumed: 8, limit: 2097160, chunks: 40))
+        XCTAssertFalse(manager.post(chunk))
     }
 
     func testRemoteFileFakeHostUploadFillsTwoSlotsBeforeAcknowledgment() throws {
@@ -794,6 +1622,43 @@ final class RemoteFeatureCodecTests: XCTestCase {
         XCTAssertEqual(sent.last?.kind, .ack)
         XCTAssertEqual(completed?.bytes, UInt64(payload.count))
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(completed?.received.first)), payload)
+    }
+
+    func testRetiringDownloadReportsOnlyPublishedFiles() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID()
+        let manager = DataTransferManager(generation: 1, directory: root,
+            remoteWindowSender: { _, done in done(true) }) { _, done in done(true) }
+        let files = [TransferFile(name: "first", length: 0), TransferFile(name: "second", length: 0)]
+        let checking = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+        manager.changed = { snapshot in
+            if snapshot.phase == .verifying && snapshot.index == 1 {
+                checking.signal()
+                XCTAssertEqual(resume.wait(timeout: .now() + 5), .success)
+            }
+        }
+        XCTAssertTrue(manager.post(.init(kind: .offer, generation: 2, id: id, files: files)))
+        manager.drainRemoteIOForTesting()
+        manager.decide(true, consent: try XCTUnwrap(manager.consentForTesting()))
+        manager.drainRemoteIOForTesting()
+        XCTAssertTrue(manager.post(.init(kind: .fileEnd, generation: 2, id: id,
+                                         bytes: Data(SHA256.hash(data: Data())))))
+        manager.drainRemoteIOForTesting()
+        XCTAssertTrue(manager.post(.init(kind: .fileEnd, generation: 2, id: id, fileIndex: 1,
+                                         bytes: Data(SHA256.hash(data: Data())))))
+        XCTAssertEqual(checking.wait(timeout: .now() + 5), .success)
+        var count: Int?
+        manager.retire { outgoing, published in
+            XCTAssertFalse(outgoing)
+            count = published
+        }
+        resume.signal()
+        manager.drainRemoteIOForTesting()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("second").path))
+        XCTAssertEqual(count, 1)
+        manager.retire { _, _ in XCTFail("Idle owner reported twice") }
+        manager.drainRemoteIOForTesting()
     }
 
     func testRemoteFileFakeHostDownloadsOnlyAfterCurrentConsentAndCleansRevokedStage() throws {
@@ -1097,7 +1962,7 @@ extension RemoteFeatureCodecTests {
             var features = RemoteFeatureNegotiation.trackpadSession()
             XCTAssertTrue(features.begin(now: 0, offerAVC: true))
             let bytes = try XCTUnwrap(features.pong(flags: 0x4000, now: 1, requestRemoteFiles: true))
-            XCTAssertEqual(RemoteFeaturesMessage.decode(bytes)?.features, 0x04000113)
+            XCTAssertEqual(RemoteFeaturesMessage.decode(bytes)?.features, 0x04080113)
             if path == "early" { features.lockLegacyVideo() }
             let result = RemoteFeaturesMessage(features: path == "old" ? 3 : 0x04000003)
             XCTAssertEqual(features.result(flags: 0, payload: result.encode(), now: path == "late" ? 6 : 2), path != "late")

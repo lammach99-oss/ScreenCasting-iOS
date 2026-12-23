@@ -25,27 +25,29 @@ enum RemoteFileProtocol {
 
     static let emptyID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
     static let maxFiles = 32, defaultChunkBytes = 4096, maxChunkBytes = 8192, maxPendingChunks = 2
+    static func chunkLimit(_ extended: Bool) -> Int { extended ? TransferProtocol.maxChunkBytes : maxChunkBytes }
+    static func slots(_ extended: Bool) -> Int { extended ? 32 : maxPendingChunks }
     static let maxFileBytes: UInt64 = 1 << 30, maxBatchBytes: UInt64 = 2 << 30
     private static let controlSize = 32, stateSize = 56, windowSize = 64
     static let packetPrefix = 20
     private static let inner = packetPrefix + 25
     private static let maxOfferBytes = inner + 10 + maxFiles * (12 + TransferProtocol.maxNameBytes)
 
-    static func isValidLength(type: WireMessageType, length: Int) -> Bool {
+    static func isValidLength(type: WireMessageType, length: Int, extended: Bool = false) -> Bool {
         switch type {
         case .remoteFileControl: return length == controlSize
         case .remoteFileState: return length == stateSize
-        case .remoteFilePacket: return (inner...maxOfferBytes).contains(length)
+        case .remoteFilePacket: return (inner...(extended ? inner + 22 + chunkLimit(true) : maxOfferBytes)).contains(length)
         case .remoteFileWindow: return length == windowSize
         default: return false
         }
     }
 
-    static func isValidPacketLength(kind: TransferKind, length: Int) -> Bool {
+    static func isValidPacketLength(kind: TransferKind, length: Int, extended: Bool = false) -> Bool {
         switch kind {
         case .offer: return ((inner + 23)...maxOfferBytes).contains(length)
         case .response: return length == inner + 2
-        case .chunk: return length > inner + 22 && length <= inner + 22 + maxChunkBytes
+        case .chunk: return length > inner + 22 && length <= inner + 22 + chunkLimit(extended)
         case .fileEnd: return length == inner + 42
         case .fileAck: return length == inner + 3
         case .cancel, .ack: return length == inner + 1
@@ -53,7 +55,7 @@ enum RemoteFileProtocol {
         }
     }
 
-    static func encode(_ message: Message) -> Data? {
+    static func encode(_ message: Message, extended: Bool = false) -> Data? {
         var data: Data
         switch message {
         case let .control(operation, requestId, directions, grantId):
@@ -72,13 +74,13 @@ enum RemoteFileProtocol {
             data[13] = directions.rawValue
             writeID(grantId, into: &data, at: 16)
             if isActive(phase) {
-                data.storeLittleEndian(UInt32(maxChunkBytes), at: 32)
+                data.storeLittleEndian(UInt32(chunkLimit(extended)), at: 32)
                 data.storeLittleEndian(UInt16(maxFiles), at: 36)
                 data.storeLittleEndian(maxFileBytes, at: 40)
                 data.storeLittleEndian(maxBatchBytes, at: 48)
             }
         case let .packet(grantId, transfer):
-            guard grantId != emptyID, validTransfer(transfer),
+            guard grantId != emptyID, validTransfer(transfer, extended: extended),
                   let body = try? TransferProtocol.encode(transfer, nameValidator: validV1Name) else { return nil }
             data = Data(count: packetPrefix)
             data[1] = transfer.kind.rawValue
@@ -86,7 +88,7 @@ enum RemoteFileProtocol {
             data.append(body)
         case let .window(grantId, offerId, index, consumed, maxOffset, maxChunkIndex):
             guard validWindow(grantId: grantId, offerId: offerId, index: index, consumed: consumed,
-                              maxOffset: maxOffset, maxChunkIndex: maxChunkIndex) else { return nil }
+                              maxOffset: maxOffset, maxChunkIndex: maxChunkIndex, extended: extended) else { return nil }
             data = Data(count: windowSize)
             writeID(grantId, into: &data, at: 4)
             writeID(offerId, into: &data, at: 20)
@@ -99,8 +101,8 @@ enum RemoteFileProtocol {
         return data
     }
 
-    static func decode(type: WireMessageType, payload: Data, flags: UInt16 = 0) -> Message? {
-        guard flags == 0, isValidLength(type: type, length: payload.count) else { return nil }
+    static func decode(type: WireMessageType, payload: Data, flags: UInt16 = 0, extended: Bool = false) -> Message? {
+        guard flags == 0, isValidLength(type: type, length: payload.count, extended: extended) else { return nil }
         let data = Data(payload)
         guard data[0] == 1, data.loadLittleEndian(UInt16.self, at: 2) == 0 else { return nil }
         switch type {
@@ -120,7 +122,7 @@ enum RemoteFileProtocol {
                   data.loadLittleEndian(UInt16.self, at: 38) == 0,
                   validState(phase, requestId: requestId, reason: reason, directions: directions, grantId: grantId) else { return nil }
             let active = isActive(phase)
-            guard data.loadLittleEndian(UInt32.self, at: 32) == (active ? UInt32(maxChunkBytes) : 0),
+            guard data.loadLittleEndian(UInt32.self, at: 32) == (active ? UInt32(chunkLimit(extended)) : 0),
                   data.loadLittleEndian(UInt16.self, at: 36) == (active ? UInt16(maxFiles) : 0),
                   data.loadLittleEndian(UInt64.self, at: 40) == (active ? maxFileBytes : 0),
                   data.loadLittleEndian(UInt64.self, at: 48) == (active ? maxBatchBytes : 0) else { return nil }
@@ -128,7 +130,7 @@ enum RemoteFileProtocol {
         case .remoteFilePacket:
             let grantId = readID(data, at: 4)
             guard grantId != emptyID, let kind = TransferKind(rawValue: data[1]),
-                  isValidPacketLength(kind: kind, length: data.count) else { return nil }
+                  isValidPacketLength(kind: kind, length: data.count, extended: extended) else { return nil }
             if kind == .offer {
                 let count = Int(data.loadLittleEndian(UInt16.self, at: inner))
                 guard (1...maxFiles).contains(count),
@@ -136,7 +138,7 @@ enum RemoteFileProtocol {
             }
             guard let transfer = try? TransferProtocol.decode(kind, Data(data.dropFirst(packetPrefix)),
                                                                nameValidator: validV1Name),
-                  validTransfer(transfer) else { return nil }
+                  validTransfer(transfer, extended: extended) else { return nil }
             return .packet(grantId: grantId, transfer: transfer)
         case .remoteFileWindow:
             let grantId = readID(data, at: 4), offerId = readID(data, at: 20)
@@ -146,7 +148,7 @@ enum RemoteFileProtocol {
             let maxChunkIndex = data.loadLittleEndian(UInt64.self, at: 56)
             guard data[1] == 0, data.loadLittleEndian(UInt16.self, at: 38) == 0,
                   validWindow(grantId: grantId, offerId: offerId, index: index, consumed: consumed,
-                              maxOffset: maxOffset, maxChunkIndex: maxChunkIndex) else { return nil }
+                              maxOffset: maxOffset, maxChunkIndex: maxChunkIndex, extended: extended) else { return nil }
             return .window(grantId: grantId, offerId: offerId, fileIndex: index, consumedOffset: consumed,
                            maxOffset: maxOffset, maxChunkIndexExclusive: maxChunkIndex)
         default: return nil
@@ -177,14 +179,14 @@ enum RemoteFileProtocol {
     }
 
     private static func validWindow(grantId: UUID, offerId: UUID, index: UInt16, consumed: UInt64,
-                                    maxOffset: UInt64, maxChunkIndex: UInt64) -> Bool {
+                                    maxOffset: UInt64, maxChunkIndex: UInt64, extended: Bool) -> Bool {
         grantId != emptyID && offerId != emptyID && Int(index) < maxFiles
             && consumed <= maxOffset && maxOffset <= maxFileBytes
-            && maxOffset - consumed <= UInt64(maxPendingChunks * maxChunkBytes)
+            && maxOffset - consumed <= UInt64(slots(extended) * chunkLimit(extended))
             && maxChunkIndex <= maxFileBytes && (maxChunkIndex != 0 || maxOffset == 0)
     }
 
-    static func validTransfer(_ transfer: TransferPacket) -> Bool {
+    static func validTransfer(_ transfer: TransferPacket, extended: Bool = false) -> Bool {
         switch transfer.kind {
         case .offer:
             guard (1...maxFiles).contains(transfer.files.count) else { return false }
@@ -205,7 +207,7 @@ enum RemoteFileProtocol {
             }
             return total <= maxBatchBytes
         case .chunk:
-            return (1...maxChunkBytes).contains(transfer.bytes.count) && transfer.chunkIndex < maxFileBytes
+            return (1...chunkLimit(extended)).contains(transfer.bytes.count) && transfer.chunkIndex < maxFileBytes
                 && transfer.offset <= maxFileBytes && UInt64(transfer.bytes.count) <= maxFileBytes - transfer.offset
                 && Int(transfer.fileIndex) < maxFiles
         case .fileEnd:
@@ -218,7 +220,7 @@ enum RemoteFileProtocol {
     }
 
     // DS5 uses the C# V1 name rules and adds normalized, ordinal name checks.
-    private static func validV1Name(_ name: String) -> Bool {
+    static func validV1Name(_ name: String) -> Bool {
         let scalars = name.unicodeScalars
         guard !scalars.allSatisfy({ $0.properties.isWhitespace }),
               scalars.last?.value != 0x2e, scalars.last?.value != 0x20,

@@ -98,6 +98,7 @@ final class WireStreamParser {
     }
 
     private var generation: UInt64
+    private let extendedCredit: () -> Bool
     private let allowsRemoteFiles: () -> Bool
     private let allowsSecureDesktop: () -> Bool
     private let allowsSasAvailability: () -> Bool
@@ -114,6 +115,7 @@ final class WireStreamParser {
     private(set) var maximumDrainChunkObserved = 0
 
     init(generation: UInt64, allowsRemoteFiles: @escaping () -> Bool = { false },
+         extendedCredit: @escaping () -> Bool = { false },
          allowsSecureDesktop: @escaping () -> Bool = { false },
          allowsSasAvailability: @escaping () -> Bool = { false },
          allowsRemoteAudio: @escaping () -> Bool = { false },
@@ -122,6 +124,7 @@ final class WireStreamParser {
          allowsRemoteClipboard: @escaping () -> Bool = { false }) {
         self.generation = generation
         self.allowsRemoteFiles = allowsRemoteFiles
+        self.extendedCredit = extendedCredit
         self.allowsSecureDesktop = allowsSecureDesktop
         self.allowsSasAvailability = allowsSasAvailability
         self.allowsRemoteAudio = allowsRemoteAudio
@@ -209,7 +212,7 @@ final class WireStreamParser {
                     if case .remoteFilePrefix = state, payloadOffset == RemoteFileProtocol.packetPrefix {
                         guard payload[0] == 1, payload[2] == 0, payload[3] == 0,
                               let kind = TransferKind(rawValue: payload[1]),
-                              RemoteFileProtocol.isValidPacketLength(kind: kind, length: header.payloadLength) else {
+                              RemoteFileProtocol.isValidPacketLength(kind: kind, length: header.payloadLength, extended: extendedCredit()) else {
                             state = .failed; payload = Data()
                             onEvent(.failure(.invalidHeader))
                             continue
@@ -335,7 +338,7 @@ final class WireStreamParser {
             }
         } else if (100...109).contains(type.rawValue) {
             guard (101...103).contains(type.rawValue), allowsRemoteFiles(), flags == 0,
-                  RemoteFileProtocol.isValidLength(type: type, length: payloadLength) else {
+                  RemoteFileProtocol.isValidLength(type: type, length: payloadLength, extended: extendedCredit()) else {
                 state = .failed; payload = Data()
                 onEvent(.failure(.invalidHeader))
                 return
@@ -526,6 +529,7 @@ final class WireParserQueueDomain {
     private let parser: WireStreamParser
 
     init(generation: UInt64, queue: DispatchQueue, allowsRemoteFiles: @escaping () -> Bool = { false },
+         extendedCredit: @escaping () -> Bool = { false },
          allowsSecureDesktop: @escaping () -> Bool = { false },
          allowsSasAvailability: @escaping () -> Bool = { false },
          allowsRemoteAudio: @escaping () -> Bool = { false },
@@ -533,7 +537,7 @@ final class WireParserQueueDomain {
          allowsRemoteTargets: @escaping () -> Bool = { false },
          allowsRemoteClipboard: @escaping () -> Bool = { false }) {
         self.queue = queue
-        parser = WireStreamParser(generation: generation, allowsRemoteFiles: allowsRemoteFiles,
+        parser = WireStreamParser(generation: generation, allowsRemoteFiles: allowsRemoteFiles, extendedCredit: extendedCredit,
                                   allowsSecureDesktop: allowsSecureDesktop, allowsSasAvailability: allowsSasAvailability,
                                   allowsRemoteAudio: allowsRemoteAudio, allowsRemoteAVC: allowsRemoteAVC,
                                   allowsRemoteTargets: allowsRemoteTargets,

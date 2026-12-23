@@ -31,9 +31,9 @@ final class PairingReconnectRegressionTests: XCTestCase {
         let credentials = Backing()
         let pins = Backing()
 
-        init(defaults: UserDefaults) {
+        init(defaults: UserDefaults, receivedFilesDirectory: URL? = nil) {
             self.defaults = defaults
-            network = NetworkManager(userDefaults: defaults)
+            network = NetworkManager(userDefaults: defaults, receivedFilesDirectory: receivedFilesDirectory)
             network.installTrustedHostStoresForTesting(credentials: credentials, pins: pins)
         }
 
@@ -69,10 +69,10 @@ final class PairingReconnectRegressionTests: XCTestCase {
         .hostPort(host: .ipv4(.loopback), port: NWEndpoint.Port(rawValue: NetworkManager.remoteControlPort)!)
     }
 
-    private func videoFixture() throws -> (Fixture, () -> Void) {
+    private func videoFixture(receivedFilesDirectory: URL? = nil) throws -> (Fixture, () -> Void) {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        let fixture = Fixture(defaults: defaults)
+        let fixture = Fixture(defaults: defaults, receivedFilesDirectory: receivedFilesDirectory)
         let cleanup = {
             fixture.network.stopForTesting()
             defaults.removePersistentDomain(forName: suite)
@@ -446,8 +446,9 @@ final class PairingReconnectRegressionTests: XCTestCase {
     }
 
     @MainActor func testActiveUploadCodecCancelThenConfirmOnce() async throws {
-        let (fixture, cleanup) = try videoFixture()
-        defer { cleanup() }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let (fixture, cleanup) = try videoFixture(receivedFilesDirectory: root)
+        defer { cleanup(); try? FileManager.default.removeItem(at: root) }
         let network = fixture.network
         let pc = await beginFileSession(fixture)
         let scope = network.transferActionScope
@@ -470,6 +471,9 @@ final class PairingReconnectRegressionTests: XCTestCase {
         await fulfillment(of: [offered], timeout: 2)
         await drainMainQueue()
         XCTAssertFalse(network.remoteFileWaiting)
+        let offeredScope = network.transferActionScope
+        XCTAssertNotNil(offeredScope.transferID)
+        XCTAssertEqual(offeredScope.transferGeneration, scope.generation)
         network.dialForTesting = { _, _ in XCTFail("Cancelled change reconnected") }
         var question: NetworkManager.ReconnectConfirmation?
         network.setRemoteVideoPreference(.compatibility) { question = $0 }
@@ -478,7 +482,7 @@ final class PairingReconnectRegressionTests: XCTestCase {
         try XCTUnwrap(question).cancel()
         question = nil
         XCTAssertEqual(network.transferSnapshot.phase, .offering)
-        XCTAssertEqual(network.transferActionScope, scope)
+        XCTAssertEqual(network.transferActionScope, offeredScope)
         XCTAssertEqual(network.remoteVideo?.settings.codec, .automatic)
         XCTAssertEqual(ClientStreamSettingsStore.remoteVideo(hostID: pc.hostID, defaults: fixture.defaults), .automatic)
         network.setRemoteVideoPreference(.compatibility) { question = $0 }
@@ -581,23 +585,46 @@ final class PairingReconnectRegressionTests: XCTestCase {
 
     @MainActor func testReplacementTransferRequiresFreshConsentAndLifecycleCancelsIt() async throws {
         for background in [false, true] {
-            let (fixture, cleanup) = try videoFixture()
-            defer { cleanup() }
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let (fixture, cleanup) = try videoFixture(receivedFilesDirectory: root)
+            defer { try? FileManager.default.removeItem(at: root) }
             let network = fixture.network
+            network.networkQueueForTesting.sync { network.connectionControlNowForTesting = { 1 } }
             let owner = network.simulateCommittedWifiSessionForTesting()
             network.seedRouteEndpointForTesting()
             network.beginTransferWriterForTesting()
             let (manager, _) = network.transferObserverForTesting()
+            defer { cleanup(); manager.drainRemoteIOForTesting() }
             var failed = ConnectionSwitchState()
             failed.cancel(reason: .connectionLost)
             network.stageConnectionPresentationForTesting(state: failed, request: 1, receivedAt: 0)
             network.dialForTesting = { _, _ in XCTFail("Stale approval reconnected") }
-            func offer() {
-                XCTAssertTrue(manager.post(TransferPacket(kind: .offer, generation: 7, id: UUID(),
-                    files: [TransferFile(name: "sample", length: 1)])))
+            func offerIsLive() -> Bool {
+                let id = UUID(), activity = UUID()
+                let packet = TransferPacket(kind: .offer, generation: 7, id: id,
+                    files: [TransferFile(name: "sample", length: 1)])
+                guard manager.post(packet, activity: activity) else {
+                    XCTFail("Offer refused at queue admission")
+                    return false
+                }
                 manager.drainRemoteIOForTesting()
+                network.connectionStatusTickForTesting()
+                let live = network.wifiLifecycleSnapshotForTesting()
+                guard live.connection === owner.connection, live.generation == owner.generation,
+                      live.authenticatedGeneration == owner.generation,
+                      live.committedGeneration == owner.generation else {
+                    XCTFail("Session retired before reconnect")
+                    return false
+                }
+                guard manager.activeTransferID == id, manager.owns(packet),
+                      manager.transferActivities == Set([activity]),
+                      manager.consentForTesting()?.transferID == id else {
+                    XCTFail("Queued offer did not reach pending consent. Check storage lease and busy response.")
+                    return false
+                }
+                return true
             }
-            offer()
+            guard offerIsLive() else { return }
             var question: NetworkManager.ReconnectConfirmation?
             network.reconnectConnectionOverWifi { question = $0 }
             network.networkQueueForTesting.sync {}
@@ -605,7 +632,9 @@ final class PairingReconnectRegressionTests: XCTestCase {
             let first = try XCTUnwrap(question)
             manager.cancel()
             manager.drainRemoteIOForTesting()
-            offer()
+            XCTAssertTrue(manager.transferActivities.isEmpty)
+            guard offerIsLive() else { return }
+            question = nil
             first.reconnect()
             network.networkQueueForTesting.sync {}
             await drainMainQueue()
@@ -644,7 +673,7 @@ final class PairingReconnectRegressionTests: XCTestCase {
                 XCTAssertNotEqual(features & RemoteFeatureNegotiation.remoteAudioFeature, 0)
                 if phone {
                     XCTAssertEqual(features & 0x1f, RemoteFeatureNegotiation.trackpadFeatures)
-                    XCTAssertEqual(features & RemoteFeatureNegotiation.remoteFileFeature, 0)
+                    XCTAssertEqual(features & 0x80100, 0x80100)
                 }
                 request.fulfill()
             }

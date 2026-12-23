@@ -2070,6 +2070,7 @@ enum PhonePanelSection: String, CaseIterable {
     @StateObject private var viewport = LocalViewportControls()
     @State private var panel = false
     @State private var panelPresented = false
+    @State private var showingFiles = false
     @State private var frameGeneration: UInt64?
     @State private var afterPanel: PanelAction?
     @State private var guide = false
@@ -2237,6 +2238,7 @@ enum PhonePanelSection: String, CaseIterable {
                     showQuality = false
                     confirmDisconnect = false
                     actionRevision = nil
+                    showingFiles = false
                     panel = false
                     keyboard.dismiss()
                     command = nil
@@ -2520,6 +2522,9 @@ enum PhonePanelSection: String, CaseIterable {
                         command = .shutdown
                     }.disabled(paused)
                 }
+                if network.isRemoteControlSession && network.remoteInputFeatures & RemoteFeatureNegotiation.remoteFileFeature != 0 {
+                    Button("Files") { showingFiles = true }
+                }
                 NavigationLink("Settings") { SettingsView(networkManager: network) }
                 Button("Disconnect", role: .destructive) { command = .disconnect }
             }
@@ -2541,6 +2546,9 @@ enum PhonePanelSection: String, CaseIterable {
                 }
             }
             .environment(\.defaultMinListRowHeight, 44)
+            .sheet(isPresented: $showingFiles) {
+                TransferCenterSheet(networkManager: network).modifier(PhonePrivacyCover())
+            }
             .navigationTitle("Session")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { panel = false } }

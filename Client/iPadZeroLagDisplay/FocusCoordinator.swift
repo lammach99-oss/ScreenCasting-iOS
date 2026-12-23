@@ -194,6 +194,9 @@ final class FocusSurfaceLifetime {
     func releaseSurface(_ scene: String) {
         if suspendedScene == scene { suspendedScene = nil }
         guard model.surfaceOwner == scene else { return }
+        if PairSession.shared.focus === self, !PairSession.shared.hasActiveScene {
+            prepareForFileInterruption()
+        }
         model.releaseSurface(scene)
         reconcile()
         thumbnails.removeAll()
@@ -334,11 +337,17 @@ final class FocusSurfaceLifetime {
         (try? timeline.export(hasSecondary: pairActive) { primary.singleSessionDiagnostics() }) ?? Data()
     }
 
+    private func prepareForFileInterruption() {
+        guard let binding, binding.ticket == outputLease else { return }
+        manager(binding.ticket.ordinal).endRemoteFileControl(generation: binding.transport, background: true)
+    }
+
     func appLifecycleChanged(active: Bool) {
         guard sceneActive != active else { return }
         sceneActive = active
         let effects = active ? lifecycle.foreground(hasSecondary: model[.two].route != nil)
             : lifecycle.background(primary: primary.focusRoute(model[.one].route), secondary: model[.two].route)
+        if !active { prepareForFileInterruption() }
         if !active, let scene = model.surfaceOwner {
             suspendedScene = scene
             model.releaseSurface(scene)

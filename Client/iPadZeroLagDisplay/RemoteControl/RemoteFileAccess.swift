@@ -156,33 +156,127 @@ struct RemoteFileAccess {
 }
 
 struct RemoteFileMediaPacing {
-    private var bytes = 0
-    private var lastSample: TimeInterval?
+    private var receivedVideo = false
     private var lastPresented: UInt32?
     private var healthyAt: TimeInterval?
-    private var bytesPerSecond = 0.0
-    private(set) var nextWrite: TimeInterval = 0
+    private var lastFeedback: TimeInterval?
+    private var extended = false
+    private var samples: [(time: TimeInterval, rtt: Double)] = []
+    private(set) var active = false
+    private var lastChange: TimeInterval = 0
+    private var severe = false
+    private(set) var bytesPerSecond = 1_000_000.0
+    private var tokens = 0.0
+    private var lastWrite: TimeInterval?
+    var reserved: Bool { lastWrite != nil }
+    var baseline: TimeInterval { samples.map { $0.rtt }.min() ?? 0 }
 
-    mutating func received(bytes count: Int) { bytes += count }
+    mutating func begin(now: TimeInterval, extended: Bool) {
+        active = true
+        self.extended = extended
+        bytesPerSecond = 1_000_000
+        lastChange = now
+        tokens = Double(extended ? RemoteFileProtocol.chunkLimit(true) : 2 * RemoteFileProtocol.maxChunkBytes)
+        lastWrite = nil
+    }
 
-    mutating func feedback(now: TimeInterval, presented: UInt32, queueAge: UInt16, drops: UInt16) {
-        if lastSample == nil { lastSample = now }
-        guard let lastSample, now - lastSample >= 1 else { return }
-        if presented != 0, presented != lastPresented, queueAge <= 100, drops == 0, bytes > 0 {
-            bytesPerSecond = min(250_000, Double(bytes) / (now - lastSample) / 10)
-            healthyAt = now
-        } else { healthyAt = nil }
+    mutating func end() { active = false }
+    mutating func received(bytes count: Int) { if count > 0 { receivedVideo = true } }
+
+    private mutating func backOff(now: TimeInterval) {
+        if active { bytesPerSecond = max(64_000, bytesPerSecond / 2) }
+        lastChange = now
+    }
+
+    private mutating func resetAfterGap(now: TimeInterval) {
+        guard let lastFeedback, now - lastFeedback >= 3 else { return }
+        self.lastFeedback = nil
+        healthyAt = nil
+        if active { begin(now: now, extended: extended) }
+    }
+
+    mutating func pong(now: TimeInterval, milliseconds: Double) {
+        guard milliseconds > 0 else { return }
+        resetAfterGap(now: now)
+        let rtt = milliseconds / 1000
+        samples.removeAll { now - $0.time > 10 }
+        samples.append((now, rtt))
+        severe = rtt > max(0.1, 2.5 * baseline)
+        if rtt > baseline + max(0.015, baseline / 2) { backOff(now: now) }
+        if severe { pause() }
+    }
+
+    private mutating func pause() {
+        healthyAt = nil
+        lastWrite = nil
+        tokens = min(tokens, Double(RemoteFileProtocol.chunkLimit(true)))
+    }
+
+    mutating func feedback(now: TimeInterval, presented: UInt32, queueAge: UInt16, drops: UInt16,
+                           unsettled: Bool = false) {
+        resetAfterGap(now: now)
+        lastFeedback = now
+        let stalled = receivedVideo && presented == lastPresented
+        receivedVideo = false
         lastPresented = presented
-        self.lastSample = now
-        bytes = 0
+        guard !severe, !unsettled, drops == 0, queueAge <= 100, presented != 0, !stalled,
+              let sample = samples.last, now - sample.time <= 2.5 else {
+            if healthyAt != nil { backOff(now: now) }
+            pause()
+            return
+        }
+        if queueAge > 50 {
+            backOff(now: now)
+        } else if active, let healthyAt, now - healthyAt < 3, sample.time - lastChange >= 0.25 {
+            bytesPerSecond = min(40_000_000, bytesPerSecond * 2)
+            lastChange = sample.time
+        }
+        healthyAt = now
     }
 
     func rate(now: TimeInterval, unsettled: Bool) -> Double {
-        guard !unsettled, let healthyAt, now - healthyAt < 3 else { return 0 }
+        guard !unsettled, let healthyAt, now - healthyAt < 3,
+              let sample = samples.last, now - sample.time <= 2.5 else { return 0 }
         return bytesPerSecond
     }
 
-    mutating func reserve(bytes: Int, now: TimeInterval, rate: Double) {
-        nextWrite = now + Double(bytes) / rate
+    mutating func delay(bytes: Int, now: TimeInterval, rate: Double, extended: Bool) -> TimeInterval {
+        let chunk = Double(RemoteFileProtocol.chunkLimit(extended))
+        let capacity = extended ? min(8 * chunk, max(chunk, rate * 0.016)) : 2 * chunk
+        if let lastWrite { tokens = min(capacity, tokens + max(0, now - lastWrite) * rate) }
+        lastWrite = now
+        let deficit = Double(bytes) - tokens
+        if deficit > 0 { return deficit / rate }
+        tokens -= Double(bytes)
+        return 0
+    }
+}
+
+// Count only validated peer consumption. Older receivers renew after sixteen slots.
+struct RemoteFileFlight {
+    private var pending: [(bytes: Int, time: TimeInterval)] = []
+    private var delivery = 100_000.0
+    private var drained: TimeInterval?
+    // Leave room to probe a faster link without filling the queue on a slow one.
+    var ceiling: Double { drained == nil ? 40_000_000 : delivery * 1.15 }
+
+    func available(rate: Double) -> Int {
+        guard pending.count < 16 else { return 0 }
+        let budget = Int(min(rate, delivery) * 0.25)
+        let remaining = budget - pending.reduce(0) { $0 + $1.bytes }
+        // After a rate cut, finish the renewal group even if earlier sends used the new budget.
+        // A peer may skip the last renewal when one byte per unused slot would finish the file.
+        return max(RemoteFileProtocol.slots(true), min(RemoteFileProtocol.chunkLimit(true), remaining / (16 - pending.count)))
+    }
+
+    mutating func sent(bytes: Int, now: TimeInterval) { pending.append((bytes, now)) }
+
+    mutating func consume(count: Int, now: TimeInterval, baseline: TimeInterval) {
+        guard count > 0, let first = pending.first else { return }
+        let bytes = pending.prefix(count).reduce(0) { $0 + $1.bytes }
+        let elapsed = max(0.000001, now - max(drained ?? first.time, first.time) - baseline)
+        drained = now - baseline
+        delivery = max(64_000, min(delivery * 2, Double(bytes) / elapsed))
+        pending.removeFirst(count)
     }
 }
