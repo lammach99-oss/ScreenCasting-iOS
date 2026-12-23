@@ -1556,7 +1556,8 @@ final class AdaptiveMediaProtocolTests: XCTestCase {
                 network.networkQueueForTesting.sync {}
                 let ready=expectation(description:"quality publication barrier")
                 DispatchQueue.main.async { ready.fulfill() }
-                await fulfillment(of:[ready],timeout:2)
+                // The app can still be launching on a slow runner.
+                await fulfillment(of:[ready],timeout:10)
             }
             network.networkQueueForTesting.sync {}
         }

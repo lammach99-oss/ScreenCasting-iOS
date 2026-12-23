@@ -65,11 +65,13 @@ struct AccessUnit {
     let receivedAt: TimeInterval
     let isLengthPrefixed: Bool
     let phoneCodec: VideoDecoderCodec?
+    // Set only for a picture that nothing newer replaces.
+    let lifetime: TimeInterval?
 
     // A phone can receive several complete AUs in one ordered TLS read.
     // Keep at most 250 ms of queued work at the 60 Hz Remote target.
     func expired(age: TimeInterval, defaultBudget: TimeInterval) -> Bool {
-        age < 0 || age > (phoneCodec == nil ? defaultBudget : 0.250)
+        age < 0 || age > (lifetime ?? (phoneCodec == nil ? defaultBudget : 0.250))
     }
 
     init(
@@ -79,7 +81,8 @@ struct AccessUnit {
         isIDR: Bool,
         receivedAt: TimeInterval,
         isLengthPrefixed: Bool = false,
-        phoneCodec: VideoDecoderCodec? = nil
+        phoneCodec: VideoDecoderCodec? = nil,
+        lifetime: TimeInterval? = nil
     ) {
         self.owner = owner
         self.sequence = sequence
@@ -88,6 +91,7 @@ struct AccessUnit {
         self.receivedAt = receivedAt
         self.isLengthPrefixed = isLengthPrefixed
         self.phoneCodec = phoneCodec
+        self.lifetime = lifetime
     }
 }
 

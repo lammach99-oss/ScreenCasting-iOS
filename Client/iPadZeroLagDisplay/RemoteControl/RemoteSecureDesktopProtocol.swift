@@ -214,14 +214,23 @@ struct SecurePresentation {
     let sequence: UInt32
     let decoder: UInt64
     let started: TimeInterval
+    let connection: UInt64
+    let repairs: Int
     private(set) var attempts = 0
     private var nextAttempt: TimeInterval = 0
 
-    init(revision: UInt64, sequence: UInt32, decoder: UInt64, started: TimeInterval) {
+    init(revision: UInt64, sequence: UInt32, decoder: UInt64, started: TimeInterval,
+         connection: UInt64 = 0, repairs: Int = 0) {
+        self.connection = connection
+        self.repairs = repairs
         self.revision = revision
         self.sequence = sequence
         self.decoder = decoder
         self.started = started
+    }
+
+    func matches(connection: UInt64, revision: UInt64, sequence: UInt32, decoder: UInt64) -> Bool {
+        self.connection == connection && self.revision == revision && self.sequence == sequence && self.decoder == decoder
     }
 
     mutating func takeAttempt(now: TimeInterval, eligible: Bool) -> Bool {
@@ -234,6 +243,31 @@ struct SecurePresentation {
     func diagnostic(_ event: Event) -> String {
         let attempt = attempts > 0 ? " attempt=\(attempts)" : ""
         return "[REMOTE] secure.presentation revision=\(revision) sequence=\(sequence) decoder=\(decoder) event=\(event.rawValue)\(attempt)"
+    }
+}
+
+/// Owned by the session slot, outside the connection-scoped state. A reconnect
+/// starts with a synthetic Default and may briefly report no verified desktop.
+struct SecurePresentationRetries {
+    private(set) var winlogon = 0
+    private var lastReconnect: TimeInterval?
+
+    mutating func observe(_ desktop: RemoteSecureDesktopProtocol.Desktop) {
+        if desktop == .standard || desktop == .screenSaver { resetWinlogon() }
+    }
+
+    mutating func resetWinlogon() { winlogon = 0 }
+
+    mutating func takeWinlogon() -> Bool {
+        guard winlogon < 2 else { return false }
+        winlogon += 1
+        return true
+    }
+
+    mutating func takeReconnect(now: TimeInterval) -> Bool {
+        if let lastReconnect, now - lastReconnect < 60 { return false }
+        lastReconnect = now
+        return true
     }
 }
 
@@ -408,6 +442,22 @@ struct RemoteSecureDesktopState {
         guard awaitingDecoder == decoder,
               case let .state(_, .firstFrame, _, _, _, _, _, expected)? = state else { return false }
         return sequence == expected
+    }
+
+    mutating func repair(_ pending: SecurePresentation, decoder: UInt64, now: TimeInterval) -> SecurePresentation? {
+        guard revision == pending.revision, awaitsPresentation(sequence: pending.sequence, decoder: pending.decoder),
+              decoder != pending.decoder, pending.repairs < 2, now < pending.started + SecurePresentation.timeout else { return nil }
+        awaitingDecoder = decoder
+        return SecurePresentation(revision: revision, sequence: pending.sequence, decoder: decoder,
+                                  started: pending.started, connection: pending.connection, repairs: pending.repairs + 1)
+    }
+
+    mutating func expirePreparation(revision: UInt64) -> Bool {
+        guard self.revision == revision, revision > retiredRevision,
+              case .state(_, .preparing, _, _, _, _, _, _)? = state else { return false }
+        // Keep this revision live so a late FirstFrame can still supply its pair.
+        presentationFailed = true
+        return true
     }
 
     mutating func expirePresentation(sequence: UInt32, decoder: UInt64) -> Bool {

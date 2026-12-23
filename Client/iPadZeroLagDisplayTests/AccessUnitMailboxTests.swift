@@ -4,6 +4,31 @@ import Metal
 
 final class AccessUnitMailboxTests: XCTestCase {
 
+    func testReservedPictureOutlivesTheOrdinaryAgeLimit() throws {
+        for family in [VideoDecoderCodec?.none, .hevc] {
+            var now = 0.0, reasons = [AccessUnitDropReason]()
+            let mailbox = AccessUnitMailbox(clock: { now }, onDrop: { _, _, reason in reasons.append(reason) })
+            mailbox.beginSession(generation: 1)
+            func publish(_ sequence: UInt32, lifetime: TimeInterval?) throws -> DecodeTicket {
+                try XCTUnwrap(mailbox.publish(AccessUnit(owner: AccessUnitOwner(data: Data([38, 1, 128])),
+                    sequence: sequence, sessionGeneration: 1, isIDR: true, receivedAt: now,
+                    phoneCodec: family, lifetime: lifetime)))
+            }
+            let reserved = try publish(1, lifetime: SecurePresentation.timeout)
+            now = 4.9
+            XCTAssertNil(mailbox.expireIfNeeded(reserved))
+            XCTAssertEqual(mailbox.complete(reserved, succeeded: true).disposition, .deliver)
+            XCTAssertTrue(reasons.isEmpty)
+            let ordinary = try publish(2, lifetime: nil)
+            now += 0.3
+            XCTAssertNotNil(mailbox.expireIfNeeded(ordinary))
+            let late = try publish(3, lifetime: SecurePresentation.timeout)
+            now += 5.1
+            XCTAssertNotNil(mailbox.expireIfNeeded(late))
+            XCTAssertEqual(reasons, [.expired, .expired])
+        }
+    }
+
     func testPhoneDragAndFourMillisecondDecoderHandleBatchedSixtyFPS() throws {
         var now = 0.0, drops = 0, decoded = 0, sent = 0
         let mailbox = AccessUnitMailbox(clock: { now }, onDrop: { _, _, _ in drops += 1 })

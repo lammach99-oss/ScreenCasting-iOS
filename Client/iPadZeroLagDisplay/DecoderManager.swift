@@ -668,7 +668,8 @@ public final class DecoderManager {
         isIDR: Bool,
         isLengthPrefixed: Bool = false,
         receivedAt: TimeInterval = CACurrentMediaTime(),
-        phoneCodec: VideoDecoderCodec? = nil
+        phoneCodec: VideoDecoderCodec? = nil,
+        lifetime: TimeInterval? = nil
     ) {
         mailboxStateLock.lock()
         let identity = DecodeCompletionIdentity(
@@ -694,7 +695,7 @@ public final class DecoderManager {
             sessionGeneration: identity.sessionGeneration,
             isIDR: isIDR,
             receivedAt: receivedAt,
-            isLengthPrefixed: isLengthPrefixed, phoneCodec: phoneCodec)
+            isLengthPrefixed: isLengthPrefixed, phoneCodec: phoneCodec, lifetime: lifetime)
         let ticket = mailbox.publish(accessUnit)
         mailboxStateLock.unlock()
         guard let ticket else { return }

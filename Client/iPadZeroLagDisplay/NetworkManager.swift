@@ -308,6 +308,8 @@ public class NetworkManager: ObservableObject {
     @Published private(set) var secureSoftwareRoute: SecureSoftwareKeyboard.Route = .committed
     private(set) var unsupportedSecureCharacterCount = 0
     private var remoteSecureDesktop = RemoteSecureDesktopState()
+    private var secureRetries = SecurePresentationRetries()
+    private var automaticSecureRetry: (focus: FocusBinding?, offAdmitted: Bool)?
 
     // Network queue only. Keep no payload, endpoint, token or session identity.
     private struct PhoneReceiveDiagnostics {
@@ -367,7 +369,10 @@ public class NetworkManager: ObservableObject {
 
     @MainActor var focusConnectionEnded: ((UInt64, SlotFailure) -> Void)?
     private var focusParked = false {
-        didSet { if oldValue != focusParked { refreshRemoteUdpOnQueue() } }
+        didSet {
+            if focusParked && !oldValue { parkSecurePresentationOnQueue() }
+            if oldValue != focusParked { refreshRemoteUdpOnQueue() }
+        }
     }
     private var focusOutputAllowed = true
     @MainActor private var lastFocusRevision: UInt64?
@@ -487,6 +492,7 @@ public class NetworkManager: ObservableObject {
             let requestIDR = focusParked && standby.phase == .idle && !remoteFeatures.selectedAVC
             let previous = decoder.currentSessionGeneration
             if focusParked || focusDecoder == previous {
+                if securePresentation != nil { parkSecurePresentationOnQueue() }
                 nextMirrorDecoder += 1
                 // A post-Presented context can replace the decoder on the same connection.
                 mirrorDecoderLock.lock()
@@ -766,6 +772,8 @@ public class NetworkManager: ObservableObject {
         var phase: Phase = .pending
         enum Phase { case pending, acknowledging, presented, retired }
     }
+    // Network queue only. Neither renderer callbacks nor timeout closures own the compressed picture.
+    private var reservedSecureIDR: (bytes: Data, lengthPrefixed: Bool)?
     private var secureOutput: SecureOutput? // mirrorDecoderLock
     private weak var secureRenderer: Renderer? // mirrorDecoderLock
 
@@ -810,6 +818,7 @@ public class NetworkManager: ObservableObject {
     // Never take the renderer lock while holding mirrorDecoderLock. Delivery
     // and final submission both finish synchronously before authorization ends.
     private func retireSecureOutputOnQueue() {
+        reservedSecureIDR = nil
         decoder.fenceCaptureContinuation()
         // A renderer can be bound while the decoder callbacks are being replaced.
         // Retire its retained barrier even if it missed onCaptureFenced.
@@ -838,6 +847,7 @@ public class NetworkManager: ObservableObject {
         }
         secureOutput?.acknowledgmentSurface = surface
         secureOutput?.acknowledgmentFocus = focusMediaBinding
+        reservedSecureIDR = nil
         secureOutput?.phase = .acknowledging
         mirrorDecoderLock.unlock()
         return true
@@ -1528,11 +1538,16 @@ public class NetworkManager: ObservableObject {
         decoder.onPhoneDecodeWait = { [weak self] ms in self?.transportTelemetry.recordPhoneDecodeWait(ms) }
         decoder.onDropReason = { [weak self] sequence, generation, reason in
             guard let self else { return }
-            self.transportTelemetry.recordDropped(
-                sequence: sequence, reason: reason.rawValue,
-                generation: self.telemetryGeneration(forDecoder: generation))
+            let connection = self.telemetryGeneration(forDecoder: generation)
+            self.transportTelemetry.recordDropped(sequence: sequence, reason: reason.rawValue, generation: connection)
+            let failed = reason == .decodeFailed || reason == .expired ? self.securePresentation : nil
             self.networkQueue.async { [weak self] in
-                self?.connectionVideoDroppedOnQueue(sequence: sequence, decoder: generation)
+                guard let self else { return }
+                if let failed, failed.matches(connection: connection, revision: self.remoteSecureDesktop.revision,
+                                              sequence: sequence, decoder: generation) {
+                    self.repairSecurePresentationOnQueue(failed)
+                }
+                self.connectionVideoDroppedOnQueue(sequence: sequence, decoder: generation)
             }
         }
         decoder.onMailboxAge = { [weak self] sequence, ageMs in
@@ -1684,6 +1699,7 @@ public class NetworkManager: ObservableObject {
               self.pendingTrustedHostForget == nil,
               !self.wifiTargetHasPendingCleanup(endpoint) else { return }
         self.remoteSecureControlIntent = false
+        secureRetries.resetWinlogon()
         if self.role == .secondaryRemote {
             self.secondaryRetryEndpoint = endpoint
         }
@@ -2759,12 +2775,23 @@ public class NetworkManager: ObservableObject {
         guard connectionGeneration == generation, standbyNegotiated else { return }
         guard standby.serial < UInt64.max else { handleStreamError("Standby serial exhausted."); return }
         guard let message = standby.request(park: park), let bytes = message.encode() else { return }
-        if park { remoteUdpLane?.retire(.standby) }
+        if park {
+            parkSecurePresentationOnQueue()
+            remoteUdpLane?.retire(.standby)
+        }
         resetRemoteTimedVideoOnQueue()
         decoder.fenceCaptureContinuation(requiringAuthorization: false)
         publishStandbyOnQueue()
         if !park { publishFocusStageOnQueue(.request) }
         sendWireMessage(type: .remoteVideoStandby, payload: bytes, sequence: 0)
+    }
+
+    private func parkSecurePresentationOnQueue() {
+        if automaticSecureRetry != nil { cancelPendingControlOnQueue() }
+        guard let pending = securePresentation else { return }
+        _ = remoteSecureDesktop.expirePresentation(sequence: pending.sequence, decoder: pending.decoder)
+        retireSecureOutputOnQueue()
+        publishRemoteSecureDesktopOnQueue()
     }
 
     private func resetRemoteInputOnQueue() {
@@ -2847,6 +2874,7 @@ public class NetworkManager: ObservableObject {
 
     @MainActor func setRemoteSecureControl(_ enabled: Bool) {
         let generation = connectionGenerationClock.current, binding = focusBinding
+        if !enabled { remoteSecureControlIntent = false }
         networkQueue.async { [weak self] in
             guard let self, self.connectionGeneration == generation else { return }
             guard enabled else { self.disableSecureControlOnQueue(); return }
@@ -2866,23 +2894,25 @@ public class NetworkManager: ObservableObject {
     }
 
     private func cancelPendingControlOnQueue() {
-        guard secureControlPending else { return }
+        guard secureControlPending || automaticSecureRetry != nil else { return }
         secureControlPending = false
         secureControlRevision &+= 1
+        automaticSecureRetry = nil
         controlChannelWriter.discardPending(where: Self.isControlOn)
     }
 
     private static func isControlOn(_ data: Data) -> Bool {
         guard data.count >= WireProtocol.headerSize, data[5] == WireMessageType.remoteSecureDesktopRequest.rawValue,
-              case .request(.controlOn, _, _, _)? = RemoteSecureDesktopProtocol.decode(
+              case let .request(operation, _, _, _)? = RemoteSecureDesktopProtocol.decode(
                 type: .remoteSecureDesktopRequest, payload: Data(data.dropFirst(WireProtocol.headerSize))) else { return false }
-        return true
+        return operation == .controlOn
     }
 
     private func disableSecureControlOnQueue() {
         remoteSecureControlIntent = false
         cancelSecureControlWaitOnQueue()
-        let pending = secureControlPending
+        let retryHasOff = automaticSecureRetry != nil
+        let pending = secureControlPending || retryHasOff
         cancelPendingControlOnQueue()
         let off = remoteSecureDesktop.setControl(false)
         guard off != nil || pending else { return }
@@ -2892,7 +2922,7 @@ public class NetworkManager: ObservableObject {
         } else {
             publishRemoteSecureDesktopOnQueue()
         }
-        if wireAuthenticatedGeneration == connectionGeneration {
+        if !retryHasOff, wireAuthenticatedGeneration == connectionGeneration {
             sendRemoteSecureDesktopOnQueue(off ?? .request(operation: .controlOff, videoSequence: 0,
                                                           captureRevision: 0, sourceEpoch: 0))
         }
@@ -2928,7 +2958,7 @@ public class NetworkManager: ObservableObject {
         let secure = remoteSecureDesktop, generation = connectionGeneration
         let publication = remoteSecureDesktopPublicationClock.advance()
         let status: RemoteSecureDesktopState.CoverStatus
-        if secureControlWait != nil { status = .opening }
+        if secureControlWait != nil || automaticSecureRetry != nil { status = .opening }
         else if secureControlDeclined { status = .noControl }
         else { status = secure.coverStatus }
         DispatchQueue.main.async { [weak self] in
@@ -2967,33 +2997,100 @@ public class NetworkManager: ObservableObject {
         }
     }
 
+    private func submitSecureIDROnQueue(_ presentation: SecurePresentation, idr: (bytes: Data, lengthPrefixed: Bool),
+                                        receivedAt: TimeInterval) {
+        reservedSecureIDR = idr
+        mirrorDecoderLock.lock()
+        secureOutput = SecureOutput(presentation: presentation, winlogon: remoteSecureDesktop.desktop == .winlogon)
+        mirrorDecoderLock.unlock()
+        let remaining = presentation.started + SecurePresentation.timeout - CACurrentMediaTime()
+        guard remaining > 0, permitsSecurePresentation else {
+            expireSecurePresentationOnQueue(presentation)
+            return
+        }
+        networkQueue.asyncAfter(deadline: .now() + remaining) { [weak self] in
+            self?.expireSecurePresentationOnQueue(presentation)
+        }
+        recordDiagnosticLine(presentation.diagnostic(.admitted))
+        decoder.authorizeCaptureOutput(sequence: presentation.sequence, generation: presentation.decoder)
+        #if targetEnvironment(simulator)
+        if let decode = captureTargetDecodeForTesting {
+            decode(idr.bytes, presentation.sequence, presentation.decoder)
+            return
+        }
+        #endif
+        decoder.processInputData(idr.bytes, sequence: presentation.sequence, isIDR: true,
+                                 isLengthPrefixed: idr.lengthPrefixed, receivedAt: receivedAt,
+                                 phoneCodec: capabilities.family == .phone ? activeVideoCodec : nil,
+                                 lifetime: SecurePresentation.timeout)
+    }
+
+    private func currentSecurePresentation(_ presentation: SecurePresentation) -> Bool {
+        guard let current = securePresentation, current.decoder == decoder.currentSessionGeneration else { return false }
+        return presentation.matches(connection: connectionGeneration, revision: remoteSecureDesktop.revision,
+                                    sequence: current.sequence, decoder: current.decoder)
+    }
+
+    private func repairSecurePresentationOnQueue(_ failed: SecurePresentation) {
+        guard currentSecurePresentation(failed), let idr = reservedSecureIDR else { return }
+        guard secureControlSurfaceSelected, !standby.dropsVideo, permitsSecurePresentation,
+              nextMirrorDecoder < UInt64.max,
+              let next = remoteSecureDesktop.repair(failed, decoder: nextMirrorDecoder + 1, now: CACurrentMediaTime()) else {
+            expireSecurePresentationOnQueue(failed)
+            return
+        }
+        retireSecureOutputOnQueue()
+        rebuildSecureDecoderOnQueue()
+        if focusDecoder == failed.decoder { focusDecoder = next.decoder }
+        recordDiagnosticLine("[REMOTE] secure.repair local=\(next.repairs)")
+        submitSecureIDROnQueue(next, idr: idr, receivedAt: CACurrentMediaTime())
+    }
+
     private func expireSecurePresentationOnQueue(_ presentation: SecurePresentation) {
-        guard remoteSecureDesktop.expirePresentation(sequence: presentation.sequence,
-                                                     decoder: presentation.decoder) else { return }
+        guard currentSecurePresentation(presentation),
+              remoteSecureDesktop.expirePresentation(sequence: presentation.sequence, decoder: presentation.decoder) else { return }
         recordDiagnosticLine(presentation.diagnostic(.expired))
         retireSecureOutputOnQueue()
-        publishRemoteSecureDesktopOnQueue()
+        retrySecurePresentationOnQueue(automatic: true)
     }
 
     @MainActor func retrySecurePresentation() {
         let generation = connectionGenerationClock.current, binding = focusBinding
         networkQueue.async { [weak self] in
-            guard let self, self.connectionGeneration == generation, self.wireAuthenticatedGeneration == generation,
-                  self.secureControlSurfaceSelected, self.focusMediaBinding == binding,
-                  self.remoteSecureDesktop.presentationFailed else { return }
-            // Winlogon can issue a new revision on a fresh, explicit control request.
-            // Default has no equivalent request for a replacement pair.
-            if self.remoteSecureDesktop.desktop == .standard {
-                self.manualReconnectHealthy = false
-                self.handleStreamError("Secure desktop first picture was not presented.")
+            guard let self, self.connectionGeneration == generation, self.focusMediaBinding == binding,
+                  self.secureControlSurfaceSelected, self.remoteSecureDesktop.presentationFailed else { return }
+            self.secureRetries.resetWinlogon()
+            self.retrySecurePresentationOnQueue(automatic: false)
+        }
+    }
+
+    private func retrySecurePresentationOnQueue(automatic: Bool) {
+        guard secureControlSurfaceSelected, !automatic || !standby.dropsVideo, permitsSecurePresentation else {
+            publishRemoteSecureDesktopOnQueue()
+            return
+        }
+        if remoteSecureDesktop.desktop == .standard {
+            // Default has no request for a replacement pair.
+            guard !automatic || secureRetries.takeReconnect(now: CACurrentMediaTime()) else {
+                publishRemoteSecureDesktopOnQueue()
                 return
             }
-            guard self.remoteSecureDesktopEnabled, self.remoteSecureControlIntent,
-                  let off = self.remoteSecureDesktop.setControl(false) else { return }
-            self.fenceRemoteSecureDesktopOnQueue(.fence)
-            self.sendRemoteSecureDesktopOnQueue(off)
-            self.requestSecureControlIfEligibleOnQueue()
+            if automatic { recordDiagnosticLine("[REMOTE] secure.repair reconnect") }
+            manualReconnectHealthy = false
+            handleStreamError("Secure desktop first picture was not presented.")
+            return
         }
+        guard !automatic || secureRetries.takeWinlogon(), let off = remoteSecureDesktop.setControl(false) else {
+            publishRemoteSecureDesktopOnQueue()
+            return
+        }
+        if automatic {
+            automaticSecureRetry = (focusMediaBinding, false)
+            recordDiagnosticLine("[REMOTE] secure.repair off_on=\(secureRetries.winlogon)")
+        }
+        fenceRemoteSecureDesktopOnQueue(.fence)
+        sendRemoteSecureDesktopOnQueue(off)
+        requestSecureControlIfEligibleOnQueue()
     }
 
     private func beginPhoneReceiveDiagnostics(generation: UInt64) {
@@ -3070,6 +3167,11 @@ public class NetworkManager: ObservableObject {
         let change = remoteSecureDesktop.receive(message, adaptiveOwner: hasAdaptiveDesktopOwner,
                                                 timedVideo: remoteTimedVideoLatched)
         if change != .unchanged, case let .state(desktop, phase, _, _, reason, revision, _, sequence) = message {
+            secureRetries.observe(desktop)
+            // Only the intermediate response to our own Off belongs to a queued retry.
+            if let retry = automaticSecureRetry, !retry.offAdmitted || desktop != .winlogon || reason != .noControl {
+                cancelPendingControlOnQueue()
+            }
             // A late response after opt-out cannot revive the opening spinner.
             secureControlDeclined = desktop == .winlogon && !remoteSecureDesktop.control &&
                 (phase == .preparing || phase == .firstFrame)
@@ -3078,14 +3180,23 @@ public class NetworkManager: ObservableObject {
             } else {
                 cancelSecureControlWaitOnQueue()
             }
+            if phase == .preparing {
+                let generation = connectionGeneration
+                networkQueue.asyncAfter(deadline: .now() + 9) { [weak self] in
+                    guard let self, self.connectionGeneration == generation,
+                          self.remoteSecureDesktop.expirePreparation(revision: revision) else { return }
+                    self.publishRemoteSecureDesktopOnQueue()
+                }
+            }
             recordDiagnosticLine("[REMOTE] secure.state desktop=\(desktop) phase=\(phase) reason=\(reason) " +
                                  "revision=\(revision) sequence=\(sequence)")
         }
         fenceRemoteSecureDesktopOnQueue(change, previous: previous)
         if change != .reconnect, case let .state(_, .firstFrame, _, _, _, _, _, sequence) = message {
-            let generation = connectionGeneration
+            let generation = connectionGeneration, revision = remoteSecureDesktop.revision
             networkQueue.asyncAfter(deadline: .now() + 5) { [weak self] in
                 guard let self, self.connectionGeneration == generation,
+                      self.remoteSecureDesktop.revision == revision,
                       self.remoteSecureDesktop.awaitsWireIDR(sequence: sequence) else { return }
                 self.handleStreamError("Missing secure desktop first picture.")
             }
@@ -3133,6 +3244,11 @@ public class NetworkManager: ObservableObject {
             recordFence()
             handleStreamError("Decoder identity exhausted."); return
         }
+        rebuildSecureDecoderOnQueue()
+        recordFence()
+    }
+
+    private func rebuildSecureDecoderOnQueue() {
         nextMirrorDecoder += 1
         decoder.invalidate(waitForCompletion: false)
         decoder.clearAdaptiveMedia()
@@ -3141,7 +3257,6 @@ public class NetworkManager: ObservableObject {
         secureDecoderOwner = (connectionGeneration, nextMirrorDecoder)
         mirrorDecoderLock.unlock()
         decoder.beginSession(generation: nextMirrorDecoder)
-        recordFence()
     }
 
     private func remoteUDPPreferred(hostID: Data?) -> Bool {
@@ -4385,6 +4500,12 @@ public class NetworkManager: ObservableObject {
             case .request(.controlOn, _, _, _):
                 guard secureControlPending else { return false }
                 secureControlPending = false
+                let retry = automaticSecureRetry
+                automaticSecureRetry = nil
+                if let retry, !retry.offAdmitted || retry.focus != focusMediaBinding || standby.dropsVideo {
+                    publishRemoteSecureDesktopOnQueue()
+                    return false
+                }
                 guard remoteSecureDesktopEnabled, remoteSecureControlIntent, secureControlSurfaceSelected,
                       remoteSecureDesktop.setControl(true) == request else {
                     publishRemoteSecureDesktopOnQueue()
@@ -4410,6 +4531,9 @@ public class NetworkManager: ObservableObject {
                 secureOutput?.phase = .presented
                 mirrorDecoderLock.unlock()
                 remoteSecureDesktop = accepted
+                // A repaired IDR resolves the decoder failure. Skipped pictures still need a keyframe.
+                remoteRecoveryPending = accepted.needsKeyframe
+                secureRetries.resetWinlogon()
                 recordDiagnosticLine(presentation.diagnostic(.ackAdmitted))
                 decoder.resetCaptureOutputFence()
                 beginAdaptiveProbeOnQueue()
@@ -4419,7 +4543,8 @@ public class NetworkManager: ObservableObject {
                     publishRemoteInputOnQueue(contextChanged: false)
                 }
             case .request(.controlOff, _, _, _):
-                break // Retry deliberately sends Off even though local intent is already back on.
+                // Only the paired On is conditional. Cancellation must still withdraw host intent.
+                automaticSecureRetry?.offAdmitted = true
             default: return false
             }
             publishRemoteSecureDesktopOnQueue()
@@ -5119,6 +5244,7 @@ public class NetworkManager: ObservableObject {
         committedConnectionRoute = .unknown
         resetRemoteInputOnQueue()
         remoteSecureControlIntent = false
+        secureRetries.resetWinlogon()
         remoteInputConnection = false
         cancelUsbCandidateArbitration(reason: "explicit_stop")
         dispatchPrecondition(condition: .onQueue(networkQueue))
@@ -9049,6 +9175,8 @@ public class NetworkManager: ObservableObject {
             let receivedContext = remoteFeatures.context
             if remoteSecureDesktop.supported, let context = remoteFeatures.context,
                let desktop = RemoteSecureDesktopProtocol.Desktop(rawValue: context.desktop) {
+                secureRetries.observe(desktop)
+                if automaticSecureRetry != nil, desktop != .winlogon { cancelPendingControlOnQueue() }
                 let change = remoteSecureDesktop.observeDesktop(desktop, adaptiveOwner: hasAdaptiveDesktopOwner,
                                                                timedVideo: remoteTimedVideoLatched)
                 if change != .unchanged {
@@ -9475,19 +9603,8 @@ public class NetworkManager: ObservableObject {
             case .barrier:
                 recordPhoneVideo("barrierIDR", generation: generation)
                 let presentation = SecurePresentation(revision: remoteSecureDesktop.revision, sequence: header.sequence,
-                                                      decoder: decoderGeneration, started: CACurrentMediaTime())
-                mirrorDecoderLock.lock()
-                secureOutput = SecureOutput(presentation: presentation, winlogon: remoteSecureDesktop.desktop == .winlogon)
-                mirrorDecoderLock.unlock()
-                recordDiagnosticLine(presentation.diagnostic(.admitted))
-                decoder.authorizeCaptureOutput(sequence: header.sequence, generation: decoderGeneration)
-                decoder.processInputData(payload, sequence: header.sequence, isIDR: true,
-                                         isLengthPrefixed: lengthPrefixed, receivedAt: receivedAt,
-                                         phoneCodec: remoteInputConnection && capabilities.family == .phone ? activeVideoCodec : nil)
-                networkQueue.asyncAfter(deadline: .now() + SecurePresentation.timeout) { [weak self] in
-                    guard let self, self.connectionGeneration == generation else { return }
-                    self.expireSecurePresentationOnQueue(presentation)
-                }
+                                                      decoder: decoderGeneration, started: CACurrentMediaTime(), connection: generation)
+                submitSecureIDROnQueue(presentation, idr: (payload, lengthPrefixed), receivedAt: receivedAt)
                 return
             case .pass:
                 if qualityProbe.phase == .idle { beginAdaptiveProbeOnQueue() }
@@ -10753,9 +10870,9 @@ public class NetworkManager: ObservableObject {
         networkQueue.sync { expireSecureControlOnQueue() }
     }
 
-    func expireSecurePresentationForTesting() {
+    func expireSecurePresentationForTesting(_ attempt: SecurePresentation? = nil) {
         networkQueue.sync {
-            if let pending = securePresentation { expireSecurePresentationOnQueue(pending) }
+            if let pending = attempt ?? securePresentation { expireSecurePresentationOnQueue(pending) }
         }
     }
     func telemetryGenerationForTesting(_ decoder: UInt64) -> UInt64 { telemetryGeneration(forDecoder: decoder) }
