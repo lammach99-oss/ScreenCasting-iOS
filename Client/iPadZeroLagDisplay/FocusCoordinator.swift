@@ -155,13 +155,20 @@ final class FocusSurfaceLifetime {
         return true
     }
 
-    @discardableResult func authenticate(_ ticket: SlotTicket, transport: UInt64, peer: TrustedPeerReference) -> Bool {
+    @discardableResult func authenticate(_ ticket: SlotTicket, transport: UInt64, peer: TrustedPeerReference,
+                                         confirmed: NetworkManager.TransferStopCheck? = nil) -> Bool {
         let slot = ticket.ordinal, network = manager(slot)
         guard network.authenticatedRemoteIP(transport) else { return false }
         guard model.authenticate(ticket, peer: peer) else {
             if model[slot].generation == ticket.generation, model[slot].phase == .refused { network.stop() }
             objectWillChange.send()
             return false
+        }
+        // Manual pairing must check and close admission in the same network queue turn.
+        if let confirmed {
+            guard network.beginFileSlotFocus(slot, confirmed: confirmed) else { return false }
+        } else {
+            network.beginFileSlotFocus(slot)
         }
         activateSlot(slot, transport: transport)
         reconcile()
@@ -176,7 +183,6 @@ final class FocusSurfaceLifetime {
         transports[slot] = transport
         let network = manager(slot)
         network.remoteClipboardPasteboard.bindFocus(clipboardFocus, slot: slot)
-        network.beginFileSlotFocus(slot)
         network.trackFocusTransport(transport)
         if model[slot].phase == .parked {
             record(model[slot].ticket, .parked)
@@ -201,17 +207,27 @@ final class FocusSurfaceLifetime {
         reconcile()
         thumbnails.removeAll()
     }
-    func select(_ slot: SlotOrdinal, scene: String) {
-        guard sceneActive, model.surfaceOwner == scene else { return }
-        if model.coveredRecovery || model.viewOnly != nil {
+    @discardableResult
+    func select(_ slot: SlotOrdinal, scene: String, confirmed: NetworkManager.TransferStopCheck? = nil) -> Bool {
+        guard sceneActive, model.surfaceOwner == scene else { return false }
+        let secure = model.coveredRecovery || model.viewOnly != nil
+        if secure {
             guard slot == model.selected.alternate, model[slot].phase == .parked,
-                  let transport = transports[slot], manager(slot).authenticatedRemoteIP(transport) else { return }
+                  let transport = transports[slot], manager(slot).authenticatedRemoteIP(transport) else { return false }
+        }
+        if let confirmed {
+            let source = model.selected
+            guard PairPanelModel.tapTarget(model, scene: scene) == slot,
+                  manager(source).cancelFileSlotFocus(epoch: model[source].ticket.epoch, confirmed: confirmed) else { return false }
+        }
+        if secure {
             model.abandonSecureFocus()
             reconcile() // Retire the secure binding before selecting the parked PC.
         }
         if model[slot].retryRequested { _ = retryRetainedSlot(slot) }
         _ = model.select(slot, scene: scene)
         reconcile()
+        return model.selected == slot
     }
     func drop(_ ticket: SlotTicket, error: SlotFailure) {
         guard model[ticket.ordinal].ticket == ticket else { return }

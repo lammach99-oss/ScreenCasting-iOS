@@ -38,22 +38,35 @@ import SwiftUI
     @State private var draftRefreshHz: UInt32 = DisplayPreference.defaultValue.refreshHz
     @State private var draftOrientationMode: DisplayOrientationMode = .automatic
     @State private var showDisconnectConfirmation = false
+    @State private var forgetChanged = false
+    @State private var forgetUnavailable = false
     @State private var showForgetConfirmation = false
-    @State private var forgetGeneration: UInt64?
+    @State private var stopCheck: NetworkManager.TransferStopCheck?
+
+    private var forgetMessage: String {
+        let identity = networkManager.hostIdentityCode.map { "PC identity code \($0). " } ?? ""
+        let change = forgetChanged ? "The connection or transfer changed. " + identity : ""
+        return change + "Next time you connect, you'll enter the PC's PIN again." + (stopCheck?.message.map { " " + $0 } ?? "")
+    }
 
     private var canChooseHost: Bool {
         networkManager.connectionState.canChooseHost && networkManager.autoReconnectAttempt == 0
     }
 
-    private func confirmCurrentPC() {
-        guard networkManager.connectionState == .streaming else { return }
-        forgetGeneration = networkManager.remoteKeyboardGeneration
+    private func confirmCurrentPC(changed: Bool = false) {
+        guard networkManager.connectionState == .streaming else {
+            forgetUnavailable = true
+            return
+        }
+        forgetChanged = changed
+        stopCheck = networkManager.transferStopCheck()
         showForgetConfirmation = true
     }
 
     private func forgetCurrentPC() {
-        guard networkManager.connectionState == .streaming, let forgetGeneration else { return }
-        networkManager.forgetCurrentTrustedHost(expectedGeneration: forgetGeneration)
+        guard let stopCheck else { confirmCurrentPC(changed: true); return }
+        networkManager.forgetCurrentTrustedHost(expectedGeneration: stopCheck.generation, confirmed: stopCheck,
+                                                onChanged: { confirmCurrentPC(changed: true) })
     }
 
     private func refreshSavedPCs() {
@@ -182,7 +195,7 @@ import SwiftUI
                                 Button("Forget PC", role: .destructive) {
                                     forgetCurrentPC()
                                 }
-                            }
+                            } message: { Text(forgetMessage) }
                     }
                 }
             case .diagnostics:
@@ -231,6 +244,9 @@ import SwiftUI
                     }
                 }
             }
+        }
+        .alert("The PC disconnected. No pairing was removed.", isPresented: $forgetUnavailable) {
+            Button("OK", role: .cancel) {}
         }
         .preferredColorScheme(phone ? nil : .dark)
         .tint(switchTint)
@@ -579,6 +595,7 @@ import SwiftUI
                     }
                 }
                 Button(role: .destructive) {
+                    owner.stopCheck = owner.networkManager.transferStopCheck()
                     owner.showDisconnectConfirmation = true
                 } label: {
                     Text("Disconnect").frame(minHeight: 44)
@@ -590,6 +607,8 @@ import SwiftUI
                         owner.dismiss()
                     }
                     Button("Cancel", role: .cancel) {}
+                } message: {
+                    if let message = owner.stopCheck?.message { Text(message) }
                 }
                 Button(role: .destructive) {
                     owner.confirmCurrentPC()
@@ -603,7 +622,7 @@ import SwiftUI
                     }
                     Button("Cancel", role: .cancel) {}
                 } message: {
-                    Text("Next time you connect, you'll enter the PC's PIN again.")
+                    Text(owner.forgetMessage)
                 }
             } header: {
                 Text("Connection")

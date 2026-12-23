@@ -299,9 +299,11 @@ final class AccessUnitMailboxTests: XCTestCase {
 
     func testPendingIDRCannotBeReplacedByItsDependentNonIDR() {
         var drops: [(UInt32, UInt64, AccessUnitDropReason)] = []
+        var requests = 0
         let mailbox = AccessUnitMailbox(
             maximumAge: 1,
             clock: { 0 },
+            onRecoveryNeeded: { requests += 1 },
             onDrop: { drops.append(($0, $1, $2)) })
         mailbox.beginSession(generation: 1)
         XCTAssertFalse(mailbox.recoveryActive, "Waiting for startup IDR alone is not a recovery episode")
@@ -329,16 +331,101 @@ final class AccessUnitMailboxTests: XCTestCase {
         let candidateCompletion = mailbox.complete(candidate, succeeded: true)
         XCTAssertEqual(candidateCompletion.disposition, .deliver)
         candidate.unit.owner.release()
+        XCTAssertNil(candidateCompletion.next)
+        XCTAssertTrue(mailbox.waitingForIDR)
+        XCTAssertTrue(mailbox.recoveryActive)
+        XCTAssertNil(mailbox.publish(simpleUnit(6, idr: false)))
+        XCTAssertEqual(drops.map { $0.0 }, [4, 5, 6])
+        XCTAssertEqual(requests, 1)
+        mailbox.invalidate()
+    }
+
+    func testDeferredFailureRequestsAgainOnlyForCurrentTicket() throws {
+        var requests = 0
+        let mailbox = AccessUnitMailbox(clock: { 0 }, onRecoveryNeeded: { requests += 1 })
+        mailbox.beginSession(generation: 1)
+        XCTAssertNil(mailbox.publish(simpleUnit(1, idr: false)))
+        let refused = try XCTUnwrap(mailbox.publish(simpleUnit(2, idr: true)))
+        _ = mailbox.complete(refused, succeeded: false, retryRecovery: true)
+        XCTAssertEqual(requests, 2)
+        let old = try XCTUnwrap(mailbox.publish(simpleUnit(3, idr: true)))
+        mailbox.beginSession(generation: 2)
+        XCTAssertEqual(mailbox.complete(old, succeeded: false, retryRecovery: true).disposition, .stale)
+        XCTAssertEqual(requests, 2)
+    }
+
+    func testCastingRetriesLostRequestOnlyOnDependentAfter300ms() throws {
+        var now = 0.0, requests = 0
+        let mailbox = AccessUnitMailbox(clock: { now }, onRecoveryNeeded: { requests += 1 })
+        mailbox.beginSession(generation: 1)
+        XCTAssertNil(mailbox.publish(simpleUnit(1, idr: false)))
+        now = 0.299
+        XCTAssertNil(mailbox.publish(simpleUnit(2, idr: false)))
+        XCTAssertEqual(requests, 1)
+        now = 0.300
+        XCTAssertNil(mailbox.publish(simpleUnit(3, idr: false)))
+        XCTAssertNil(mailbox.publish(simpleUnit(4, idr: false)))
+        XCTAssertEqual(requests, 2)
+        let repair = try XCTUnwrap(mailbox.publish(simpleUnit(5, idr: true)))
+        _ = mailbox.complete(repair, succeeded: true)
+        now = 1
+        XCTAssertNotNil(mailbox.publish(simpleUnit(6, idr: false)))
+        XCTAssertEqual(requests, 2)
+    }
+
+    func testGapDuringIDRDecodePreservesPrefixAndRequestsAnotherIDR() throws {
+        var requests = 0
+        let mailbox = AccessUnitMailbox(clock: { 0 }, onRecoveryNeeded: { requests += 1 })
+        mailbox.beginSession(generation: 1)
+        XCTAssertNil(mailbox.publish(simpleUnit(20, idr: false)))
+        XCTAssertEqual(requests, 1)
+        let root = try XCTUnwrap(mailbox.publish(simpleUnit(21, idr: true)))
+        XCTAssertNil(mailbox.publish(simpleUnit(22, idr: false)))
+        XCTAssertNil(mailbox.publish(simpleUnit(23, idr: false)))
+        XCTAssertEqual(requests, 2)
+        let prefix = try XCTUnwrap(mailbox.complete(root, succeeded: true).next)
+        XCTAssertEqual(prefix.unit.sequence, 22)
+        XCTAssertTrue(mailbox.waitingForIDR)
+        XCTAssertTrue(mailbox.recoveryActive)
+        XCTAssertEqual(mailbox.complete(prefix, succeeded: true).disposition, .deliver)
+        XCTAssertNil(mailbox.publish(simpleUnit(24, idr: false)))
+        XCTAssertEqual(requests, 2)
+        let repair = try XCTUnwrap(mailbox.publish(simpleUnit(25, idr: true)))
+        XCTAssertNil(mailbox.publish(simpleUnit(26, idr: false)))
+        XCTAssertEqual(mailbox.complete(repair, succeeded: true).next?.unit.sequence, 26)
         XCTAssertFalse(mailbox.waitingForIDR)
         XCTAssertFalse(mailbox.recoveryActive)
-        let dependent = unwrap(candidateCompletion.next)
-        XCTAssertEqual(dependent.unit.sequence, 5)
-        XCTAssertEqual(
-            mailbox.complete(dependent, succeeded: true).disposition,
-            .deliver)
-        dependent.unit.owner.release()
-        XCTAssertNotNil(mailbox.publish(simpleUnit(6, idr: false)))
-        mailbox.invalidate()
+    }
+
+    func testGapAfterQueuedIDRSurvivesOlderIDRCompletionAndFailedCandidate() throws {
+        var requests = 0
+        let mailbox = AccessUnitMailbox(clock: { 0 }, onRecoveryNeeded: { requests += 1 })
+        mailbox.beginSession(generation: 1)
+        let first = try XCTUnwrap(mailbox.publish(simpleUnit(1, idr: true)))
+        XCTAssertNil(mailbox.publish(simpleUnit(2, idr: true)))
+        XCTAssertNil(mailbox.publish(simpleUnit(3, idr: false)))
+        let second = try XCTUnwrap(mailbox.complete(first, succeeded: true).next)
+        XCTAssertTrue(mailbox.recoveryActive)
+        XCTAssertNil(mailbox.publish(simpleUnit(4, idr: false)))
+        XCTAssertEqual(mailbox.retainedOwnerCount, 1)
+        XCTAssertEqual(mailbox.complete(second, succeeded: false).disposition, .failed)
+        XCTAssertNil(mailbox.publish(simpleUnit(5, idr: false)))
+        XCTAssertEqual(requests, 1)
+    }
+
+    func testSessionChangeForgetsGapAndAllowsUnbrokenOverlap() throws {
+        let mailbox = AccessUnitMailbox(clock: { 0 })
+        mailbox.beginSession(generation: 1)
+        let old = try XCTUnwrap(mailbox.publish(simpleUnit(1, idr: true)))
+        XCTAssertNil(mailbox.publish(simpleUnit(2, idr: false)))
+        XCTAssertNil(mailbox.publish(simpleUnit(3, idr: false)))
+        mailbox.beginSession(generation: 2)
+        let root = try XCTUnwrap(mailbox.publish(simpleUnit(1, generation: 2, idr: true)))
+        XCTAssertEqual(mailbox.complete(old, succeeded: true).disposition, .stale)
+        XCTAssertNil(mailbox.publish(simpleUnit(2, generation: 2, idr: false)))
+        XCTAssertEqual(mailbox.complete(root, succeeded: true).next?.unit.sequence, 2)
+        XCTAssertFalse(mailbox.waitingForIDR)
+        XCTAssertFalse(mailbox.recoveryActive)
     }
 
     func testNewerIDRReplacesCandidateWhileDependentsRemainSuppressed() {
@@ -780,7 +867,13 @@ final class GamePresentationHandoffTests: XCTestCase {
         _ = handoff.offer(b)
 
         XCTAssertEqual(handoff.take(currentGeneration: 7), .fresh(b))
+        XCTAssertEqual(handoff.take(currentGeneration: 7, hasSubmission: true), .none)
+        XCTAssertFalse(handoff.canRepeat(a, hasSubmission: true))
+        // A failed submission leaves the previous completed frame available.
         XCTAssertEqual(handoff.take(currentGeneration: 7), .repeated(a))
+        handoff.markPresented(b, currentGeneration: 7)
+        XCTAssertFalse(handoff.canRepeat(a, hasSubmission: false))
+        XCTAssertEqual(handoff.take(currentGeneration: 7), .repeated(b))
     }
 
     func testTakenGameFrameRemainsCurrentAfterNewerFrameIsAccepted() {

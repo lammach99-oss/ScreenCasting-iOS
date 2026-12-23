@@ -36,7 +36,8 @@ import SwiftUI
         }
     }
 
-    func add(primary: NetworkManager, text: String, firstName: String) -> String? {
+    func add(primary: NetworkManager, text: String, firstName: String,
+             confirmed: NetworkManager.TransferStopCheck? = nil) -> String? {
         guard primary.capabilities.allowsSecondPC else { return "A second PC is unavailable on this device." }
         let transport = primary.remoteKeyboardGeneration
         guard focus == nil, let target = PairPanelModel.address(text),
@@ -50,10 +51,12 @@ import SwiftUI
         let endpoint = WifiReconnectTarget.hostPort(host: target.host, port: NetworkManager.remoteControlPort).endpoint
         let known = endpoint.flatMap { TrustedHostFingerprintStore().load(endpoint: $0) }.flatMap(TrustedPeerReference.init)
         guard PairPanelModel.accepts(first: first, candidate: known) else { return PairPanelModel.reason(.duplicatePeer) }
+        let check = confirmed ?? primary.transferStopCheck()
+        guard confirmed != nil || check.message == nil else { return "Confirm stopping the file transfer first." }
         let coordinator = FocusCoordinator.shared(primary: primary, pair: .init(first: first, second: known, selected: .one))
         let firstRoute: SlotRoute = address(for: first)?.isTailnet == true ? .tailscale : .wifi
         guard let ticket = coordinator.connect(.one, route: firstRoute),
-              coordinator.authenticate(ticket, transport: transport, peer: first) else {
+              coordinator.authenticate(ticket, transport: transport, peer: first, confirmed: check) else {
             coordinator.endPair(scene: "")
             return "PC 1 disconnected. Reconnect and try again."
         }
@@ -128,10 +131,11 @@ import SwiftUI
         }
     }
 
-    func select(scene: String) {
-        guard let focus, let target = PairPanelModel.tapTarget(focus.model, scene: scene) else { return }
-        focus.select(target, scene: scene)
+    func select(scene: String, confirmed: NetworkManager.TransferStopCheck) -> Bool {
+        guard let focus, let target = PairPanelModel.tapTarget(focus.model, scene: scene),
+              focus.select(target, scene: scene, confirmed: confirmed) else { return false }
         persist()
+        return true
     }
 
     private func persist() {

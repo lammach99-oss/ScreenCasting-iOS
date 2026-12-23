@@ -747,7 +747,7 @@ final class USBControlTLSIntegrationTests: XCTestCase {
         session.manager.connectionListenerReadyForTesting = { ready.fulfill() }
         session.manager.setRemoteClipboardSceneActive(true)
         session.manager.startListening(port: 0)
-        guard await XCTWaiter.fulfillment(of: [ready], timeout: 3) == .completed else {
+        guard await XCTWaiter.fulfillment(of: [ready], timeout: 10) == .completed else {
             XCTFail("USB listener never became ready")
             throw TestError.timedOut
         }

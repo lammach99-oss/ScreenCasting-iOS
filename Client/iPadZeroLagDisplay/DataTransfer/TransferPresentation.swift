@@ -70,3 +70,70 @@ enum TransferPresentation {
         return deleted + " Copies saved to Files stay untouched."
     }
 }
+
+struct TransferSpeed {
+    struct Reading {
+        let text: String
+        let progressAt: TimeInterval
+
+        var expiresAt: TimeInterval { progressAt + 1.5 }
+
+        func visible(now: TimeInterval) -> String? {
+            now < expiresAt ? text : nil
+        }
+    }
+
+    private var id: UUID?
+    private var samples: [(time: TimeInterval, bytes: UInt64)] = []
+    private var batch = false
+    private var updated = -1.0
+    private var text: String?
+    private var eta: Double?
+
+    mutating func sample(_ state: DataTransferManager.Snapshot, now: TimeInterval, paused: Bool = false) -> Reading? {
+        let waiting = state.phase == .verifying || state.phase == .awaitingAck
+        guard !paused, waiting || state.phase == .sending || state.phase == .receiving,
+              let transfer = state.transferID, state.total > 0, state.bytes <= state.total else {
+            self = TransferSpeed()
+            return nil
+        }
+        if id != transfer || samples.last.map({ (!batch && now - $0.time >= 1.5) || state.bytes < $0.bytes }) == true {
+            self = TransferSpeed()
+            id = transfer
+        }
+        // Receipt and verification waits cost wall time in a batch, so average it over a
+        // longer window. Waits do not refresh a stalled reading.
+        batch = batch || state.count > 1 || waiting
+        if samples.last?.bytes != state.bytes {
+            // Ten seconds of progress events need only a few points.
+            if batch, samples.count > 1, now - samples[samples.count - 2].time < 0.25 { samples.removeLast() }
+            samples.append((now, state.bytes))
+        }
+        let window = batch ? 10.0 : 3.0
+        samples.removeAll { now - $0.time > window }
+        guard let first = samples.first, let last = samples.last,
+              now - last.time < 1.5, last.time - first.time >= 1 else { return nil }
+        if now - updated >= 0.5 || state.bytes == state.total {
+            updated = now
+            let rate = Double(last.bytes - first.bytes) / (last.time - first.time)
+            let seconds = Double(state.total - last.bytes) / rate
+            eta = eta.map { min(seconds * 1.5, $0 * 0.7 + seconds * 0.3) } ?? seconds
+            text = Self.format(rate: rate, seconds: seconds <= 86_400 ? eta : nil)
+        }
+        guard let text else { return nil }
+        return Reading(text: text, progressAt: last.time)
+    }
+
+    private static func format(rate: Double, seconds: Double?) -> String {
+        let speed: String
+        if rate >= 1_000_000 { speed = String(format: "%.1f MB/s", rate / 1_000_000) }
+        else if rate >= 1000 { speed = String(format: "%.0f KB/s", rate / 1000) }
+        else { speed = String(format: "%.0f B/s", max(1, rate)) }
+        guard let seconds, seconds >= 1, seconds <= 86_400 else { return speed }
+        let time: String
+        if seconds >= 3600 { time = "\(Int((seconds / 3600).rounded())) hr" }
+        else if seconds >= 60 { time = "\(Int((seconds / 60).rounded())) min" }
+        else { time = "\(Int(seconds.rounded())) sec" }
+        return "\(speed), about \(time) left"
+    }
+}

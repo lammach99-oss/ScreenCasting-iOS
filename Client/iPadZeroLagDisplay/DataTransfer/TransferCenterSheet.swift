@@ -264,6 +264,7 @@ import UniformTypeIdentifiers
                     ProgressView(value: TransferPresentation.progress(owner.state))
                         .accessibilityLabel(owner.state.outgoing ? "Sending progress" : "Receiving progress")
                     Text("\(TransferPresentation.size(owner.state.bytes)) of \(TransferPresentation.size(owner.state.total))").font(.subheadline).foregroundStyle(.secondary)
+                    TransferSpeedLabel(state: owner.state)
                     let scope = owner.networkManager.transferActionScope
                     Button("Cancel transfer", role: .destructive) { owner.networkManager.cancelTransfer(scope: scope) }.frame(minHeight: 44)
                 }

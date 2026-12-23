@@ -657,6 +657,147 @@ final class RemoteFeatureCodecTests: XCTestCase {
         XCTAssertGreaterThan(delay(1), 0)
     }
 
+    func testExpandedFlightDoesNotBankMultipleWritesAheadOfInput() {
+        var pacing = RemoteFileMediaPacing()
+        pacing.begin(now: 0, extended: true)
+        for now in [0.0, 1.0] {
+            XCTAssertEqual(pacing.delay(bytes: 65536, now: now, rate: 40_000_000, extended: true, expanded: true), 0)
+            XCTAssertGreaterThan(pacing.delay(bytes: 1, now: now, rate: 40_000_000, extended: true, expanded: true), 0)
+        }
+    }
+
+    func testExtendedFlightGrowsOnConsumptionAndCarriesOnlyFreshFastDelivery() {
+        var flight = RemoteFileFlight()
+        XCTAssertEqual(flight.available(rate: 40_000_000), 1562)
+        for group in 1...4 {
+            let start = Double(group) / 10
+            for _ in 0..<8 { flight.sent(bytes: 4000, now: start) }
+            flight.consume(count: 8, now: start + 0.0205, baseline: 0.020, healthy: true)
+            XCTAssertEqual(flight.slots, group == 1 ? 24 : 32)
+        }
+        for _ in 0..<24 { flight.sent(bytes: 1024, now: 0.5) }
+        flight.restrict()
+        XCTAssertEqual(flight.slots, 16)
+        XCTAssertEqual(flight.available(rate: 40_000_000), 0)
+        flight.nextFile(now: 0.6, healthy: false)
+        XCTAssertEqual(flight.available(rate: 40_000_000), 1562)
+
+        for _ in 0..<8 { flight.sent(bytes: 1562, now: 1) }
+        flight.consume(count: 8, now: 1.0202, baseline: 0.020, healthy: true)
+        flight.nextFile(now: 1.1, healthy: true)
+        XCTAssertEqual(flight.available(rate: 40_000_000), 6250)
+        flight.nextFile(now: 5, healthy: true)
+        XCTAssertEqual(flight.available(rate: 40_000_000), 1562)
+    }
+
+    func testSlowDeliveryKeepsOriginalProbeAndNewGrantsStartCold() {
+        for link in [250_000.0, 1_000_000.0] {
+            var flight = RemoteFileFlight()
+            for _ in 0..<8 { flight.sent(bytes: 1500, now: 0) }
+            flight.consume(count: 8, now: 0.08 + 12_000 / link, baseline: 0.08, healthy: true)
+            XCTAssertEqual(flight.slots, 16)
+            XCTAssertEqual(flight.ceiling, 230_000, accuracy: 1)
+            flight.nextFile(now: 0.2, healthy: true)
+            XCTAssertEqual(flight.available(rate: 40_000_000), 1562)
+        }
+        XCTAssertEqual(RemoteFileFlight().available(rate: 40_000_000), 1562)
+    }
+
+    func testUploadProbesNeedRecentConsumptionAndStopAtCapOrPressure() {
+        for extended in [true, false] {
+            var pacing = RemoteFileMediaPacing()
+            pacing.begin(now: 0, extended: extended, upload: true)
+            pacing.pong(now: 0, milliseconds: 20)
+            pacing.feedback(now: 0, presented: 1, queueAge: 0, drops: 0)
+            pacing.observeUpload(.init(opening: 5e6, rate: 3e6, time: 0.1), now: 0.2)
+            XCTAssertFalse(pacing.needsUploadPing(now: 0.2))
+            for i in 1...5 {
+                let now = Double(i) * 0.2
+                pacing.observeUpload(.init(opening: 12e6, rate: 8e6, time: now), now: now)
+                XCTAssertEqual(pacing.needsUploadPing(now: now), extended && i <= 4)
+                pacing.pong(now: now, milliseconds: 20)
+                pacing.feedback(now: now, presented: 1, queueAge: 0, drops: 0)
+            }
+            pacing.end()
+            XCTAssertFalse(pacing.needsUploadPing(now: 1))
+            pacing.begin(now: 2, extended: extended, upload: true)
+            XCTAssertEqual(pacing.bytesPerSecond, 1e6)
+            pacing.pong(now: 2.1, milliseconds: 80)
+            pacing.observeUpload(.init(opening: 12e6, rate: 8e6, time: 2.1), now: 2.2)
+            XCTAssertFalse(pacing.needsUploadPing(now: 2.2))
+            pacing.end()
+            pacing.begin(now: 3, extended: extended, upload: true)
+            XCTAssertEqual(pacing.bytesPerSecond, 1e6)
+        }
+    }
+
+    func testWarmUploadExpiresAndDoesNotSeedDownloads() {
+        var pacing = RemoteFileMediaPacing()
+        pacing.begin(now: 0, extended: true, upload: true)
+        for i in 0...7 {
+            let now = Double(i) / 4
+            pacing.pong(now: now, milliseconds: 20)
+            pacing.observeUpload(.init(opening: 50e6, rate: 30e6, time: now), now: now)
+            pacing.feedback(now: now, presented: 1, queueAge: 0, drops: 0)
+        }
+        pacing.end()
+        var download = pacing
+        download.begin(now: 2, extended: true)
+        XCTAssertEqual(download.bytesPerSecond, 1e6)
+        for (begin, opening, expected) in [(2.0, 2e6, 1e6), (2.0, 9e6, 8.55e6), (2.0, 50e6, 10e6), (62.0, 50e6, 1e6)] {
+            var next = pacing
+            next.begin(now: begin, extended: true, upload: true)
+            XCTAssertEqual(next.bytesPerSecond, 1e6, "a saved rate waits for this opening")
+            next.pong(now: begin, milliseconds: 20)
+            next.feedback(now: begin, presented: 1, queueAge: 0, drops: 0)
+            let started = next.bytesPerSecond
+            next.observeUpload(.init(opening: opening, rate: opening, time: begin), now: begin)
+            XCTAssertEqual(next.bytesPerSecond, max(started, expected), accuracy: 1)
+        }
+    }
+
+    func testCoalescedRenewalsMeasureTheirWholeSpan() {
+        for link in [2e6, 30e6] {
+            var flight = RemoteFileFlight()
+            for _ in 0..<16 { flight.sent(bytes: 1500, now: 0) }
+            let arrival = 0.020 + 24_000 / link
+            flight.consume(count: 8, now: arrival, baseline: 0.020, healthy: true)
+            flight.consume(count: 8, now: arrival + 0.0001, baseline: 0.020, healthy: true)
+            XCTAssertLessThanOrEqual(flight.latest?.opening ?? .infinity, link * 1.01)
+            XCTAssertEqual(flight.slots, 16)
+        }
+    }
+
+    func testSteadyDeliverySeedsOnlyTheNextFileProbe() {
+        var flight = RemoteFileFlight()
+        for group in 0..<4 {
+            let start = Double(group) / 10
+            for _ in 0..<8 { flight.sent(bytes: 1500, now: start) }
+            flight.consume(count: 8, now: start + 0.021, baseline: 0.020, healthy: true)
+        }
+        flight.nextFile(now: 0.4, healthy: true)
+        XCTAssertEqual(flight.slots, 16)
+        XCTAssertEqual(flight.available(rate: 40e6), 2343)
+        flight.nextFile(now: 4, healthy: true)
+        XCTAssertEqual(flight.available(rate: 40e6), 1562)
+    }
+
+    func testExtendedGrowthRequiresFreshFeedbackAndLowDelay() {
+        var pacing = RemoteFileMediaPacing()
+        pacing.begin(now: 0, extended: true)
+        pacing.pong(now: 0, milliseconds: 20)
+        pacing.feedback(now: 0, presented: 1, queueAge: 0, drops: 0)
+        XCTAssertGreaterThan(pacing.growthUntil, 1)
+        XCTAssertLessThan(pacing.growthUntil, 3)
+        pacing.pong(now: 1, milliseconds: 40)
+        XCTAssertEqual(pacing.growthUntil, 0)
+        pacing.pong(now: 2, milliseconds: 20)
+        pacing.feedback(now: 2, presented: 2, queueAge: 60, drops: 0)
+        XCTAssertEqual(pacing.growthUntil, 0)
+        pacing.feedback(now: 3, presented: 3, queueAge: 0, drops: 1)
+        XCTAssertEqual(pacing.growthUntil, 0)
+    }
+
     func testSmallTailCanFinishIfReceiverNeedsNoMoreCreditAfterRateCut() {
         var flight = RemoteFileFlight()
         for _ in 0..<15 { flight.sent(bytes: 1500, now: 0) }
@@ -693,9 +834,10 @@ final class RemoteFeatureCodecTests: XCTestCase {
                             tick += 0.5
                         }
                         while let first = credits.first, first.time <= now {
-                            flight.consume(count: first.count, now: now, baseline: pacing.baseline)
+                            flight.consume(count: first.count, now: now, baseline: pacing.baseline, healthy: now < pacing.growthUntil)
                             credits.removeFirst()
                         }
+                        if now >= pacing.growthUntil { flight.restrict() }
                         let rate = pacing.rate(now: now, unsettled: false)
                         var next = min(tick, pong, ping, credits.first?.time ?? .infinity)
                         if size == 0 {
@@ -703,7 +845,8 @@ final class RemoteFeatureCodecTests: XCTestCase {
                             if size > 0 { flight.sent(bytes: size, now: now) }
                         }
                         if rate > 0, size > 0 {
-                            let delay = pacing.delay(bytes: size, now: now, rate: min(rate, flight.ceiling), extended: true)
+                            let delay = pacing.delay(bytes: size, now: now, rate: min(rate, flight.ceiling),
+                                                     extended: true, expanded: flight.slots > 16)
                             if delay == 0 {
                                 sent += size
                                 chunks += 1
@@ -945,14 +1088,29 @@ final class RemoteFeatureCodecTests: XCTestCase {
         let shownObserver = network.$transferSnapshot.first { $0.phase == .offering }.sink { _ in shown.fulfill() }
         defer { readyObserver.cancel(); shownObserver.cancel() }
         await fulfillment(of: [ready], timeout: 5)
+        let idle = network.transferStopCheck()
+        XCTAssertNil(idle.message)
         network.sendTransferFiles([file], scope: network.transferActionScope)
         await fulfillment(of: [request], timeout: 5)
+        let pending = network.transferStopCheck()
+        XCTAssertNotNil(pending.message)
+        XCTAssertFalse(network.beginFileSlotFocus(.one, confirmed: idle))
+        XCTAssertFalse(network.cancelFileSlotFocus(epoch: 1, confirmed: idle))
+        let retry = expectation(description: "Forget asks again instead of stopping the new request")
+        network.forgetCurrentTrustedHost(expectedGeneration: idle.generation, confirmed: idle, onChanged: {
+            retry.fulfill()
+        })
+        await fulfillment(of: [retry], timeout: 5)
+        XCTAssertEqual(network.transferStopCheck().activities, pending.activities)
+        XCTAssertFalse(network.allowsTransferStop(idle))
         let grant = UUID()
         let reply = RemoteFileProtocol.Message.state(phase: .granted, requestId: try XCTUnwrap(id), reason: .none,
                                                        directions: .both, grantId: grant)
         network.receiveMirrorWireForTesting(type: reply.type, payload: try XCTUnwrap(RemoteFileProtocol.encode(reply)),
                                             generation: owner.generation, connection: owner.connection)
         await fulfillment(of: [offer, shown], timeout: 5)
+        XCTAssertTrue(network.allowsTransferStop(pending))
+        XCTAssertTrue(network.transferStopCheck().message?.contains("0 of 1 saved") == true)
         let active = try XCTUnwrap(batch)
         let chunk = TransferPacket(kind: .chunk, generation: active.generation, id: active.id, bytes: Data([1]))
         var results: [Int] = []
@@ -991,6 +1149,7 @@ final class RemoteFeatureCodecTests: XCTestCase {
         XCTAssertEqual(results, [1, 2])
         let cancellation = try XCTUnwrap(cancelled)
         await fulfillment(of: [cancellation], timeout: 5)
+        XCTAssertTrue(network.allowsTransferStop(pending))
         XCTAssertEqual(results, [1, 2])
         XCTAssertEqual(network.wifiLifecycleSnapshotForTesting().authenticatedGeneration, owner.generation)
     }

@@ -7,6 +7,133 @@ import UIKit
 
 final class TransferCenterPresentationTests: XCTestCase {
 
+    func testStopCheckCountsOnlySavedFilesAndRejectsReplacementWork() {
+        let id = UUID()
+        var state = DataTransferManager.Snapshot()
+        state.transferID = id
+        state.phase = .sending
+        state.outgoing = true
+        state.count = 5
+        state.index = 3
+        state.published = 2
+        let check = NetworkManager.TransferStopCheck(generation: 1, activities: [id], owner: id, state: state)
+        XCTAssertEqual(check.message, "Sending files. 2 of 5 saved. The remaining 3 will stop.")
+        XCTAssertTrue(check.allows(generation: 1, active: []))
+        XCTAssertTrue(check.allows(generation: 1, active: [id]))
+        XCTAssertFalse(check.allows(generation: 1, active: [UUID()]))
+        XCTAssertFalse(check.allows(generation: 2, active: []))
+        XCTAssertNil(NetworkManager.TransferStopCheck(generation: 1, activities: [], owner: nil, state: state).message)
+        state.outgoing = false
+        state.phase = .verifying
+        state.published = 4
+        XCTAssertEqual(NetworkManager.TransferStopCheck(generation: 1, activities: [id], owner: id, state: state).message,
+                       "Receiving files. 4 of 5 saved. The last file will stop.")
+    }
+
+    func testRollingSpeedExpiresAndResetsOnPauseWaitOrReplacement() {
+        var state = DataTransferManager.Snapshot()
+        state.transferID = UUID()
+        state.total = 1_500_400_000
+        for phase in [DataTransferManager.Phase.sending, .receiving] {
+            state.phase = phase
+            var speed = TransferSpeed()
+            for step in 0..<10 {
+                state.bytes = UInt64(step * 1_240_000)
+                XCTAssertNil(speed.sample(state, now: Double(step) / 10))
+            }
+            state.bytes = 12_400_000
+            let shown = speed.sample(state, now: 1)
+            XCTAssertEqual(shown?.text, "12.4 MB/s, about 2 min left")
+            state.bytes = 14_000_000
+            XCTAssertEqual(speed.sample(state, now: 1.2)?.text, shown?.text)
+            state.bytes = 15_000_000
+            XCTAssertTrue(speed.sample(state, now: 1.5)?.text.contains("10.0 MB/s") == true)
+            XCTAssertNil(shown?.visible(now: 2.5))
+            state.bytes += 1
+            XCTAssertNil(speed.sample(state, now: 4))
+            state.bytes += 1
+            XCTAssertEqual(speed.sample(state, now: 5)?.text, "1 B/s")
+            XCTAssertNil(speed.sample(state, now: 5.1, paused: true))
+            state.bytes += 1
+            XCTAssertNil(speed.sample(state, now: 6))
+            state.transferID = UUID()
+            state.bytes += 1
+            XCTAssertNil(speed.sample(state, now: 7))
+            state.phase = .awaitingAck
+            XCTAssertNil(speed.sample(state, now: 8))
+        }
+    }
+
+    func testShortFilesShareSpeedAcrossReceiptsAndStayVisibleDuringShortWaits() {
+        var state = DataTransferManager.Snapshot()
+        state.transferID = UUID()
+        state.total = 3_000_000
+        var speed = TransferSpeed()
+        for file in 0..<5 {
+            let start = Double(file) * 0.4
+            state.phase = .sending
+            state.bytes = UInt64(file * 400_000)
+            _ = speed.sample(state, now: start)
+            state.bytes += 200_000
+            let reading = speed.sample(state, now: start + 0.2)
+            if file == 4 { XCTAssertNotNil(reading) }
+            state.phase = .awaitingAck
+            state.bytes += 200_000
+            let wait = speed.sample(state, now: start + 0.3)
+            if file == 4 {
+                XCTAssertNotNil(wait?.visible(now: start + 1))
+                XCTAssertNil(wait?.visible(now: start + 1.81))
+            }
+        }
+    }
+
+    func testFinalReceiptKeepsSpeedWithoutAnOutdatedETA() {
+        var state = DataTransferManager.Snapshot()
+        state.transferID = UUID()
+        state.total = 3_200_000
+        state.phase = .sending
+        var speed = TransferSpeed()
+        _ = speed.sample(state, now: 0)
+        state.bytes = 1_000_000
+        XCTAssertNotNil(speed.sample(state, now: 1))
+        state.bytes = state.total
+        _ = speed.sample(state, now: 1.25)
+        state.phase = .awaitingAck
+        let reading = speed.sample(state, now: 1.3)
+        XCTAssertEqual(reading?.visible(now: 2), "2.6 MB/s")
+        XCTAssertNil(reading?.visible(now: 2.75))
+        state.phase = .completed
+        XCTAssertNil(speed.sample(state, now: 2.8))
+    }
+
+    func testReceiptAndVerificationTimeCountTowardBatchETA() {
+        for sending in [true, false] {
+            var state = DataTransferManager.Snapshot()
+            state.transferID = UUID()
+            state.total = 3_200_000
+            state.count = 32
+            var speed = TransferSpeed()
+            for index in 0...10 {
+                let start = Double(index) * 0.5
+                state.phase = sending ? .sending : .receiving
+                state.bytes = UInt64(index * 100_000)
+                _ = speed.sample(state, now: start)
+                state.bytes += 50_000
+                let reading = speed.sample(state, now: start + 0.05)
+                if index == 10 {
+                    XCTAssertTrue(reading?.text.contains("about 11 sec left") == true)
+                }
+                state.phase = sending ? .awaitingAck : .verifying
+                state.bytes += 50_000
+                let wait = speed.sample(state, now: start + 0.1)
+                if index == 10 {
+                    XCTAssertNotNil(wait?.visible(now: start + 1.5))
+                    XCTAssertNil(wait?.visible(now: start + 1.61))
+                }
+            }
+        }
+    }
+
     @MainActor private func uxWait<T>(_ publisher: Published<T>.Publisher, _ predicate: @escaping (T) -> Bool) async {
         let ready = expectation(description: "received presentation reflects completed storage work")
         var completed = false

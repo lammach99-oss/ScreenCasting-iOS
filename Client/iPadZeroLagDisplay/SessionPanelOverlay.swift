@@ -223,6 +223,7 @@ struct SessionConnectionPresentation {
     @State private var lastInteraction = Date()
     @State private var dragOffset: CGFloat = 0
     @State private var disconnectArming = DisconnectArming()
+    @State private var stopCheck: NetworkManager.TransferStopCheck?
     @State private var disconnectTick = 0
     @AppStorage("ScreenCasting.client.screenPickerOffset") private var storedOffset: Double = 0
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -1021,6 +1022,7 @@ struct SessionConnectionPresentation {
         var body: some View {
             VStack(alignment: .leading, spacing: 8) {
                 owner.sectionTitle("Tools")
+                TransferSpeedLabel(state: owner.networkManager.transferSnapshot)
                 SessionActionLayout(accessibility: owner.typeSize.isAccessibilitySize) {
                     if owner.networkManager.captureInputBlocked {
                         Text("Keyboard unavailable while PC input is paused.")
@@ -1303,27 +1305,16 @@ struct SessionConnectionPresentation {
 
         var body: some View {
             let armed = owner.disconnectTick >= 0 && owner.disconnectArming.isArmed(at: Date())
+            let question = "Disconnect from \(s.hostLabel)?"
             VStack(alignment: .trailing, spacing: 8) {
                 owner.separator()
                 if armed {
-                    Text("Disconnect from \(s.hostLabel)?").font(.footnote)
+                    Text(question).font(.footnote)
                         .foregroundStyle(Color(ink: SessionInk.danger))
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Button(role: .destructive) {
-                    owner.lastInteraction = Date()
-                    if owner.disconnectArming.tap(at: Date()) {
-                        owner.close()
-                        owner.remoteInput.suspend(reason: 1)
-                        owner.networkManager.stop()
-                    } else {
-                        owner.disconnectTick += 1
-                        UIAccessibility.post(notification: .announcement,
-                            argument: "Disconnect from \(s.hostLabel)? Activate again within 4 seconds.")
-                        DispatchQueue.main.asyncAfter(deadline: .now() + DisconnectArming.window + 0.1) {
-                            owner.disconnectTick += 1
-                        }
-                    }
+                    requestDisconnect()
                 } label: {
                     Text(armed ? "Disconnect now" : (owner.networkManager.targetSession == nil ? "Disconnect" : "Stop display"))
                         .font(.subheadline.weight(.semibold))
@@ -1336,8 +1327,38 @@ struct SessionConnectionPresentation {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .confirmationDialog(question, isPresented: Binding(
+                    get: { owner.stopCheck != nil }, set: { if !$0 { owner.stopCheck = nil } }),
+                    titleVisibility: .visible, presenting: owner.stopCheck) { _ in
+                        Button("Disconnect", role: .destructive) { disconnect() }
+                        Button("Cancel", role: .cancel) {}
+                    } message: { check in Text(check.message ?? "") }
                 .accessibilityHint(armed ? "Ends the session with \(s.hostLabel)" : "Asks to confirm before ending the session")
             }
+        }
+
+        private func requestDisconnect() {
+            owner.lastInteraction = Date()
+            let check = owner.networkManager.transferStopCheck()
+            if check.message != nil {
+                owner.disconnectArming.reset()
+                owner.stopCheck = check
+            } else if owner.disconnectArming.tap(at: Date()) {
+                disconnect()
+            } else {
+                owner.disconnectTick += 1
+                UIAccessibility.post(notification: .announcement,
+                    argument: "Disconnect from \(s.hostLabel)? Activate again within 4 seconds.")
+                DispatchQueue.main.asyncAfter(deadline: .now() + DisconnectArming.window + 0.1) {
+                    owner.disconnectTick += 1
+                }
+            }
+        }
+
+        private func disconnect() {
+            owner.close()
+            owner.remoteInput.suspend(reason: 1)
+            owner.networkManager.stop()
         }
     }
 
@@ -2055,6 +2076,7 @@ enum PhonePanelSection: String, CaseIterable {
     @State private var collapsed = false
     @State private var zoomLocked = false
     @State private var showQuality = false
+    @State private var stopCheck: NetworkManager.TransferStopCheck?
     @State private var confirmDisconnect = false
     let destination: String
 
@@ -2269,6 +2291,22 @@ enum PhonePanelSection: String, CaseIterable {
             .accessibilityLabel(title)
     }
 
+    private var disconnectButton: some View {
+        Button(role: .destructive) {
+            stopCheck = network.transferStopCheck()
+            confirmDisconnect = true
+        } label: {
+            icon("power", "Disconnect").foregroundStyle(.red)
+        }
+        .confirmationDialog("Disconnect from this PC?", isPresented: $confirmDisconnect,
+                            titleVisibility: .visible) {
+            Button("Disconnect", role: .destructive) { if foreground { network.stop() } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            if let message = stopCheck?.message { Text(message) }
+        }
+    }
+
     @ViewBuilder private func controls(landscape: Bool, length: CGFloat) -> some View {
         if landscape && collapsed {
             Button { setCollapsed(false) } label: {
@@ -2330,14 +2368,7 @@ enum PhonePanelSection: String, CaseIterable {
                     .accessibilityAddTraits(zoomLocked ? .isSelected : [])
                     Spacer(minLength: 0)
                     Button(action: openPanel) { icon("gearshape", "Settings") }
-                    Button(role: .destructive) { confirmDisconnect = true } label: {
-                        icon("power", "Disconnect").foregroundStyle(.red)
-                    }
-                    .confirmationDialog("Disconnect from this PC?", isPresented: $confirmDisconnect,
-                                        titleVisibility: .visible) {
-                        Button("Disconnect", role: .destructive) { if foreground { network.stop() } }
-                        Button("Cancel", role: .cancel) {}
-                    }
+                    disconnectButton
                 }
                 .frame(minWidth: landscape ? nil : length, minHeight: landscape ? length : nil)
             }
@@ -2524,9 +2555,13 @@ enum PhonePanelSection: String, CaseIterable {
                 }
                 if network.isRemoteControlSession && network.remoteInputFeatures & RemoteFeatureNegotiation.remoteFileFeature != 0 {
                     Button("Files") { showingFiles = true }
+                    TransferSpeedLabel(state: network.transferSnapshot)
                 }
                 NavigationLink("Settings") { SettingsView(networkManager: network) }
-                Button("Disconnect", role: .destructive) { command = .disconnect }
+                Button("Disconnect", role: .destructive) {
+                    stopCheck = network.transferStopCheck()
+                    command = .disconnect
+                }
             }
         }
     }
@@ -2569,6 +2604,7 @@ enum PhonePanelSection: String, CaseIterable {
                     Button("Cancel", role: .cancel) {}
                 } message: { action in
                     if action == .shutdown { Text(RemoteHostCommand.shutdownWarning) }
+                    if action == .disconnect, let message = stopCheck?.message { Text(message) }
                 }
         }
     }

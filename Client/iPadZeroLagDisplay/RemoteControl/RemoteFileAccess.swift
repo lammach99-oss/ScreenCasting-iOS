@@ -165,16 +165,67 @@ struct RemoteFileMediaPacing {
     private(set) var active = false
     private var lastChange: TimeInterval = 0
     private var severe = false
+    private var videoPressure = false
+    var growthUntil: TimeInterval {
+        guard extended, !videoPressure, let healthyAt, let sample = samples.last,
+              sample.rtt <= baseline + max(0.005, baseline / 4) else { return 0 }
+        return min(healthyAt + 3, sample.time + 2.5)
+    }
     private(set) var bytesPerSecond = 1_000_000.0
     private var tokens = 0.0
     private var lastWrite: TimeInterval?
     var reserved: Bool { lastWrite != nil }
     var baseline: TimeInterval { samples.map { $0.rtt }.min() ?? 0 }
 
-    mutating func begin(now: TimeInterval, extended: Bool) {
+    private var uploadStarted: TimeInterval?
+    private var uploadCap: Double?
+    private var resumeRate = 0.0
+    private var recentCredit = false
+    private var proven: (rate: Double, time: TimeInterval)?
+    var accelerated: Bool { uploadCap != nil }
+
+    // The opening credit measures the link before our own pacing dominates.
+    // Do not accelerate slow links, or keep probing a stalled upload.
+    mutating func observeUpload(_ delivery: RemoteFileFlight.Delivery?, now: TimeInterval) {
+        recentCredit = false
+        guard active, uploadStarted != nil, now < growthUntil, let delivery,
+              delivery.opening >= 8_000_000, now - delivery.time < 0.5 else { return }
+        recentCredit = true
+        if uploadCap == nil, now - lastChange < 0.6 {
+            let cap = min(40_000_000, max(bytesPerSecond, delivery.opening * 0.95))
+            uploadCap = cap
+            // The link may have slowed since the last batch, so this opening must confirm the saved rate.
+            if resumeRate > bytesPerSecond {
+                bytesPerSecond = min(resumeRate, cap)
+                lastChange = now
+            }
+        }
+        if accelerated, delivery.rate >= 2_000_000 {
+            proven = (min(bytesPerSecond, delivery.rate), delivery.time)
+        }
+    }
+
+    func needsUploadPing(now: TimeInterval) -> Bool {
+        guard let uploadCap else { return false }
+        return active && recentCredit && now < growthUntil && now - lastChange < 0.6 && bytesPerSecond < uploadCap
+    }
+
+    func acceptsUploadPong(sentAt: TimeInterval) -> Bool {
+        guard let uploadStarted else { return false }
+        return active && accelerated && sentAt >= uploadStarted
+    }
+
+    mutating func begin(now: TimeInterval, extended: Bool, upload: Bool = false) {
         active = true
         self.extended = extended
+        uploadStarted = extended && upload ? now : nil
+        uploadCap = nil
+        recentCredit = false
         bytesPerSecond = 1_000_000
+        resumeRate = 0
+        if uploadStarted != nil, let proven, now - proven.time < 60 {
+            resumeRate = min(10_000_000, proven.rate / 2)
+        }
         lastChange = now
         tokens = Double(extended ? RemoteFileProtocol.chunkLimit(true) : 2 * RemoteFileProtocol.maxChunkBytes)
         lastWrite = nil
@@ -184,6 +235,9 @@ struct RemoteFileMediaPacing {
     mutating func received(bytes count: Int) { if count > 0 { receivedVideo = true } }
 
     private mutating func backOff(now: TimeInterval) {
+        proven = nil
+        uploadStarted = nil
+        uploadCap = nil
         if active { bytesPerSecond = max(64_000, bytesPerSecond / 2) }
         lastChange = now
     }
@@ -192,6 +246,7 @@ struct RemoteFileMediaPacing {
         guard let lastFeedback, now - lastFeedback >= 3 else { return }
         self.lastFeedback = nil
         healthyAt = nil
+        proven = nil
         if active { begin(now: now, extended: extended) }
     }
 
@@ -207,6 +262,9 @@ struct RemoteFileMediaPacing {
     }
 
     private mutating func pause() {
+        uploadStarted = nil
+        uploadCap = nil
+        proven = nil
         healthyAt = nil
         lastWrite = nil
         tokens = min(tokens, Double(RemoteFileProtocol.chunkLimit(true)))
@@ -225,10 +283,11 @@ struct RemoteFileMediaPacing {
             pause()
             return
         }
+        videoPressure = queueAge > 50
         if queueAge > 50 {
             backOff(now: now)
-        } else if active, let healthyAt, now - healthyAt < 3, sample.time - lastChange >= 0.25 {
-            bytesPerSecond = min(40_000_000, bytesPerSecond * 2)
+        } else if active, let healthyAt, now - healthyAt < 3, sample.time - lastChange >= (accelerated ? 0.19 : 0.25) {
+            bytesPerSecond = min(uploadCap ?? 40_000_000, bytesPerSecond * 2)
             lastChange = sample.time
         }
         healthyAt = now
@@ -240,9 +299,12 @@ struct RemoteFileMediaPacing {
         return bytesPerSecond
     }
 
-    mutating func delay(bytes: Int, now: TimeInterval, rate: Double, extended: Bool) -> TimeInterval {
+    mutating func delay(bytes: Int, now: TimeInterval, rate: Double, extended: Bool,
+                        expanded: Bool = false) -> TimeInterval {
         let chunk = Double(RemoteFileProtocol.chunkLimit(extended))
-        let capacity = extended ? min(8 * chunk, max(chunk, rate * 0.016)) : 2 * chunk
+        // Extra peer credit must not turn a delayed timer into a burst ahead of input.
+        let burst = expanded || accelerated ? chunk : 8 * chunk
+        let capacity = extended ? min(burst, max(chunk, rate * 0.016)) : 2 * chunk
         if let lastWrite { tokens = min(capacity, tokens + max(0, now - lastWrite) * rate) }
         lastWrite = now
         let deficit = Double(bytes) - tokens
@@ -254,29 +316,93 @@ struct RemoteFileMediaPacing {
 
 // Count only validated peer consumption. Older receivers renew after sixteen slots.
 struct RemoteFileFlight {
+    struct Delivery {
+        let opening: Double
+        let rate: Double
+        let time: TimeInterval
+    }
+    private(set) var latest: Delivery?
+    private var opening = 0.0
+    private var openingGroups = 0
+    private var sawFastGroup = false
+    private var steady = false
     private var pending: [(bytes: Int, time: TimeInterval)] = []
     private var delivery = 100_000.0
     private var drained: TimeInterval?
+    private var group: (start: TimeInterval, bytes: Int, time: TimeInterval)?
+    private var provenAt: TimeInterval?
+    private(set) var slots = 16
+
+    mutating func restrict() {
+        slots = 16
+        provenAt = nil
+    }
+
+    mutating func nextFile(now: TimeInterval, healthy: Bool, firstInBatch: Bool = false) {
+        latest = nil
+        if firstInBatch { opening = 0; openingGroups = 0 }
+        // Only the estimate belongs to the grant. Credit and timestamps are per file.
+        pending.removeAll(keepingCapacity: true)
+        slots = 16
+        drained = nil
+        group = nil
+        guard healthy, let provenAt, now - provenAt < 3 else {
+            delivery = 100_000
+            self.provenAt = nil
+            return
+        }
+        if steady { delivery = 150_000 }
+    }
     // Leave room to probe a faster link without filling the queue on a slow one.
-    var ceiling: Double { drained == nil ? 40_000_000 : delivery * 1.15 }
+    var ceiling: Double { limit(accelerated: false) }
+    func limit(accelerated: Bool) -> Double {
+        drained == nil ? 40_000_000 : delivery * (accelerated ? 1.35 : 1.15)
+    }
 
     func available(rate: Double) -> Int {
-        guard pending.count < 16 else { return 0 }
+        guard pending.count < slots else { return 0 }
         let budget = Int(min(rate, delivery) * 0.25)
         let remaining = budget - pending.reduce(0) { $0 + $1.bytes }
         // After a rate cut, finish the renewal group even if earlier sends used the new budget.
         // A peer may skip the last renewal when one byte per unused slot would finish the file.
-        return max(RemoteFileProtocol.slots(true), min(RemoteFileProtocol.chunkLimit(true), remaining / (16 - pending.count)))
+        return max(RemoteFileProtocol.slots(true), min(RemoteFileProtocol.chunkLimit(true), remaining / (slots - pending.count)))
     }
 
     mutating func sent(bytes: Int, now: TimeInterval) { pending.append((bytes, now)) }
 
-    mutating func consume(count: Int, now: TimeInterval, baseline: TimeInterval) {
+    mutating func consume(count: Int, now: TimeInterval, baseline: TimeInterval, healthy: Bool = false) {
         guard count > 0, let first = pending.first else { return }
-        let bytes = pending.prefix(count).reduce(0) { $0 + $1.bytes }
-        let elapsed = max(0.000001, now - max(drained ?? first.time, first.time) - baseline)
+        var bytes = pending.prefix(count).reduce(0) { $0 + $1.bytes }
+        var start = max(drained ?? first.time, first.time)
+        // Renewals held up together arrive as one. Timed apart, the later ones look instant.
+        var arrived = now
+        if let group, now - group.time < 0.002 {
+            bytes += group.bytes
+            start = group.start
+            arrived = group.time
+        }
+        group = (start, bytes, arrived)
+        let elapsed = max(0.000001, now - start - baseline)
+        let sample = Double(bytes) / elapsed
+        // One of the first two renewals may have queued behind a video frame.
+        if openingGroups < 2 {
+            if healthy { opening = max(opening, sample) }
+            openingGroups += 1
+        }
         drained = now - baseline
-        delivery = max(64_000, min(delivery * 2, Double(bytes) / elapsed))
+        // Require a group delivered at the media cap before expanding. Once paced,
+        // samples include our own waits. Fall back on slow consumption or pressure.
+        let fast = healthy && sample >= (slots == 16 ? 40_000_000 : 2_000_000)
+        if fast {
+            slots = min(RemoteFileProtocol.slots(true), slots + 8)
+        } else {
+            restrict()
+        }
+        delivery = max(64_000, min(delivery * (fast ? 4 : 2), sample))
+        latest = Delivery(opening: opening, rate: delivery, time: now)
+        sawFastGroup = sawFastGroup || fast
+        steady = healthy && !sawFastGroup && opening >= 8_000_000 && delivery >= 1_100_000
+        provenAt = fast || steady ? now : nil
         pending.removeFirst(count)
     }
 }

@@ -337,6 +337,7 @@ private final class DecodeCompletionIdentity {
 }
 
 private final class VideoDecodeSubmission {
+    let session: VTDecompressionSession
     let ticket: DecodeTicket
     let lifetime: DecodeSubmissionLifetime
     let decodeStartedAt: TimeInterval
@@ -344,12 +345,14 @@ private final class VideoDecodeSubmission {
     let expectedHeight: Int
 
     init(
+        session: VTDecompressionSession,
         ticket: DecodeTicket,
         lifetime: DecodeSubmissionLifetime,
         decodeStartedAt: TimeInterval,
         expectedWidth: Int,
         expectedHeight: Int
     ) {
+        self.session = session
         self.ticket = ticket
         self.lifetime = lifetime
         self.decodeStartedAt = decodeStartedAt
@@ -361,6 +364,16 @@ private final class VideoDecodeSubmission {
 public enum VideoDecoderCodec: UInt8 {
     case hevc = 1
     case h264 = 2
+}
+
+struct DecoderRebuildBackoff {
+    private var delay: TimeInterval = 0
+    private(set) var retryAt: DispatchTime?
+
+    mutating func failed(at now: DispatchTime = .now()) {
+        retryAt = now + delay
+        delay = delay == 0 ? 0.25 : min(2, delay * 2)
+    }
 }
 
 /// Hardware-accelerated, freshness-first VideoToolbox decoder.
@@ -398,6 +411,7 @@ public final class DecoderManager {
     public var onRecoveryNeeded: (() -> Void)?
     var diagnosticSink: ((String) -> Void)?
 
+    private var rebuild = DecoderRebuildBackoff() // decoder queue only
     private var decompressionSession: VTDecompressionSession?
     private var formatDescription: CMVideoFormatDescription?
     private var vpsData: Data?
@@ -490,6 +504,7 @@ public final class DecoderManager {
         #endif
         mailboxStateLock.lock()
         mailbox.beginSession(generation: generation)
+        queue.async { [weak self] in self?.rebuild = DecoderRebuildBackoff() }
         localSessionGeneration = generation
         mailboxStateLock.unlock()
         onSessionBegan?(generation)
@@ -628,6 +643,13 @@ public final class DecoderManager {
             guard replaceH264DecompressionSession(sps: sps, pps: pps) else {
                 return false
             }
+            if activeCodec != .h264, rebuild.retryAt != nil {
+                // A deferred HEVC failure must not hold up the first AVC key frame.
+                rebuild = DecoderRebuildBackoff()
+                mailboxStateLock.lock()
+                mailbox.beginSession(generation: localSessionGeneration)
+                mailboxStateLock.unlock()
+            }
             activeCodec = .h264
             hasDecodedH264Idr = false
             vpsData = nil
@@ -741,17 +763,28 @@ public final class DecoderManager {
                 }
             }
         }
+        if accessUnit.isIDR, let retryAt = rebuild.retryAt, DispatchTime.now() < retryAt {
+            // Keep the sets, but never submit this stale picture. Holding the single
+            // ticket also stops Wi-Fi from requesting another IDR on every failure.
+            queue.asyncAfter(deadline: retryAt) { [weak self] in
+                self?.finish(ticket, lifetime: lifetime, succeeded: false, retryRecovery: true)
+            }
+            return
+        }
         if activeCodec == .hevc,
            let vps = vpsData, let sps = spsData, let pps = ppsData {
             let candidate = HevcParameterSetSignature(vps: vps, sps: sps, pps: pps)
             if candidate != activeParameterSetSignature {
                 let decoder = self
-                guard parameterSetSessionGate.replaceIfChanged(
+                guard accessUnit.isIDR,
+                      parameterSetSessionGate.replaceIfChanged(
                     vps: vps,
                     sps: sps,
                     pps: pps, factory: {
                     decoder.replaceDecompressionSession(vps: vps, sps: sps, pps: pps)
                 }) else {
+                    // A capture fence can retire this picture while its session is being created.
+                    if accessUnit.isIDR, mailbox.isCurrent(ticket) { rebuild.failed() }
                     finish(ticket, lifetime: lifetime, succeeded: false)
                     return
                 }
@@ -761,11 +794,14 @@ public final class DecoderManager {
             let candidate = H264ParameterSetSignature(sps: sps, pps: pps)
             if candidate != activeH264ParameterSetSignature {
                 let decoder = self
-                guard h264ParameterSetSessionGate.replaceIfChanged(
+                guard accessUnit.isIDR,
+                      h264ParameterSetSessionGate.replaceIfChanged(
                     sps: sps,
                     pps: pps, factory: {
                     decoder.replaceH264DecompressionSession(sps: sps, pps: pps)
                 }) else {
+                    // A capture fence can retire this picture while its session is being created.
+                    if accessUnit.isIDR, mailbox.isCurrent(ticket) { rebuild.failed() }
                     finish(ticket, lifetime: lifetime, succeeded: false)
                     return
                 }
@@ -853,6 +889,7 @@ public final class DecoderManager {
             return
         }
         let submission = VideoDecodeSubmission(
+            session: session,
             ticket: ticket,
             lifetime: lifetime,
             decodeStartedAt: decodeStartedAt,
@@ -878,12 +915,40 @@ public final class DecoderManager {
         if status != noErr {
             let failed = Unmanaged<VideoDecodeSubmission>
                 .fromOpaque(frameRefCon).takeRetainedValue()
-            finish(
-                failed.ticket,
-                lifetime: failed.lifetime,
-                succeeded: false,
-                decodeStartedAt: failed.decodeStartedAt)
+            failDecode(failed, status: status, onDecoderQueue: true)
         }
+    }
+
+    private func failDecode(_ submission: VideoDecodeSubmission, status: OSStatus, onDecoderQueue: Bool = false) {
+        // Temporary decoder unavailability and bad samples can retry on the same session.
+        if status == kVTInvalidSessionErr || status == kVTVideoDecoderMalfunctionErr {
+            // Keep the ticket in flight until retirement. A fence can reuse the VT
+            // session for a newer IDR before this callback reaches the decoder queue.
+            guard onDecoderQueue else {
+                queue.async { [weak self] in
+                    self?.failDecode(submission, status: status, onDecoderQueue: true)
+                }
+                return
+            }
+            if mailbox.isCurrent(submission.ticket) { retireFailedSession(submission.session) }
+        }
+        finish(submission.ticket, lifetime: submission.lifetime, succeeded: false,
+               decodeStartedAt: submission.decodeStartedAt)
+    }
+
+    private func retireFailedSession(_ session: VTDecompressionSession) {
+        guard decompressionSession === session else { return }
+        rebuild.failed()
+        decompressionSession = nil
+        formatDescription = nil
+        // Keep the parameter bytes for an IDR that omits unchanged sets.
+        if activeCodec == .h264 {
+            h264ParameterSetSessionGate.reset()
+            hasDecodedH264Idr = false
+        } else {
+            parameterSetSessionGate.reset()
+        }
+        VTDecompressionSessionInvalidate(session)
     }
 
     private func replaceDecompressionSession(
@@ -933,11 +998,7 @@ public final class DecoderManager {
                             let decoder = Unmanaged<DecoderManager>
                                 .fromOpaque(outputRefCon).takeUnretainedValue()
                             guard status == noErr, let imageBuffer else {
-                                decoder.finish(
-                                    submission.ticket,
-                                    lifetime: lifetime,
-                                    succeeded: false,
-                                    decodeStartedAt: submission.decodeStartedAt)
+                                decoder.failDecode(submission, status: status)
                                 return
                             }
                             let pixelBuffer = imageBuffer as CVPixelBuffer
@@ -1032,7 +1093,7 @@ public final class DecoderManager {
                 guard let outputRefCon else { submission.lifetime.finish(); return }
                 let decoder = Unmanaged<DecoderManager>.fromOpaque(outputRefCon).takeUnretainedValue()
                 guard status == noErr, let imageBuffer else {
-                    decoder.finish(submission.ticket, lifetime: submission.lifetime, succeeded: false, decodeStartedAt: submission.decodeStartedAt)
+                    decoder.failDecode(submission, status: status)
                     return
                 }
                 let pixelBuffer = imageBuffer as CVPixelBuffer
@@ -1093,9 +1154,15 @@ public final class DecoderManager {
         lifetime: DecodeSubmissionLifetime,
         succeeded: Bool,
         decodeStartedAt: TimeInterval? = nil,
-        imageBuffer: CVPixelBuffer? = nil
+        imageBuffer: CVPixelBuffer? = nil,
+        retryRecovery: Bool = false
     ) {
-        let completion = mailbox.complete(ticket, succeeded: succeeded)
+        // Only an IDR can be the first successful decode after retirement.
+        // Queue the reset before the mailbox can admit the next submission.
+        if succeeded, ticket.unit.isIDR, mailbox.isCurrent(ticket) {
+            queue.async { [weak self] in self?.rebuild = DecoderRebuildBackoff() }
+        }
+        let completion = mailbox.complete(ticket, succeeded: succeeded, retryRecovery: retryRecovery)
         if completion.disposition == .deliver, activeCodec == .h264, ticket.unit.isIDR {
             hasDecodedH264Idr = true
         }
@@ -1178,6 +1245,7 @@ public final class DecoderManager {
             self.vpsData = nil
             self.spsData = nil
             self.ppsData = nil
+            self.rebuild = DecoderRebuildBackoff()
             self.activeCodec = .hevc
             self.hasDecodedH264Idr = false
             self.parameterSetSessionGate.reset()

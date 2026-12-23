@@ -1928,6 +1928,34 @@ final class SecureDesktopRecoveryTests: XCTestCase {
         XCTAssertEqual(network.captureAvailabilityNotice, "Windows security prompt on PC")
     }
 
+    @MainActor func testFailedFirstPictureAfterResumeCanAskForAnother() async {
+        let network = NetworkManager()
+        network.realtimeAudioPlaybackForTesting = { _ in XCTFail("no audio") }
+        network.controlSendForAudioTesting = { _, done in done(nil) }
+        let peer = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS)
+        defer { network.stopForTesting() }
+        network.beginTransferWriterForTesting()
+        func receive(_ type: WireMessageType, _ payload: Data, flags: UInt16 = 0) {
+            network.receiveCaptureTargetWireForTesting(type: type, payload: payload, flags: flags,
+                generation: peer.generation, connection: peer.connection)
+        }
+        func requests() -> Int { network.networkQueueForTesting.sync { network.videoFeedbackCountForTesting } }
+        receive(.displayCapabilities, CaptureTargetIntegrationTests.modes, flags: 0x0040)
+        receive(.captureAvailability, CaptureAvailabilityCommand(state: 1, reason: 1, sequence: 1).encode())
+        await drain(network)
+        XCTAssertTrue(network.captureInputBlocked)
+        let paused = requests()
+        network.decoder.onRecoveryNeeded?(); await drain(network)
+        XCTAssertEqual(requests(), paused, "a paused capture has no picture to send")
+        receive(.captureAvailability, CaptureAvailabilityCommand(state: 0, reason: 0, sequence: 2).encode())
+        await drain(network)
+        XCTAssertTrue(network.captureInputBlocked)
+        let resumed = requests()
+        network.decoder.onRecoveryNeeded?(); await drain(network)
+        XCTAssertGreaterThan(requests(), resumed)
+        XCTAssertTrue(network.captureInputBlocked, "only a presented picture unlocks input")
+    }
+
     @MainActor func testQueuedTextIsDiscardedAcrossCompleteLocalPauseBeforeQueueAdmission() async {
         let network = NetworkManager(); var writes: [Data] = []
         network.realtimeAudioPlaybackForTesting = { _ in XCTFail("no audio") }

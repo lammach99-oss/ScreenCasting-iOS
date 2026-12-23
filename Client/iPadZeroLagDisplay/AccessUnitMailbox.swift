@@ -162,6 +162,9 @@ final class AccessUnitMailbox {
     private var activeChainGeneration: UInt64 = 0
     private var waitingForIDRStorage = true
     private var recoveryNotified = false
+    private var nextCastingRetry: TimeInterval = 0
+    // A loss after the most recently admitted casting IDR survives its callback.
+    private var gapAfterIDR = false
     private var inFlight: DecodeTicket?
     private var pending: AccessUnit?
     private var phonePending: [(unit: AccessUnit, queuedAt: TimeInterval)] = []
@@ -264,9 +267,13 @@ final class AccessUnitMailbox {
         } else if waitingForIDRStorage && !unit.isIDR &&
                     !canQueueDependentBehindIDRLocked() {
             releases.append((unit, .waitingForIDR))
-            requestRecovery = requestRecoveryLocked()
+            if !gapAfterIDR, inFlight?.unit.isIDR == true || pending?.isIDR == true {
+                gapAfterIDR = true
+                recoveryNotified = false
+            }
+            requestRecovery = requestRecoveryLocked(retry: true)
         } else if inFlight == nil {
-            if unit.isIDR { enterRecoveryLocked() }
+            if unit.isIDR { acceptCastingIDRLocked() }
             result = makeTicketLocked(unit)
             inFlight = result
         } else if let replaced = pending {
@@ -280,11 +287,11 @@ final class AccessUnitMailbox {
                 releases.append((unit, .waitingForIDR))
                 requestRecovery = requestRecoveryLocked() || requestRecovery
             } else {
-                if unit.isIDR { enterRecoveryLocked() }
+                if unit.isIDR { acceptCastingIDRLocked() }
                 pending = unit
             }
         } else {
-            if unit.isIDR { enterRecoveryLocked() }
+            if unit.isIDR { acceptCastingIDRLocked() }
             pending = unit
         }
         lock.unlock()
@@ -338,7 +345,7 @@ final class AccessUnitMailbox {
 
     /// Only successful decode of the current IDR exits recovery. The callback
     /// also atomically selects the next pending item.
-    func complete(_ ticket: DecodeTicket, succeeded: Bool) -> DecodeCompletion {
+    func complete(_ ticket: DecodeTicket, succeeded: Bool, retryRecovery: Bool = false) -> DecodeCompletion {
         var releases: [(AccessUnit, AccessUnitDropReason)] = []
         var requestRecovery = false
         var disposition: DecodeCompletionDisposition = .stale
@@ -356,7 +363,7 @@ final class AccessUnitMailbox {
             if ticket.unit.isIDR {
                 activeChainGeneration = ticket.chainGeneration
                 waitingForIDRStorage = phoneNeedsRoot
-                if !phoneNeedsRoot {
+                if !phoneNeedsRoot && !gapAfterIDR {
                     recoveryNotified = false
                     lastPhoneRequest = nil
                 }
@@ -368,6 +375,10 @@ final class AccessUnitMailbox {
             disposition = .failed
             releases.append((ticket.unit, .decodeFailed))
             enterRecoveryLocked()
+            if retryRecovery {
+                recoveryNotified = false
+                lastPhoneRequest = nil
+            }
             requestRecovery = requestRecoveryLocked(phone: ticket.unit.phoneCodec != nil)
             if let dependent = pending, !dependent.isIDR {
                 pending = nil
@@ -378,6 +389,8 @@ final class AccessUnitMailbox {
         let next = drainPendingLocked(
             releases: &releases,
             requestRecovery: &requestRecovery)
+        // The pending dependent preceded the gap. Drain it before closing admission.
+        if gapAfterIDR { enterRecoveryLocked() }
         lock.unlock()
 
         release(releases)
@@ -463,17 +476,25 @@ final class AccessUnitMailbox {
         waitingForIDRStorage = true
     }
 
-    private func canQueueDependentBehindIDRLocked() -> Bool {
-        inFlight?.unit.isIDR == true && pending == nil
+    private func acceptCastingIDRLocked() {
+        gapAfterIDR = false
+        enterRecoveryLocked()
     }
 
-    private func requestRecoveryLocked(phone: Bool = false) -> Bool {
+    private func canQueueDependentBehindIDRLocked() -> Bool {
+        !gapAfterIDR && inFlight?.unit.isIDR == true && pending == nil
+    }
+
+    private func requestRecoveryLocked(phone: Bool = false, retry: Bool = false) -> Bool {
         if phone {
             let now = clock()
             if let lastPhoneRequest, now - lastPhoneRequest < 0.300 { return false }
             lastPhoneRequest = now
-        } else if recoveryNotified {
-            return false
+        } else {
+            // A resume can discard the request, or an older IDR can close Wi-Fi recovery.
+            let now = clock()
+            if recoveryNotified && (!retry || now < nextCastingRetry) { return false }
+            nextCastingRetry = now + 0.300
         }
         recoveryNotified = true
         return true
@@ -485,6 +506,7 @@ final class AccessUnitMailbox {
     ) {
         lastPhoneRequest = nil
         phoneNeedsRoot = false
+        gapAfterIDR = false
         releases += phonePending.map { ($0.unit, reason) }
         phonePending.removeAll(keepingCapacity: true)
         if let ticket = inFlight {

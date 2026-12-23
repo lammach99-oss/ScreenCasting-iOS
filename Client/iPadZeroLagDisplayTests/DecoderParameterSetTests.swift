@@ -5,6 +5,38 @@ import CoreVideo
 
 final class DecoderParameterSetTests: XCTestCase {
     #if targetEnvironment(simulator)
+    func testChangedParametersOnDependentWaitForIDRWithoutRepeatedSets() throws {
+        var buffer: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 2, 2, kCVPixelFormatType_32BGRA, nil, &buffer), kCVReturnSuccess)
+        let pixel = try XCTUnwrap(buffer)
+        for avc in [false, true] {
+            let decoder = DecoderManager()
+            defer { decoder.invalidate() }
+            decoder.setMailboxClockForTesting(to: 100)
+            var installed: [UInt8] = []
+            var submitted: [UInt32] = []
+            decoder.replaceHEVCFormatForTesting = { _, _, pps in installed.append(pps.last ?? 0); return true }
+            decoder.replaceAVCFormatForTesting = { _, pps in installed.append(pps.last ?? 0); return true }
+            decoder.submitDecodeForTesting = { submitted.append($0); return pixel }
+            if avc { XCTAssertTrue(decoder.configureH264(sps: Data([0x67, 1]), pps: Data([0x68, 1]))) }
+            func receive(_ sequence: UInt32, _ sets: [UInt8], idr: Bool) {
+                let header: UInt8 = avc ? (idr ? 0x65 : 0x41) : (idr ? 0x26 : 0x02)
+                let bytes = sets + [0, 0, 1, header, 1, 0x80]
+                decoder.processInputData(Data(bytes), sequence: sequence, isIDR: idr, receivedAt: 100)
+                decoder.sessionQueueForTesting.sync {}
+            }
+            receive(1, avc ? [] : [0, 0, 1, 0x40, 1, 0, 0, 1, 0x42, 1, 0, 0, 1, 0x44, 1], idr: true)
+            receive(2, [0, 0, 1, avc ? 0x68 : 0x44, 2], idr: false)
+            receive(3, [], idr: false)
+            XCTAssertEqual(installed, [1])
+            XCTAssertEqual(submitted, [1])
+            receive(4, [], idr: true)
+            receive(5, [], idr: false)
+            XCTAssertEqual(installed, [1, 2])
+            XCTAssertEqual(submitted, [1, 4, 5])
+        }
+    }
+
     func testFailedHEVCReplacementRejectsAccessUnitAndRetriesOnIDR() throws {
         let decoder = DecoderManager()
         defer { decoder.invalidate() }
@@ -46,7 +78,43 @@ final class DecoderParameterSetTests: XCTestCase {
         XCTAssertEqual(submitted, [1, 4, 5])
         XCTAssertEqual(decoder.currentSessionGeneration, generation)
     }
+
+    func testRepeatedSessionCreationFailuresBackOff() {
+        for avc in [false, true] {
+            let decoder = DecoderManager()
+            defer { decoder.invalidate() }
+            decoder.setMailboxClockForTesting(to: 100)
+            var attempts = 0
+            decoder.replaceHEVCFormatForTesting = { _, _, _ in attempts += 1; return false }
+            decoder.replaceAVCFormatForTesting = { _, _ in attempts += 1; return attempts == 1 }
+            if avc { XCTAssertTrue(decoder.configureH264(sps: Data([0x67, 1]), pps: Data([0x68, 1]))) }
+            attempts = 1
+            let sets: [UInt8] = avc ? [0, 0, 1, 0x67, 2, 0, 0, 1, 0x68, 2]
+                : [0, 0, 1, 0x40, 1, 1, 0, 0, 1, 0x42, 1, 1, 0, 0, 1, 0x44, 1, 1]
+            for sequence in UInt32(1)...20 {
+                decoder.processInputData(Data(sets + [0, 0, 1, avc ? 0x65 : 0x26, 1, 0x80]),
+                                         sequence: sequence, isIDR: true, receivedAt: 100)
+                decoder.sessionQueueForTesting.sync {}
+            }
+            // One immediate retry, then waits hold the ticket. Leave room for a slow runner.
+            XCTAssertGreaterThanOrEqual(attempts, 3)
+            XCTAssertLessThan(attempts, 8)
+        }
+    }
     #endif
+
+    func testDeadSessionsBackOffUntilReset() {
+        var retry = DecoderRebuildBackoff()
+        let now = DispatchTime.now()
+        for milliseconds in [0, 250, 500, 1000, 2000, 2000] {
+            retry.failed(at: now)
+            XCTAssertEqual(retry.retryAt, now + .milliseconds(milliseconds))
+        }
+        retry = DecoderRebuildBackoff()
+        XCTAssertNil(retry.retryAt)
+        retry.failed(at: now)
+        XCTAssertEqual(retry.retryAt, now)
+    }
 
     func testIdenticalParameterSetsCreateOneDecoderSession() {
         let vps = Data([0x40, 0x01])

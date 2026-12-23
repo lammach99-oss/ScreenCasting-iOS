@@ -209,6 +209,7 @@ struct IPhoneTouch {
         check?.cancel()
         check = nil
         recovering = true
+        cancelTouch()
         awaitingKeyframe = true
         guard let output, !flushing else { return }
         // Even an output not yet promoted to visible can have an old image.
@@ -223,6 +224,7 @@ struct IPhoneTouch {
     }
 
     private func installOutput() {
+        cancelTouch()
         detachOutput()
         let next = makeOutput()
         output = next
@@ -308,6 +310,7 @@ struct IPhoneTouch {
     }
 
     func send(_ phase: IPhoneTouch.Phase, at point: CGPoint, video: CGSize) {
+        guard !recovering, visible === output?.layer else { return }
         if let event = touch.event(phase, at: point, in: picture.bounds, video: video) { onTouch?(event) }
     }
 
@@ -317,7 +320,8 @@ struct IPhoneTouch {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard finger == nil, picture.layer.animationKeys()?.isEmpty != false, let first = touches.first else { return }
+        guard !recovering, let visible, visible === output?.layer, finger == nil,
+              picture.layer.animationKeys()?.isEmpty != false, let first = touches.first else { return }
         finger = first
         send(.down, at: first.location(in: picture), video: videoSize)
     }

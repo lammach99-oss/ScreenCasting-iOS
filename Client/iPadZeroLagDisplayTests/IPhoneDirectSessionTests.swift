@@ -119,16 +119,73 @@ final class IPhoneDirectSessionTests: XCTestCase {
         display.setNeedsLayout()
         display.layoutIfNeeded()
         XCTAssertNil(first.layer.superlayer)
+        let center = CGPoint(x: display.bounds.midX, y: display.bounds.midY)
+        display.send(.down, at: center, video: display.bounds.size)
         XCTAssertTrue(display.show(try IPhoneTestVideo.unit(portrait: false), time: 9))
         XCTAssertEqual(outputs.count, 3)
+        XCTAssertNotNil(second.layer.superlayer)
+        XCTAssertTrue(session.hasPicture)
+        display.send(.down, at: center, video: display.bounds.size)
+        session.press(.home)
+        XCTAssertEqual(fake.buttons, [.home])
+        XCTAssertEqual(fake.touches.map { $0.phase }, [.down, .cancel])
         outputs.last?.rendered = true
         display.setNeedsLayout()
         display.layoutIfNeeded()
         XCTAssertTrue(session.hasPicture)
-        session.press(.home)
-        XCTAssertEqual(fake.buttons, [.home])
+        XCTAssertNil(second.layer.superlayer)
+        display.send(.down, at: center, video: display.bounds.size)
+        display.send(.up, at: center, video: display.bounds.size)
+        XCTAssertEqual(fake.touches.map { $0.phase }, [.down, .cancel, .down, .up])
         session.disconnect()
         fake.closeFinished?()
+    }
+
+    @MainActor func testRecoveryCancelsTouchUntilSameOrReplacementLayerConfirms() async throws {
+        let fake = FakeIPhoneConnection()
+        var output = TestVideoOutput()
+        let display = IPhoneDisplay(frame: .zero, makeOutput: { output })
+        let session = fake.makeSession(display: display)
+        await session.connect(try XCTUnwrap(IPhoneAddress.typed("host")), allowed: { true })
+        await fake.state(2)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        window.addSubview(display)
+        display.frame = window.bounds
+        display.layoutIfNeeded()
+        defer { display.removeFromSuperview(); session.disconnect(); fake.closeFinished?() }
+        let center = CGPoint(x: display.bounds.midX, y: display.bounds.midY)
+        let key = try IPhoneTestVideo.unit()
+        output.rendered = true
+        try output.replaceImage()
+        XCTAssertTrue(display.show(key, time: 1))
+        for replace in [false, true] {
+            fake.touches.removeAll()
+            display.send(.down, at: center, video: display.bounds.size)
+            // A failed resize can leave the original layer installed.
+            XCTAssertFalse(display.show(try IPhoneTestVideo.unit(portrait: false, keyframe: false), time: 2))
+            display.onFailure?()
+            display.onFailure?()
+            for phase in [IPhoneTouch.Phase.move, .up, .down] {
+                display.send(phase, at: center, video: display.bounds.size)
+            }
+            if replace {
+                output.isFailed = true
+                output = TestVideoOutput()
+            }
+            XCTAssertTrue(display.show(key, time: 3))
+            display.send(.down, at: center, video: display.bounds.size)
+            XCTAssertEqual(fake.touches.map { $0.phase }, [.down, .cancel])
+            session.press(.home)
+            session.press(.volumeUp)
+            try output.replaceImage()
+            output.rendered = true
+            display.setNeedsLayout()
+            display.layoutIfNeeded()
+            display.send(.down, at: center, video: display.bounds.size)
+            display.send(.up, at: center, video: display.bounds.size)
+            XCTAssertEqual(fake.touches.map { $0.phase }, [.down, .cancel, .down, .up])
+        }
+        XCTAssertEqual(fake.buttons, [.home, .volumeUp, .home, .volumeUp])
     }
 
     @MainActor func testEarlyIDRThenDecodeFailureAndFlushKeepPictureUntilRenderedRecovery() async throws {

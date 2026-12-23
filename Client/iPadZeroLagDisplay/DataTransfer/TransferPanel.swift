@@ -2,6 +2,27 @@ import UIKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct TransferSpeedLabel: View {
+    let state: DataTransferManager.Snapshot
+
+    var body: some View {
+        let uptime = ProcessInfo.processInfo.systemUptime
+        if let speed = state.speed, let text = speed.visible(now: uptime) {
+            let now = Date()
+            let expiry = now.addingTimeInterval(speed.expiresAt - uptime)
+            TimelineView(.explicit([now, expiry])) { context in
+                if context.date < expiry {
+                    Text(verbatim: text).font(.subheadline).monospacedDigit()
+                        .foregroundStyle(.secondary).lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityHidden(true)
+                }
+            }
+            .id(speed.progressAt)
+        }
+    }
+}
+
 struct TransferPanel: View {
     @ObservedObject var networkManager: NetworkManager
     @State private var presented = false
@@ -11,6 +32,7 @@ struct TransferPanel: View {
                 Image(systemName: "arrow.left.arrow.right").font(.title2).foregroundStyle(.cyan)
                 VStack(alignment: .leading, spacing: 5) {
                     Text("File Transfer").font(.headline).foregroundStyle(.white)
+                    TransferSpeedLabel(state: networkManager.transferSnapshot)
                     Text(networkManager.isConnected ? "Send to PC or open received files" : "Connect to your PC to send files")
                         .font(.subheadline).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.leading)
                 }

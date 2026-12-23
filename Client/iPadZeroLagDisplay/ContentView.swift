@@ -359,8 +359,8 @@ struct RemoteAddressField: View {
                                 Text("Connection unavailable.")
                                 Button("Retry") { PairSession.shared.retry(selected.ordinal) }
                                 if other.phase == .parked {
-                                    Button("Back to \(PairSession.shared.name(other.ordinal))") {
-                                        PairSession.shared.select(scene: scene)
+                                    PairSwitchButton(focus: focus, scene: scene) {
+                                        Text("Back to \(PairSession.shared.name(other.ordinal))")
                                     }
                                 }
                             }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)
@@ -368,7 +368,7 @@ struct RemoteAddressField: View {
                             && other.phase == .parked {
                             VStack {
                                 Text(PairPanelModel.reason(selected.lastError))
-                                Button { PairSession.shared.select(scene: scene) } label: {
+                                PairSwitchButton(focus: focus, scene: scene) {
                                     Text(PairPanelModel.switchLabel(PairSession.shared.name(other.ordinal))).frame(minHeight: 44)
                                 }
                             }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)
@@ -665,6 +665,7 @@ struct DashboardPCDisplay: Equatable {
 
     @MainActor private struct CastingDisplayFailureOverlay: View {
         @ObservedObject var networkManager: NetworkManager
+        @State private var stopCheck: NetworkManager.TransferStopCheck?
 
         var body: some View {
             if networkManager.connectionState == .streaming, !networkManager.isRemoteControlSession,
@@ -672,7 +673,16 @@ struct DashboardPCDisplay: Equatable {
                 VStack(spacing: 16) {
                     Text(message).font(.headline).multilineTextAlignment(.center)
                     HStack {
-                        Button("Disconnect") { networkManager.stop() }
+                        Button("Disconnect") {
+                            let check = networkManager.transferStopCheck()
+                            if check.message == nil { networkManager.stop() }
+                            else { stopCheck = check }
+                        }
+                        .confirmationDialog("Disconnect from your PC?", isPresented: Binding(
+                            get: { stopCheck != nil }, set: { if !$0 { stopCheck = nil } }),
+                            titleVisibility: .visible, presenting: stopCheck) { _ in
+                                Button("Disconnect", role: .destructive) { networkManager.stop() }
+                            } message: { check in Text(check.message ?? "") }
                         Button("Retry") { networkManager.retryInitialDisplayConfiguration() }
                     }
                     .buttonStyle(.bordered)

@@ -34,6 +34,7 @@ final class DataTransferManager {
         var name = ""
         var received: [URL] = []
         var retryCount = 0
+        var speed: TransferSpeed.Reading?
     }
     struct FailureDetail: Equatable {
         let reason: String
@@ -89,7 +90,6 @@ final class DataTransferManager {
         var lastProgress: TimeInterval = 0
         var waiting: TransferKind?
         var credit: FileWindow?
-        var flight = RemoteFileFlight()
         var sentEnds: [UInt64] = []
         var consumedChunks: UInt64 = 0
         var chunkInFlight = false
@@ -115,10 +115,16 @@ final class DataTransferManager {
     private var ownedTransfer: UUID?
     // The negotiated limits are fixed for this grant.
     private let extendedCredit: Bool
-    private var deliveryLimit = 40_000_000.0
-    var remoteDeliveryLimit: Double {
+    // One manager per grant. The admission lock also fences media backoff against IO.
+    private var flight = RemoteFileFlight()
+    private var growthUntil: TimeInterval = 0
+    var remoteDelivery: RemoteFileFlight.Delivery? {
         admission.lock(); defer { admission.unlock() }
-        return deliveryLimit
+        return flight.latest
+    }
+    func remoteDeliveryLimit(accelerated: Bool) -> (rate: Double, expanded: Bool) {
+        admission.lock(); defer { admission.unlock() }
+        return (flight.limit(accelerated: accelerated), flight.slots > 16)
     }
     private var uploadRate = 1_000_000.0
     private var baselineRTT: TimeInterval = 0
@@ -126,6 +132,15 @@ final class DataTransferManager {
         admission.lock(); defer { admission.unlock() }
         uploadRate = pacing.bytesPerSecond
         baselineRTT = pacing.baseline
+        growthUntil = pacing.growthUntil
+        if growthUntil == 0 { flight.restrict() }
+    }
+    func pauseRemoteUpload() {
+        guard extendedCredit else { return }
+        admission.lock()
+        growthUntil = 0
+        flight.restrict()
+        admission.unlock()
     }
     private var remotePeerUsesWideWindows = false
     private var downloadCredit: DownloadCredit?
@@ -344,10 +359,9 @@ final class DataTransferManager {
         active.consumedChunks += UInt64(consumed.count)
         if extendedCredit {
             admission.lock()
-            let baseline = baselineRTT
+            let now = ProcessInfo.processInfo.systemUptime
+            flight.consume(count: consumed.count, now: now, baseline: baselineRTT, healthy: now < growthUntil)
             admission.unlock()
-            active.flight.consume(count: consumed.count, now: ProcessInfo.processInfo.systemUptime, baseline: baseline)
-            admission.lock(); deliveryLimit = active.flight.ceiling; admission.unlock()
         }
         active.sentEnds.removeFirst(consumed.count)
         active.credit = window
@@ -801,8 +815,12 @@ final class DataTransferManager {
         guard remoteWindowSender == nil || (values.isRegularFile == true && values.isSymbolicLink != true) else { throw TransferProtocol.Failure.invalid }
         guard let size=values.fileSize,UInt64(size)==active.files[active.index].length else {throw TransferProtocol.Failure.invalid}
         active.initialDate=values.contentModificationDate;active.handle=try FileHandle(forReadingFrom:url);active.offset=0;active.chunk=0;active.hash=SHA256()
-        active.flight = RemoteFileFlight()
-        admission.lock(); deliveryLimit = active.flight.ceiling; admission.unlock()
+        if extendedCredit {
+            admission.lock()
+            let now = ProcessInfo.processInfo.systemUptime
+            flight.nextFile(now: now, healthy: now < growthUntil, firstInBatch: active.index == 0)
+            admission.unlock()
+        }
         active.credit = nil; active.sentEnds = []; active.consumedChunks = 0; active.chunkInFlight = false
         publish(.sending);pump(active)
     }
@@ -817,9 +835,9 @@ final class DataTransferManager {
                     size = min(UInt64(RemoteFileProtocol.chunkLimit(extendedCredit)), credit.limit - active.offset, length - active.offset)
                     if extendedCredit {
                         admission.lock()
-                        let rate = uploadRate
+                        if ProcessInfo.processInfo.systemUptime >= growthUntil { flight.restrict() }
+                        let available = flight.available(rate: uploadRate)
                         admission.unlock()
-                        let available = active.flight.available(rate: rate)
                         if available > 0 {
                             size = min(size, UInt64(available))
                         } else {
@@ -837,7 +855,11 @@ final class DataTransferManager {
                     active.offset += UInt64(bytes.count)
                     active.chunk += 1
                     active.sentEnds.append(active.offset)
-                    if extendedCredit { active.flight.sent(bytes: bytes.count, now: ProcessInfo.processInfo.systemUptime) }
+                    if extendedCredit {
+                        admission.lock()
+                        flight.sent(bytes: bytes.count, now: ProcessInfo.processInfo.systemUptime)
+                        admission.unlock()
+                    }
                 }
                 write(active, p) { [weak self, weak active] _ in
                     guard let self, let active else { return }

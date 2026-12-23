@@ -266,7 +266,11 @@ struct GamePresentationHandoff {
         return .overwroteLookAhead
     }
 
-    mutating func take(currentGeneration: UInt64) -> GamePresentationSelection {
+    func canRepeat(_ identity: RenderFrameIdentity, hasSubmission: Bool) -> Bool {
+        !hasSubmission && lastPresented == identity
+    }
+
+    mutating func take(currentGeneration: UInt64, hasSubmission: Bool = false) -> GamePresentationSelection {
         if let ready, ready.generation == currentGeneration {
             self.ready = lookAhead
             lookAhead = nil
@@ -275,7 +279,8 @@ struct GamePresentationHandoff {
         ready = nil
         lookAhead = nil
         guard let lastPresented,
-              lastPresented.generation == currentGeneration else {
+              lastPresented.generation == currentGeneration,
+              canRepeat(lastPresented, hasSubmission: hasSubmission) else {
             return .none
         }
         return .repeated(lastPresented)
@@ -671,6 +676,7 @@ public class Renderer: NSObject, MTKViewDelegate {
         gameReadyFrame = nil
         gameLookAheadFrame = nil
         gameLastPresentedFrame = nil
+        gameSubmissions.removeAll()
         focusedSequence = nil
         focusedFrame = nil
         notifyFirstPresentation = nil
@@ -795,6 +801,7 @@ public class Renderer: NSObject, MTKViewDelegate {
     private var gameReadyFrame: GameFrame?
     private var gameLookAheadFrame: GameFrame?
     private var gameLastPresentedFrame: GameFrame?
+    private var gameSubmissions: [(frame: GameFrame, command: MTLCommandBuffer)] = []
     private var freshness = RenderFreshnessTracker()
     private var cadenceCounters = RenderCadenceCounters()
     private var cadenceWindowStartedAt = CACurrentMediaTime()
@@ -830,6 +837,7 @@ public class Renderer: NSObject, MTKViewDelegate {
             focusedFrame = nil
             focusedSequence = nil
             gameLastPresentedFrame = nil
+            gameSubmissions.removeAll()
         }
         lock.unlock()
     }
@@ -906,6 +914,7 @@ public class Renderer: NSObject, MTKViewDelegate {
         gameReadyFrame = nil
         gameLookAheadFrame = nil
         gameLastPresentedFrame = nil
+        gameSubmissions.removeAll()
         focusedSequence = nil
         focusedFrame = nil
         secureFrame = nil
@@ -956,6 +965,7 @@ public class Renderer: NSObject, MTKViewDelegate {
         focusedFrame = nil
         focusedSequence = nil
         gameLastPresentedFrame = nil
+        gameSubmissions.removeAll()
         freshness.fenceCaptureContinuation()
         officeHandoff.reset(); officeReadyFrame = nil; officeLookAheadFrame = nil
         gameHandoff.reset(); gameReadyFrame = nil; gameLookAheadFrame = nil
@@ -976,6 +986,7 @@ public class Renderer: NSObject, MTKViewDelegate {
         gameReadyFrame = nil
         gameLookAheadFrame = nil
         gameLastPresentedFrame = nil
+        gameSubmissions.removeAll()
         var transferredGeneration: UInt64?
         if mode == .game,
            let frame = officeLookAheadFrame ?? officeReadyFrame,
@@ -1131,7 +1142,13 @@ public class Renderer: NSObject, MTKViewDelegate {
         let drawSelection: (GameFrame, DrawKind)?
         if presentationCadenceMode == .game,
            let generation = freshness.sessionGeneration {
-            switch gameHandoff.take(currentGeneration: generation) {
+            // Poll without waiting in case a terminal command lost its callback.
+            while let submission = gameSubmissions.first {
+                let status = submission.command.status
+                guard status == .completed || status == .error else { break }
+                finishGameSubmissionLocked(submission.command, succeeded: status == .completed)
+            }
+            switch gameHandoff.take(currentGeneration: generation, hasSubmission: !gameSubmissions.isEmpty) {
             case .fresh(let identity):
                 guard let frame = gameReadyFrame,
                       frame.identity == identity else {
@@ -1361,6 +1378,11 @@ public class Renderer: NSObject, MTKViewDelegate {
                 self.diagnosticSink?(secure.diagnostic(success ? .gpuCompleted : .gpuFailed))
             }
             guard RenderCommandCompletionPolicy.succeeded(completedBuffer.status) else {
+                if drawKind == .gameFresh {
+                    self.lock.lock()
+                    self.finishGameSubmissionLocked(completedBuffer, succeeded: false)
+                    self.lock.unlock()
+                }
                 self.abandon(identity, reportFrameDrop: reportsFrameDrop)
                 return
             }
@@ -1376,12 +1398,8 @@ public class Renderer: NSObject, MTKViewDelegate {
                 #if targetEnvironment(simulator)
                 if isCurrent, self.adaptiveAwaitingPresentation == identity.sequence { self.adaptiveAwaitingPresentation = nil }
                 #endif
-                if isCurrent, drawKind == .gameFresh,
-                   let generation = self.freshness.sessionGeneration {
-                    self.gameHandoff.markPresented(
-                        identity,
-                        currentGeneration: generation)
-                    self.gameLastPresentedFrame = selectedFrame
+                if drawKind == .gameFresh {
+                    self.finishGameSubmissionLocked(completedBuffer, succeeded: isCurrent)
                 }
             }
             if isCurrent, self.freshness.presentedSequence == identity.sequence {
@@ -1437,7 +1455,9 @@ public class Renderer: NSObject, MTKViewDelegate {
         } else {
             switch secureAdmission?(identity.generation, identity.sequence) ?? .ordinary {
             case .ordinary, .protectedVideo:
-                canCommit = !focusRetired && presentationSurfaceActive && freshness.isCurrent(identity)
+                canCommit = !focusRetired && presentationSurfaceActive && freshness.isCurrent(identity) &&
+                    (drawKind != .gameRepeated ||
+                        gameHandoff.canRepeat(identity, hasSubmission: !gameSubmissions.isEmpty))
             case .blocked, .barrier: canCommit = false
             }
         }
@@ -1450,6 +1470,9 @@ public class Renderer: NSObject, MTKViewDelegate {
             return
         }
 
+        if drawKind == .gameFresh {
+            gameSubmissions.append((selectedFrame, commandBuffer))
+        }
         commandBuffer.present(drawable)
         commandBuffer.commit()
         lock.unlock()
@@ -1458,6 +1481,19 @@ public class Renderer: NSObject, MTKViewDelegate {
         if drawKind != .gameRepeated {
             onDrawableCommitted?(identity.sequence, identity.generation)
         }
+    }
+
+    private func finishGameSubmissionLocked(_ command: MTLCommandBuffer, succeeded: Bool) {
+        guard let index = gameSubmissions.firstIndex(where: { $0.command === command }) else { return }
+        let frame = gameSubmissions[index].frame
+        guard succeeded, freshness.isCurrent(frame.identity) else {
+            gameSubmissions.remove(at: index)
+            return
+        }
+        // Earlier commands on this queue cannot supersede a completed newer frame.
+        gameSubmissions.removeFirst(index + 1)
+        gameHandoff.markPresented(frame.identity, currentGeneration: frame.identity.generation)
+        gameLastPresentedFrame = frame
     }
 
     private func recordCadence(
