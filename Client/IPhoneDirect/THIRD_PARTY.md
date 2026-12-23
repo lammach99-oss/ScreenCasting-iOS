@@ -1,6 +1,6 @@
 # IPhoneDirect third-party crates
 
-Both iOS targets resolve to the same 127 third-party runtime crates. The table
+Both iOS targets resolve to the same 128 third-party runtime crates. The table
 uses the license expressions in Cargo metadata for the checked-in lockfile.
 It excludes the library itself, build-only dependencies and procedural macros.
 This inventory describes the dependency graph before linker dead-code removal.
@@ -9,6 +9,9 @@ This inventory describes the dependency graph before linker dead-code removal.
 
 - `memchr` offers the Unlicense outside the requested list. MIT is an alternative.
 - `adler2` offers 0BSD. MIT and Apache-2.0 are alternatives.
+- `webpki-roots` 1.0.9 (CDLA-Permissive-2.0) comes from the idevice HTTP
+  feature. The TSS client uses only the separately supplied Apple Root CA
+  in `certs/AppleRootCA.cer`.
 - `ring` requires both Apache-2.0 and ISC.
 - Cargo metadata also includes `zlib-rs` 0.6.8 (Zlib) through feature unification.
   Neither target's normal dependency tree includes it.
@@ -20,8 +23,11 @@ at commit `49e95846aede47a819177fcd51fcfbf92f1087a1`. Run `bash prepare.sh`
 to populate the ignored local path and apply `patches/idevice.patch`.
 The patch removes sensitive diagnostics, verifies the peer during setup and
 verification, wipes secret buffers, authenticates TLS Finished and fixes
-buffered TLS writes. Existing records without both peer pins require fresh
-pair-setup with the modified library. IPhoneDirect never initiates pairing.
+buffered TLS writes. It also separates device personalization from signing
+and limits TSS to a single authenticated HTTPS request to gs.apple.com,
+with no redirects and a bounded response. Existing records without both peer
+pins require fresh pair-setup with the modified library. IPhoneDirect never
+initiates pairing.
 
 ## Reproduction
 
@@ -162,6 +168,7 @@ cargo tree --offline --locked --target "$target" -e normal,no-proc-macro -p ipho
 | `untrusted` | 0.9.0 | ISC |
 | `uuid` | 1.28.0 | Apache-2.0 OR MIT |
 | `web-time` | 1.1.0 | MIT OR Apache-2.0 |
+| `webpki-roots` | 1.0.9 | CDLA-Permissive-2.0 |
 | `x25519-dalek` | 3.0.0 | BSD-3-Clause |
 | `zerocopy` | 0.8.63 | BSD-2-Clause OR Apache-2.0 OR MIT |
 | `zeroize` | 1.9.1 | Apache-2.0 OR MIT |

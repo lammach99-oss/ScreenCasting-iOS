@@ -8,20 +8,33 @@ import XCTest
 @MainActor private final class FakeIPhoneConnection: IPhoneConnection {
     var callbacks: IPhoneCallbacks?
     var ports: [UInt16] = []
+    var hosts: [String] = []
+    var mounts: [UInt16] = []
+    var mountHost: String?
     var closeFinished: (@MainActor () -> Void)?
     var buttons: [IPhoneButton] = []
     var touches: [IPhoneTouch.Event] = []
     var keyframeRequested: (() -> Void)?
 
+    var events: [String] = []
     var requests = 0
     var deadlines: [@MainActor () -> Void] = []
 
     func makeSession(load: @escaping @MainActor () async throws -> Data? = { Data([0]) },
-                     display: IPhoneDisplay? = nil) -> IPhoneDirectSession {
-        IPhoneDirectSession(loadKey: load, display: display, schedule: { [weak self] delay, fire in
+                     display: IPhoneDisplay? = nil,
+                     loadImage: @escaping IPhoneDirectSession.LoadImage = {
+                         IPhoneImage(image: Data([1]), trustCache: Data([2]), buildManifest: Data([3]))
+                     }) -> IPhoneDirectSession {
+        IPhoneDirectSession(loadKey: load, display: display, loadImage: loadImage, mount: { [self] host, port, _, _, sink in
+            mounts.append(port)
+            mountHost = host
+            callbacks = sink
+            return self
+        }, schedule: { [weak self] delay, fire in
             XCTAssertEqual(delay, 2)
             self?.deadlines.append(fire)
-        }) { [self] _, port, _, callbacks in
+        }, record: { [weak self] in self?.events.append(String(describing: $0)) }) { [self] host, port, _, callbacks in
+            hosts.append(host)
             ports.append(port)
             self.callbacks = callbacks
             return self
@@ -517,6 +530,261 @@ final class IPhoneDirectSessionTests: XCTestCase {
         XCTAssertEqual(session.message, IPhoneFailure.unreachable.message)
     }
 
+    @MainActor func testPreparationRequiresTapAndReopensOnlyAnsweringPortOnceAfterClose() async throws {
+        let fake = FakeIPhoneConnection()
+        let session = fake.makeSession()
+        await session.prepareAndConnect(allowed: { true })
+        XCTAssertFalse(session.needsImage)
+        await session.connect(try XCTUnwrap(IPhoneAddress.typed("host")), allowed: { true })
+        await fake.state(3, error: 3)
+        fake.closeFinished?()
+        await fake.state(3, error: 5)
+        fake.closeFinished?()
+        XCTAssertTrue(session.needsImage)
+        XCTAssertTrue(fake.mounts.isEmpty)
+        await session.prepareAndConnect(allowed: { true })
+        await session.prepareAndConnect(allowed: { true })
+        XCTAssertEqual(fake.mounts, [49153])
+        XCTAssertEqual(fake.mountHost, "host")
+        await fake.state(0)
+        XCTAssertEqual(session.phase, .preparing)
+        await fake.state(4)
+        XCTAssertEqual(session.phase, .preparing)
+        let mount = try XCTUnwrap(fake.callbacks)
+        await fake.state(3)
+        XCTAssertEqual(session.phase, .betweenAttempts)
+        XCTAssertEqual(fake.ports, [49152, 49153])
+        fake.closeFinished?()
+        mount.state(3, error: 0)
+        await fake.drainCallbacks()
+        XCTAssertEqual(session.phase, .connecting)
+        XCTAssertEqual(fake.hosts, ["host", "host", "host"])
+        XCTAssertEqual(fake.ports, [49152, 49153, 49153])
+        await fake.state(3, error: 5)
+        fake.closeFinished?()
+        XCTAssertEqual(session.phase, .idle)
+        XCTAssertEqual(session.message, IPhoneFailure.developerImage.message)
+        XCTAssertTrue(session.needsImage)
+        XCTAssertEqual(fake.mounts.count, 1)
+        XCTAssertEqual(fake.ports.count, 3)
+    }
+
+    @MainActor private func offerPreparation(_ session: IPhoneDirectSession, _ fake: FakeIPhoneConnection) async throws {
+        await session.connect(try XCTUnwrap(IPhoneAddress.typed("host")), allowed: { true })
+        await fake.state(3, error: 5)
+        fake.closeFinished?()
+        XCTAssertTrue(session.needsImage)
+    }
+
+    @MainActor func testCancelBetweenAttemptsStopsBothMountHandoffAndPortFallback() async throws {
+        for mounted in [true, false] {
+            let fake = FakeIPhoneConnection()
+            let session = fake.makeSession()
+            if mounted {
+                try await offerPreparation(session, fake)
+                await session.prepareAndConnect(allowed: { true })
+                await fake.state(3)
+            } else {
+                await session.connect(try XCTUnwrap(IPhoneAddress.typed("host")), allowed: { true })
+                await fake.state(3, error: 3)
+            }
+            XCTAssertEqual(session.phase.announcement, "Connecting to iPhone…")
+            XCTAssertTrue(session.phase.canCancel)
+            session.disconnect()
+            XCTAssertEqual(session.phase, .closing)
+            XCTAssertFalse(session.phase.canCancel)
+            fake.closeFinished?()
+            XCTAssertEqual(session.phase, .idle)
+            XCTAssertEqual(fake.ports, [49152])
+        }
+    }
+
+    @MainActor func testCancelPreparingIgnoresCloseSuccessAndLateMountCallbacks() async throws {
+        let fake = FakeIPhoneConnection()
+        let session = fake.makeSession()
+        try await offerPreparation(session, fake)
+        await session.prepareAndConnect(allowed: { true })
+        let old = try XCTUnwrap(fake.callbacks)
+        session.disconnect()
+        await fake.state(3)
+        fake.closeFinished?()
+        XCTAssertEqual(session.phase, .idle)
+        XCTAssertNil(session.message)
+        XCTAssertFalse(session.needsImage)
+        XCTAssertEqual(fake.ports.count, 1)
+        await session.connect(try XCTUnwrap(IPhoneAddress.typed("other")), allowed: { true })
+        old.state(4, error: 0)
+        old.state(3, error: 0)
+        await fake.drainCallbacks()
+        XCTAssertEqual(session.phase, .connecting)
+        XCTAssertEqual(fake.hosts, ["host", "other"])
+        session.disconnect()
+        fake.closeFinished?()
+    }
+
+    @MainActor func testBackgroundOrLostPCAdmissionDuringMountClosePreventsOpen() async throws {
+        for background in [true, false] {
+            let fake = FakeIPhoneConnection()
+            let session = fake.makeSession()
+            try await offerPreparation(session, fake)
+            var available = true
+            await session.prepareAndConnect(allowed: { available })
+            await fake.state(3)
+            if background { session.disconnect() } else { available = false }
+            fake.closeFinished?()
+            XCTAssertEqual(session.phase, .idle)
+            XCTAssertEqual(fake.ports.count, 1)
+            XCTAssertNil(session.message)
+        }
+    }
+
+    @MainActor func testCancelledImageReadCannotMountOverAnotherConnection() async throws {
+        let fake = FakeIPhoneConnection()
+        let reading = expectation(description: "Image read started")
+        var resume: CheckedContinuation<IPhoneImage, Never>?
+        let session = fake.makeSession(loadImage: {
+            await withCheckedContinuation { resume = $0; reading.fulfill() }
+        })
+        try await offerPreparation(session, fake)
+        let prepare = Task { await session.prepareAndConnect(allowed: { true }) }
+        await fulfillment(of: [reading], timeout: 2)
+        guard let suspended = resume else { prepare.cancel(); return }
+        XCTAssertEqual(session.phase, .preparing)
+        session.disconnect()
+        await session.connect(try XCTUnwrap(IPhoneAddress.typed("other")), allowed: { true })
+        suspended.resume(returning: IPhoneImage(image: Data(), trustCache: Data(), buildManifest: Data()))
+        await prepare.value
+        XCTAssertTrue(fake.mounts.isEmpty)
+        XCTAssertEqual(session.phase, .connecting)
+        session.disconnect()
+        fake.closeFinished?()
+    }
+
+    @MainActor func testRepeatedImageFailureRequiresAnotherTap() async throws {
+        let fake = FakeIPhoneConnection()
+        let session = fake.makeSession()
+        try await offerPreparation(session, fake)
+        await session.prepareAndConnect(allowed: { false })
+        XCTAssertTrue(fake.mounts.isEmpty)
+        await session.prepareAndConnect(allowed: { true })
+        await fake.state(3, error: 5)
+        fake.closeFinished?()
+        XCTAssertEqual(session.phase, .idle)
+        XCTAssertTrue(session.needsImage)
+        XCTAssertEqual(fake.mounts.count, 1)
+        XCTAssertEqual(fake.ports.count, 1)
+    }
+
+    @MainActor func testFailedImageReadDoesNotStartMount() async throws {
+        let fake = FakeIPhoneConnection()
+        let session = fake.makeSession(loadImage: { throw IPhoneImageStore.Failure.invalid })
+        try await offerPreparation(session, fake)
+        await session.prepareAndConnect(allowed: { true })
+        XCTAssertEqual(session.phase, .idle)
+        XCTAssertEqual(session.message, IPhoneFailure.imageFiles.message)
+        XCTAssertTrue(fake.mounts.isEmpty)
+    }
+
+    @MainActor func testMountErrorsNeverTryAnotherPort() async throws {
+        let messages: [Int32: String] = [
+            3: "The iPhone didn’t respond. Check the address and your Wi-Fi or Tailscale connection.",
+            6: "The iPhone is locked. Unlock it and reconnect.",
+            9: IPhoneFailure.lost.message,
+            10: IPhoneFailure.internalError.message,
+            11: "These aren’t the developer image files this app accepts. Copy them from your PC again.",
+            12: "Apple’s signing server didn’t accept the request. Check the iPad’s internet connection and try again.",
+            13: "Developer Mode is off. Turn it on in Settings > Privacy & Security on the iPhone."
+        ]
+        for (code, message) in messages {
+            let fake = FakeIPhoneConnection()
+            let session = fake.makeSession()
+            try await offerPreparation(session, fake)
+            await session.prepareAndConnect(allowed: { true })
+            await fake.state(4)
+            await fake.state(3, error: code)
+            fake.closeFinished?()
+            XCTAssertEqual(session.phase, .idle)
+            XCTAssertEqual(session.needsImage, code != 11)
+            XCTAssertEqual(session.message, message)
+            XCTAssertEqual(fake.mounts, [49152])
+            XCTAssertEqual(fake.ports, [49152])
+        }
+    }
+
+    @MainActor func testPreparationRetryRequiresTapAndKeepsAnsweringPort() async throws {
+        let fake = FakeIPhoneConnection()
+        let session = fake.makeSession()
+        await session.connect(try XCTUnwrap(IPhoneAddress.typed("host")), allowed: { true })
+        await fake.state(3, error: 3)
+        fake.closeFinished?()
+        await fake.state(3, error: 5)
+        fake.closeFinished?()
+        for code: Int32 in [3, 6, 9, 10, 12, 13] {
+            let count = fake.mounts.count
+            await session.prepareAndConnect(allowed: { true })
+            await fake.state(3, error: code)
+            fake.closeFinished?()
+            XCTAssertEqual(fake.mounts, Array(repeating: 49153, count: count + 1))
+            XCTAssertEqual(fake.ports, [49152, 49153])
+            XCTAssertTrue(session.needsImage)
+            XCTAssertEqual(session.message, IPhoneFailure(rawValue: code)?.message)
+        }
+        await session.connect(try XCTUnwrap(IPhoneAddress.typed("other:50000")), allowed: { true })
+        XCTAssertFalse(session.needsImage)
+        await fake.state(3, error: 6)
+        fake.closeFinished?()
+        XCTAssertFalse(session.needsImage)
+    }
+
+    @MainActor func testRejectedOrCancelledPreparationCannotRetry() async throws {
+        for code: Int32 in [2, 4, 11, 12] {
+            let fake = FakeIPhoneConnection()
+            let session = fake.makeSession()
+            try await offerPreparation(session, fake)
+            await session.prepareAndConnect(allowed: { true })
+            await fake.state(3, error: code)
+            if code == 12 { session.disconnect() } // Cancel during close.
+            fake.closeFinished?()
+            XCTAssertFalse(session.needsImage)
+            await session.prepareAndConnect(allowed: { true })
+            XCTAssertEqual(fake.mounts.count, 1)
+        }
+    }
+
+    @MainActor func testConnectionEventsOnlyReportPhaseChangesAndKnownErrors() async throws {
+        let fake = FakeIPhoneConnection()
+        let session = fake.makeSession()
+        try await offerPreparation(session, fake)
+        await session.prepareAndConnect(allowed: { true })
+        await fake.state(0)
+        await fake.state(4)
+        await fake.state(3)
+        fake.closeFinished?()
+        await fake.state(0)
+        await fake.state(1)
+        await fake.state(1)
+        await fake.state(2)
+        session.disconnect()
+        await fake.state(3)
+        fake.closeFinished?()
+        XCTAssertEqual(fake.events, [
+            "iphone_direct state=connecting error=0",
+            "iphone_direct state=ended error=5",
+            "iphone_direct state=preparing error=0",
+            "iphone_direct state=ended error=0",
+            "iphone_direct state=connecting error=0",
+            "iphone_direct state=starting error=0",
+            "iphone_direct state=streaming error=0",
+            "iphone_direct state=ended error=0"
+        ])
+        for code: Int32 in 1...14 {
+            await session.connect(try XCTUnwrap(IPhoneAddress.typed("host:50000")), allowed: { true })
+            await fake.state(3, error: code)
+            fake.closeFinished?()
+            XCTAssertEqual(fake.events.last, "iphone_direct state=ended error=\(code == 14 ? 10 : code)")
+        }
+    }
+
     @MainActor func testDismissalDuringClosePreventsRetry() async throws {
         let fake = FakeIPhoneConnection()
         let session = fake.makeSession()
@@ -561,23 +829,44 @@ final class IPhoneDirectSessionTests: XCTestCase {
         let fake = FakeIPhoneConnection()
         let session = fake.makeSession()
         let address = try XCTUnwrap(IPhoneAddress.bonjour(host: "phone.local.", port: 49152))
-        for code: Int32 in 0...11 {
+        for code: Int32 in 0...14 {
             await session.connect(address, allowed: { true })
             await fake.state(3, error: code)
             fake.closeFinished?()
-            let expected = code == 11 ? IPhoneFailure.internalError : IPhoneFailure(rawValue: code)
+            let expected = code == 14 ? IPhoneFailure.internalError : IPhoneFailure(rawValue: code)
             XCTAssertEqual(session.message, expected?.message)
             XCTAssertEqual(session.phase, .idle)
         }
     }
 
+    func testImageSetupOnlyOffersActionForImageFailureAndSettledFiles() {
+        XCTAssertNil(IPhoneImageStatus.saved.action(needed: false))
+        XCTAssertNil(IPhoneImageStatus.missing.action(needed: false))
+        XCTAssertEqual(IPhoneImageStatus.missing.action(needed: true), .add)
+        XCTAssertEqual(IPhoneImageStatus.saved.action(needed: true), .prepare)
+        for status in [IPhoneImageStatus.checking, .adding, .removing] {
+            XCTAssertNil(status.action(needed: true))
+        }
+        XCTAssertEqual(IPhoneDirectSession.Phase.preparing.announcement, "Preparing iPhone…")
+    }
+
+    @MainActor func testEditingAddressClearsPreparationOffer() async throws {
+        let fake = FakeIPhoneConnection()
+        let session = fake.makeSession()
+        try await offerPreparation(session, fake)
+        session.clearMessage()
+        XCTAssertFalse(session.needsImage)
+        await session.prepareAndConnect(allowed: { true })
+        XCTAssertTrue(fake.mounts.isEmpty)
+    }
+
     func testEveryErrorHasGuidance() {
         XCTAssertNil(IPhoneFailure(rawValue: 0))
-        for code: Int32 in 1...10 {
+        for code: Int32 in 1...13 {
             XCTAssertFalse(IPhoneFailure(rawValue: code)?.message.isEmpty ?? true)
         }
         XCTAssertTrue(IPhoneFailure(rawValue: 4)?.message.contains("another Apple device") == true)
-        XCTAssertTrue(IPhoneFailure(rawValue: 5)?.message.contains(
-            "Connect the iPhone to your PC once and prepare it there.") == true)
+        XCTAssertEqual(IPhoneFailure(rawValue: 5)?.message,
+                       "This iPhone needs Apple’s developer image. Prepare it to continue.")
     }
 }

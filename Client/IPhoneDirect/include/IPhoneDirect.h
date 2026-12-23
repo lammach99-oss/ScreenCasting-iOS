@@ -16,7 +16,8 @@ typedef enum {
     IPD_STATE_CONNECTING = 0,
     IPD_STATE_STARTING_VIDEO = 1,
     IPD_STATE_STREAMING = 2,   // first complete keyframe delivered and both HID channels ready
-    IPD_STATE_ENDED = 3        // terminal, exactly once, always the last callback
+    IPD_STATE_ENDED = 3,       // terminal, exactly once, always the last callback
+    IPD_STATE_PREPARING = 4    // ipd_mount only: signing, sending and mounting the developer image
 } IPDState;
 
 typedef enum {
@@ -30,7 +31,10 @@ typedef enum {
     IPD_ERR_MEDIA_IN_USE = 7,   // CoreDevice 9022: camera or microphone in use
     IPD_ERR_VIDEO = 8,          // no keyframe, or the stream stalled
     IPD_ERR_LOST = 9,           // the connection dropped
-    IPD_ERR_INTERNAL = 10
+    IPD_ERR_INTERNAL = 10,
+    IPD_ERR_IMAGE_FILES = 11,   // the image files are not the pinned ones
+    IPD_ERR_SIGNING = 12,       // Apple's signing server unreachable, untrusted or refused
+    IPD_ERR_DEVELOPER_MODE = 13 // Developer Mode is off on the iPhone
 } IPDError;
 
 typedef enum { IPD_TOUCH_DOWN = 0, IPD_TOUCH_MOVE = 1, IPD_TOUCH_UP = 2, IPD_TOUCH_CANCEL = 3 } IPDTouch;
@@ -59,6 +63,13 @@ typedef struct {
 
 int32_t ipd_check_key(const uint8_t *pairing_key, size_t pairing_key_length);  // IPD_OK, IPD_ERR_ARGUMENT or IPD_ERR_PAIRING_FILE. Offline, no logging, does not keep the bytes.
 
+// Tells whether a _remotepairing._tcp announcement comes from the iPhone this key was paired with.
+// identifier and auth_tag are the raw TXT values. 1 match, 0 no match or malformed announcement,
+// -1 the key is invalid or has no alt_irk. Offline, keeps nothing.
+int32_t ipd_key_matches(const uint8_t *pairing_key, size_t pairing_key_length,
+                        const uint8_t *identifier, size_t identifier_length,
+                        const uint8_t *auth_tag, size_t auth_tag_length);
+
 // Copies the host, key and callbacks, including the context pointer. The caller
 // owns the original key bytes. Pairing records must pin peer_identifier (string)
 // and peer_public_key (32 bytes). Missing or malformed pins end with IPD_ERR_PAIRING_FILE.
@@ -67,6 +78,29 @@ int32_t ipd_check_key(const uint8_t *pairing_key, size_t pairing_key_length);  /
 IPDSession *ipd_open(const char *host_utf8, uint16_t port,
                      const uint8_t *pairing_key, size_t pairing_key_length,
                      const IPDCallbacks *callbacks);
+
+// Apple's personalized developer image: Image.dmg, Image.dmg.trustcache and BuildManifest.plist.
+typedef struct {
+    const uint8_t *image;
+    size_t image_length;
+    const uint8_t *trust_cache;
+    size_t trust_cache_length;
+    const uint8_t *build_manifest;
+    size_t build_manifest_length;
+} IPDImage;
+
+// Compares the three files with the SHA-256 values built into the library.
+// IPD_OK, IPD_ERR_ARGUMENT or IPD_ERR_IMAGE_FILES. Offline, does not keep the bytes.
+int32_t ipd_check_image(const IPDImage *image);
+
+// Mounts the developer image on the iPhone, then ends. Same rules as ipd_open; also copies
+// the three files. States: CONNECTING, PREPARING, ENDED. on_frame is required but never called.
+// ENDED with IPD_OK before ipd_close is called means the image is mounted, now or already before.
+// Checks the pins before connecting. Contacts gs.apple.com over HTTPS only when the iPhone has no
+// stored signature for this image. ipd_close cancels. Input and keyframe calls are ignored.
+IPDSession *ipd_mount(const char *host_utf8, uint16_t port,
+                      const uint8_t *pairing_key, size_t pairing_key_length,
+                      const IPDImage *image, const IPDCallbacks *callbacks);
 
 // Touch and button calls are non-blocking and ignored before STREAMING. x and y
 // span 0...65535 across the upright screen. The 256-event queue coalesces or

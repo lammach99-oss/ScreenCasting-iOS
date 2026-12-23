@@ -1163,3 +1163,296 @@ index afa8fe1..557a96d 100644
 -        debug!("Decoded {res:#?}");
          Ok(res)
      }
+diff --git a/idevice/src/lib.rs b/idevice/src/lib.rs
+--- a/idevice/src/lib.rs
++++ b/idevice/src/lib.rs
+@@ -54,5 +54,7 @@
+ pub use xpc::RemoteXpcClient;
+
+-use plist_macro::{plist, pretty_print_dictionary, pretty_print_plist};
++use plist_macro::plist;
++#[cfg(feature = "usbmuxd")]
++use plist_macro::pretty_print_dictionary;
+ use provider::{IdeviceProvider, RsdProvider};
+ #[cfg(feature = "rustls")]
+@@ -363,6 +365,4 @@
+     async fn send_plist(&mut self, message: plist::Value) -> Result<(), IdeviceError> {
+         if let Some(socket) = &mut self.socket {
+-            debug!("Sending plist: {}", pretty_print_plist(&message));
+-
+             let buf = Vec::new();
+             let mut writer = BufWriter::new(buf);
+@@ -390,6 +390,4 @@
+     async fn send_bplist(&mut self, message: plist::Value) -> Result<(), IdeviceError> {
+         if let Some(socket) = &mut self.socket {
+-            debug!("Sending plist: {}", pretty_print_plist(&message));
+-
+             let buf = Vec::new();
+             let mut writer = BufWriter::new(buf);
+@@ -575,5 +573,4 @@
+         let res = self.read_plist_value().await?;
+         let res: plist::Dictionary = plist::from_value(&res)?;
+-        debug!("Received plist: {}", pretty_print_dictionary(&res));
+
+         if let Some(e) = res.get("Error") {
+diff --git a/idevice/src/services/mobile_image_mounter.rs b/idevice/src/services/mobile_image_mounter.rs
+--- a/idevice/src/services/mobile_image_mounter.rs
++++ b/idevice/src/services/mobile_image_mounter.rs
+@@ -8,5 +8,5 @@
+ //! Handles the complete workflow from uploading images to mounting them with proper signatures.
+
+-use tracing::{debug, warn};
++use tracing::debug;
+
+ #[cfg(feature = "rsd")]
+@@ -538,7 +538,5 @@
+         {
+             Ok(manifest) => manifest,
+-            Err(e) => {
+-                debug!("Device didn't contain a manifest: {e:?}, fetching from TSS");
+-
++            Err(_) => {
+                 // On failure, the socket closes. Open a new one.
+                 self.idevice = Self::connect(provider).await?.idevice;
+@@ -648,7 +646,5 @@
+         {
+             Ok(manifest) => manifest,
+-            Err(e) => {
+-                debug!("Device didn't contain a manifest: {e:?}, fetching from TSS");
+-
++            Err(_) => {
+                 // On failure, the socket closes. Open a new one.
+                 self.idevice = Self::connect_rsd(provider, handshake).await?.idevice;
+@@ -689,4 +685,19 @@
+         unique_chip_id: u64,
+     ) -> Result<Vec<u8>, IdeviceError> {
++        let request = self.personalization_request(build_manifest, unique_chip_id).await?;
++        let res = request.send().await?;
++        let dict = res.as_dictionary().ok_or_else(|| {
++            IdeviceError::UnexpectedResponse("TSS response is not a dictionary".into())
++        })?;
++        crate::tss::extract_img4_ticket(dict)
++    }
++
++    /// Finish all device I/O before starting the separate TSS deadline.
++    #[cfg(feature = "tss")]
++    pub async fn personalization_request(
++        &mut self,
++        build_manifest: &plist::Dictionary,
++        unique_chip_id: u64,
++    ) -> Result<TSSRequest, IdeviceError> {
+         let mut request = TSSRequest::new();
+
+@@ -759,16 +770,5 @@
+         request.populate_from_manifest(build_identity, &parameters, Some(ddi_rules))?;
+
+-        let res = request.send().await?;
+-        let res = match res {
+-            plist::Value::Dictionary(r) => r,
+-            _ => {
+-                warn!("Apple returned a non-dictionary plist");
+-                return Err(IdeviceError::UnexpectedResponse(
+-                    "TSS response is not a dictionary".into(),
+-                ));
+-            }
+-        };
+-
+-        crate::tss::extract_img4_ticket(&res)
++        Ok(request)
+     }
+ }
+diff --git a/idevice/src/tss.rs b/idevice/src/tss.rs
+--- a/idevice/src/tss.rs
++++ b/idevice/src/tss.rs
+@@ -14,6 +14,6 @@
+ /// TSS client version string sent in requests
+ const TSS_CLIENT_VERSION_STRING: &str = "libauthinstall-1033.0.2";
+-/// Apple's TSS endpoint URL
+-const TSS_CONTROLLER_ACTION_URL: &str = "http://gs.apple.com/TSS/controller?action=2";
++mod https;
++pub use tokio_rustls;
+
+ /// Represents a TSS request to Apple's signing server
+@@ -70,42 +70,8 @@
+     /// ```
+     pub async fn send(&self) -> Result<plist::Value, IdeviceError> {
+-        debug!(
+-            "Sending TSS request: {}",
+-            crate::pretty_print_dictionary(&self.inner)
+-        );
+-        // The TSS controller is plain HTTP, so no TLS/crypto provider is needed.
+-        let res = crate::http::HttpRequest::post(TSS_CONTROLLER_ACTION_URL)
+-            .header("Cache-Control", "no-cache")
+-            .header("Content-type", "text/xml; charset=\"utf-8\"")
+-            .header("User-Agent", "InetURL/1.0")
+-            .body(plist_to_xml_bytes(&self.inner))
+-            .send()
+-            .await?
+-            .text();
+-
+-        debug!("Apple responded with {res}");
+-        let trimmed = res.trim_start_matches("STATUS=0&");
+-        let trimmed = trimmed.trim_start_matches("MESSAGE=");
+-        if !trimmed.starts_with("SUCCESS") {
+-            // On failure Apple returns `STATUS=<n>&MESSAGE=<text>` (no
+-            // REQUEST_STRING); surface it so the caller sees why it was rejected.
+-            let detail = res
+-                .split("&REQUEST_STRING=")
+-                .next()
+-                .unwrap_or(res.as_str())
+-                .trim();
+-            warn!("TSS responded with non-success value: {detail}");
+-            return Err(IdeviceError::UnexpectedResponse(format!(
+-                "TSS server responded with non-success status ({detail})"
+-            )));
+-        }
+-        let res = res.split("REQUEST_STRING=").collect::<Vec<&str>>();
+-        if res.len() < 2 {
+-            warn!("Response didn't contain a request string");
+-            return Err(IdeviceError::UnexpectedResponse(
+-                "TSS response missing REQUEST_STRING".into(),
+-            ));
+-        }
+-        Ok(plist::from_bytes(res[1].as_bytes())?)
++        let stream = tokio::net::TcpStream::connect((https::HOST, 443)).await?;
++        https::exchange(stream, https::APPLE_ROOT, &plist_to_xml_bytes(&self.inner))
++            .await
++            .map_err(Into::into)
+     }
+
+diff --git a/idevice/src/tss/https.rs b/idevice/src/tss/https.rs
+new file mode 100644
+--- /dev/null
++++ b/idevice/src/tss/https.rs
+@@ -0,0 +1,131 @@
++//! One POST to https://gs.apple.com/TSS/controller?action=2. No redirects or retries.
++use super::tokio_rustls::{TlsConnector, rustls::{self, pki_types::CertificateDer}};
++use std::io::{self, ErrorKind};
++use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
++
++pub(super) const HOST: &str = "gs.apple.com";
++pub(super) const APPLE_ROOT: &[u8] = include_bytes!("../../../../../certs/AppleRootCA.cer");
++const LIMIT: u64 = 1024 * 1024;
++
++fn invalid() -> io::Error {
++    io::Error::from(ErrorKind::InvalidData)
++}
++
++pub(super) async fn exchange(
++    stream: impl AsyncRead + AsyncWrite + Unpin,
++    root: &[u8],
++    body: &[u8],
++) -> io::Result<plist::Value> {
++    let mut roots = rustls::RootCertStore::empty();
++    roots.add(CertificateDer::from(root)).map_err(|_| invalid())?;
++    let config = rustls::ClientConfig::builder_with_provider(
++        rustls::crypto::ring::default_provider().into(),
++    )
++    .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
++    .map_err(|_| invalid())?
++    .with_root_certificates(roots)
++    .with_no_client_auth();
++    let host = HOST.try_into().map_err(|_| invalid())?;
++    let mut tls = TlsConnector::from(std::sync::Arc::new(config)).connect(host, stream).await?;
++
++    let header = format!(
++        "POST /TSS/controller?action=2 HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\
++         Cache-Control: no-cache\r\nContent-Type: text/xml; charset=\"utf-8\"\r\n\
++         User-Agent: InetURL/1.0\r\nContent-Length: {}\r\n\r\n", body.len()
++    );
++    tls.write_all(header.as_bytes()).await?;
++    tls.write_all(body).await?;
++    tls.flush().await?;
++
++    // Bound all decrypted input, including headers, chunk framing and trailers.
++    let mut reader = BufReader::new(tls.take(LIMIT + 1));
++    let bytes = response(&mut reader).await?;
++    if reader.get_ref().limit() == 0 {
++        return Err(invalid());
++    }
++    let xml = bytes.strip_prefix(b"STATUS=0&MESSAGE=SUCCESS&REQUEST_STRING=").ok_or_else(invalid)?;
++    // The plist reader stops after the first complete value and can otherwise
++    // accept a truncated XML envelope.
++    if !xml.trim_ascii_end().ends_with(b"</plist>") {
++        return Err(invalid());
++    }
++    plist::Value::from_reader_xml(xml).map_err(|_| invalid())
++}
++
++async fn line(input: &mut (impl AsyncBufRead + Unpin)) -> io::Result<String> {
++    let mut field = String::new();
++    input.read_line(&mut field).await?;
++    if !field.ends_with("\r\n") {
++        return Err(invalid());
++    }
++    field.truncate(field.len() - 2);
++    Ok(field)
++}
++
++async fn response(input: &mut (impl AsyncBufRead + Unpin)) -> io::Result<Vec<u8>> {
++    let status = line(input).await?;
++    let mut parts = status.split(' ');
++    if !matches!(parts.next(), Some("HTTP/1.1" | "HTTP/1.0")) || parts.next() != Some("200") {
++        return Err(invalid());
++    }
++    let mut length = None;
++    let mut chunked = false;
++    loop {
++        let header = line(input).await?;
++        if header.is_empty() {
++            break;
++        }
++        let (name, value) = header.split_once(':').ok_or_else(invalid)?;
++        if name.is_empty() || name.bytes().any(|b| b <= b' ' || b >= 127) {
++            return Err(invalid());
++        }
++        if name.eq_ignore_ascii_case("content-length") {
++            if chunked || length.is_some() || !value.trim().bytes().all(|b| b.is_ascii_digit()) {
++                return Err(invalid());
++            }
++            length = Some(value.trim().parse::<usize>().map_err(|_| invalid())?);
++        } else if name.eq_ignore_ascii_case("transfer-encoding") {
++            if chunked || length.is_some() || !value.trim().eq_ignore_ascii_case("chunked") {
++                return Err(invalid());
++            }
++            chunked = true;
++        }
++    }
++
++    let mut body = Vec::new();
++    if chunked {
++        loop {
++            let size = line(input).await?;
++            let digits = size.split(';').next().unwrap_or("");
++            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
++                return Err(invalid());
++            }
++            let n = usize::from_str_radix(digits, 16).map_err(|_| invalid())?;
++            if n == 0 {
++                if !line(input).await?.is_empty() {
++                    return Err(invalid());
++                }
++                break;
++            }
++            append(input, &mut body, n).await?;
++            if !line(input).await?.is_empty() {
++                return Err(invalid());
++            }
++        }
++    } else if let Some(n) = length {
++        append(input, &mut body, n).await?;
++    } else {
++        input.read_to_end(&mut body).await?;
++    }
++    Ok(body)
++}
++
++async fn append(input: &mut (impl AsyncRead + Unpin), body: &mut Vec<u8>, n: usize) -> io::Result<()> {
++    let offset = body.len();
++    if n > LIMIT as usize - offset {
++        return Err(invalid());
++    }
++    body.resize(offset + n, 0);
++    input.read_exact(&mut body[offset..]).await?;
++    Ok(())
++}

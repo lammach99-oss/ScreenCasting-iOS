@@ -38,22 +38,81 @@ struct IPhoneAddress: Equatable {
 // NetService resolves the advertised SRV port without opening a probe connection.
 // Both delegates run on the main run loop where the browser and services start.
 @MainActor final class IPhoneDiscovery: NSObject, ObservableObject, NetServiceBrowserDelegate, NetServiceDelegate {
-    struct Result: Identifiable {
-        let id: ObjectIdentifier
+    struct Result: Identifiable, Equatable {
+        enum ID: Hashable {
+            case paired
+            case endpoint(String, Int)
+        }
+
+        let id: ID
         let title: String
         let address: IPhoneAddress
     }
 
-    @Published private(set) var results: [Result] = []
+    private struct Service {
+        let source: NetService
+        var address: IPhoneAddress?
+        var match: Int32?
+    }
+
+    typealias Match = (Data, Data, Data) -> Int32
+    private let search: (NetServiceBrowser) -> Void
+    private let resolve: (NetService) -> Void
+    private let match: Match
+    private let schedule: IPhoneDirectSession.Schedule
+    private let record: IPhoneJournal.Record
+    @Published private(set) var results: [Result] = [] {
+        didSet {
+            let matched = results.first?.id == .paired
+            guard matched != (oldValue.first?.id == .paired) else { return }
+            record(matched ? "iphone_nearby matched=1" : "iphone_nearby matched=0")
+        }
+    }
     @Published private(set) var unavailable = false
     private var browser: NetServiceBrowser?
-    private var services: [NetService] = []
+    private var key: Data?
+    // Keep announcement order so a late resolution cannot promote an older name.
+    private var services: [Service] = []
+    private let limit = 16
+    private var waiting: [NetService] = []
     private var nextNumber = 1
-    private var timeout: Task<Void, Never>?
+    private var grace: UUID?
 
-    func retry() {
-        stop()
-        start()
+    init(search: @escaping (NetServiceBrowser) -> Void = {
+        $0.searchForServices(ofType: "_remotepairing._tcp.", inDomain: "local.")
+    }, resolve: @escaping (NetService) -> Void = {
+        $0.resolve(withTimeout: 8)
+        $0.startMonitoring()
+    }, match: @escaping Match = IPhoneDiscovery.nativeMatch,
+         schedule: @escaping IPhoneDirectSession.Schedule = { delay, fire in
+             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { fire() }
+         }, record: @escaping IPhoneJournal.Record = IPhoneJournal.record) {
+        self.record = record
+        self.search = search
+        self.resolve = resolve
+        self.match = match
+        self.schedule = schedule
+        super.init()
+    }
+
+    nonisolated static func nativeMatch(_ key: Data, _ identifier: Data, _ tag: Data) -> Int32 {
+        key.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            identifier.withUnsafeBytes { (id: UnsafeRawBufferPointer) in
+                tag.withUnsafeBytes { (auth: UnsafeRawBufferPointer) in
+                    ipd_key_matches(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count,
+                                    id.bindMemory(to: UInt8.self).baseAddress, id.count,
+                                    auth.bindMemory(to: UInt8.self).baseAddress, auth.count)
+                }
+            }
+        }
+    }
+
+    private func matchTXT(_ txt: Data?) -> Int32 {
+        guard let key else { return 0 }
+        let fields = txt.map { NetService.dictionary(fromTXTRecord: $0) } ?? [:]
+        let identifier = fields.first { $0.key.lowercased() == "identifier" }?.value ?? Data()
+        let tag = fields.first { $0.key.lowercased() == "authtag" }?.value ?? Data()
+        return match(key, identifier, tag)
     }
 
     nonisolated static func readableName(_ raw: String) -> String? {
@@ -66,72 +125,98 @@ struct IPhoneAddress: Equatable {
         return name
     }
 
-    func start() {
-        guard browser == nil else { return }
-        unavailable = false
+    func start(key: Data?) {
+        stop()
+        guard let key else { return }
+        self.key = key
         let browser = NetServiceBrowser()
         self.browser = browser
-        timeout = Task { [weak self, weak browser] in
-            do { try await Task.sleep(for: .seconds(8)) } catch { return }
-            guard let self, let browser, self.browser === browser, self.results.isEmpty else { return }
-            self.unavailable = true
-        }
         browser.delegate = self
-        browser.searchForServices(ofType: "_remotepairing._tcp.", inDomain: "local.")
+        search(browser)
     }
 
     func stop() {
-        timeout?.cancel()
-        timeout = nil
+        key = nil
+        grace = nil
         browser?.delegate = nil
         browser?.stop()
         browser = nil
-        for service in services {
-            service.delegate = nil
-            service.stop()
-        }
+        for service in services { stopService(service.source) }
         services.removeAll()
+        waiting.removeAll()
         results.removeAll()
+        unavailable = false
         nextNumber = 1
+    }
+
+    private func stopService(_ source: NetService) {
+        source.delegate = nil
+        source.stopMonitoring()
+        source.stop()
     }
 
     nonisolated func netServiceBrowser(_ browser: NetServiceBrowser, didNotSearch errorDict: [String: NSNumber]) {
         MainActor.assumeIsolated {
             guard self.browser === browser else { return }
+            stop()
             unavailable = true
+        }
+    }
+
+    private func sameName(_ a: NetService, _ b: NetService) -> Bool {
+        a.name == b.name && a.domain == b.domain && a.type == b.type
+    }
+
+    private func replacementIndex() -> Int? {
+        if let other = services.firstIndex(where: { $0.address != nil && $0.match == 0 }) {
+            return other
+        }
+        let matches = services.indices.filter { services[$0].address != nil && services[$0].match == 1 }
+        return matches.count > 1 ? matches.first : nil
+    }
+
+    private func startWaiting() {
+        while !waiting.isEmpty {
+            if services.count == limit {
+                guard let index = replacementIndex() else { return }
+                stopService(services.remove(at: index).source)
+            }
+            let service = waiting.removeFirst()
+            services.append(Service(source: service))
+            service.delegate = self
+            resolve(service)
         }
     }
 
     nonisolated func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
         MainActor.assumeIsolated {
-            guard self.browser === browser, services.count - results.count < 16,
-                  !services.contains(service) else { return }
-            services.append(service)
-            service.delegate = self
-            service.resolve(withTimeout: 8)
+            guard self.browser === browser,
+                  !services.contains(where: { sameName($0.source, service) }),
+                  !waiting.contains(where: { sameName($0, service) }) else { return }
+            if waiting.count == limit { waiting.removeFirst() }
+            waiting.append(service)
+            startWaiting()
         }
     }
 
     nonisolated func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
         MainActor.assumeIsolated {
-            guard self.browser === browser, let index = services.firstIndex(where: {
-                $0.name == service.name && $0.domain == service.domain && $0.type == service.type
-            }) else { return }
+            guard self.browser === browser else { return }
+            waiting.removeAll { sameName($0, service) }
+            guard let index = services.firstIndex(where: { sameName($0.source, service) }) else { return }
             let removed = services.remove(at: index)
-            removed.delegate = nil
-            removed.stop()
-            results.removeAll { $0.id == ObjectIdentifier(removed) }
-            if services.isEmpty { unavailable = true }
+            stopService(removed.source)
+            startWaiting()
+            refresh(removedMatch: removed.match == 1 && removed.address != nil)
         }
     }
 
     private func resolutionFailed(_ sender: NetService) {
-        guard let index = services.firstIndex(where: { $0 === sender }),
-              !results.contains(where: { $0.id == ObjectIdentifier(sender) }) else { return }
+        guard let index = services.firstIndex(where: { $0.source === sender }),
+              services[index].address == nil else { return }
         services.remove(at: index)
-        sender.delegate = nil
-        sender.stop()
-        if services.isEmpty { unavailable = true }
+        stopService(sender)
+        startWaiting()
     }
 
     nonisolated func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
@@ -140,16 +225,77 @@ struct IPhoneAddress: Equatable {
 
     nonisolated func netServiceDidResolveAddress(_ sender: NetService) {
         MainActor.assumeIsolated {
-            let id = ObjectIdentifier(sender)
-            guard services.contains(where: { $0 === sender }), !results.contains(where: { $0.id == id }) else { return }
-            guard let host = sender.hostName, let address = IPhoneAddress.bonjour(host: host, port: sender.port) else {
-                resolutionFailed(sender)
-                return
-            }
-            unavailable = false
-            let title = Self.readableName(sender.name) ?? "Apple device \(nextNumber)"
-            nextNumber += 1
-            results.append(Result(id: id, title: title, address: address))
+            resolved(sender, host: sender.hostName, port: sender.port, txt: sender.txtRecordData())
         }
+    }
+
+    func resolved(_ sender: NetService, host: String?, port: Int, txt: Data?) {
+        // A removed instance can still complete after its replacement was found.
+        guard let index = services.firstIndex(where: { $0.source === sender }) else { return }
+        guard let host, let address = IPhoneAddress.bonjour(host: host, port: port) else {
+            resolutionFailed(sender)
+            return
+        }
+        var service = services[index]
+        // A monitoring callback can precede the first address. Preserve it
+        // if the resolver has no TXT, but re-check new data on re-resolution.
+        if let txt { service.match = matchTXT(txt) }
+        else if service.match == nil || (service.address != nil && service.address != address) {
+            service.match = matchTXT(nil)
+        }
+        service.address = address
+        services[index] = service
+        startWaiting()
+        refresh()
+    }
+
+    @objc(netService:didUpdateTXTRecordData:)
+    nonisolated func netService(_ sender: NetService, didUpdateTXTRecord data: Data) {
+        MainActor.assumeIsolated {
+            guard let index = services.firstIndex(where: { $0.source === sender }) else { return }
+            let value = matchTXT(data)
+            services[index].match = value
+            startWaiting()
+            refresh()
+        }
+    }
+
+    private func refresh(removedMatch: Bool = false) {
+        if let latest = services.last(where: { $0.match == 1 && $0.address != nil }),
+           let address = latest.address {
+            grace = nil
+            let row = Result(id: .paired, title: "Your iPhone", address: address)
+            if results != [row] { results = [row] }
+            return
+        }
+
+        // Only a disappearing name gets grace. A revoked TXT match hides immediately.
+        if removedMatch {
+            let ticket = UUID()
+            grace = ticket
+            schedule(10) { [weak self] in
+                guard let self, self.grace == ticket else { return }
+                self.grace = nil
+                self.refresh()
+            }
+        }
+        guard grace == nil else { return }
+
+        // A validated older key may lack alt_irk. Reuse the endpoint's title
+        // even when several instances resolve to it.
+        var rows: [Result] = []
+        for service in services where service.match == -1 {
+            guard let address = service.address, let port = address.ports.first else { continue }
+            let id = Result.ID.endpoint(address.host.lowercased(), Int(port))
+            if rows.contains(where: { $0.id == id }) { continue }
+            if let existing = results.first(where: { $0.id == id }) {
+                rows.append(existing)
+            } else {
+                let title = Self.readableName(service.source.name) ?? "Apple device \(nextNumber)"
+                nextNumber += 1
+                rows.append(Result(id: id, title: title, address: address))
+            }
+        }
+        if results != rows { results = rows }
     }
 }

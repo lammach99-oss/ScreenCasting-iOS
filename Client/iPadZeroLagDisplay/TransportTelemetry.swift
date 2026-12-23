@@ -488,6 +488,7 @@ final class ConnectionJournal {
         case failure(StaticString, StaticString)
         case networkError(NWError)
         case appState(StaticString)
+        case iPhoneDirect(StaticString)
         case udpLane(RemoteUdpLane.JournalState, RemoteUdpLane.Reason)
         case phoneReceive(PhoneReceive)
 
@@ -553,6 +554,7 @@ final class ConnectionJournal {
             case .udpLane(let state, let reason): return "udp_lane state=\(state.rawValue) reason=\(reason.rawValue)"
             case .phoneReceive(let receipt): return "remote_rx event=\(receipt.name) \(receipt.details)"
             case .appState(let state): return "app_state state=\(state)"
+            case .iPhoneDirect(let line): return "\(line)"
             }
         }
     }

@@ -69,6 +69,7 @@
 		D1EC00000000000000000000 /* IPhoneDirectAddress.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1EC00000000000000000001 /* IPhoneDirectAddress.swift */; };
 		D1EC00000000000000000100 /* IPhoneDirectDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1EC00000000000000000101 /* IPhoneDirectDisplay.swift */; };
 		D1EC00000000000000000200 /* IPhoneDirectKey.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1EC00000000000000000201 /* IPhoneDirectKey.swift */; };
+		D1EC00000000000000000800 /* IPhoneImageStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1EC00000000000000000801 /* IPhoneImageStore.swift */; };
 		D1EC00000000000000000300 /* IPhoneDirectSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1EC00000000000000000301 /* IPhoneDirectSession.swift */; };
 		D1EC00000000000000000400 /* IPhoneDirectTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1EC00000000000000000401 /* IPhoneDirectTransport.swift */; };
 		D1EC00000000000000000500 /* IPhoneDirectVideo.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1EC00000000000000000501 /* IPhoneDirectVideo.swift */; };
@@ -131,6 +132,7 @@
 		AD17400000000000000000A0 /* IdleAutoLockTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD17400000000000000000A1 /* IdleAutoLockTests.swift */; };
 		D1EC01000000000000000000 /* IPhoneDirectAddressTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1EC01000000000000000001 /* IPhoneDirectAddressTests.swift */; };
 		D1EC01000000000000000100 /* IPhoneDirectKeyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1EC01000000000000000101 /* IPhoneDirectKeyTests.swift */; };
+		D1EC01000000000000000500 /* IPhoneDirectImageStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1EC01000000000000000501 /* IPhoneDirectImageStoreTests.swift */; };
 		D1EC01000000000000000200 /* IPhoneDirectSessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1EC01000000000000000201 /* IPhoneDirectSessionTests.swift */; };
 		D1EC01000000000000000300 /* IPhoneDirectTouchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1EC01000000000000000301 /* IPhoneDirectTouchTests.swift */; };
 		D1EC01000000000000000400 /* IPhoneDirectVideoTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1EC01000000000000000401 /* IPhoneDirectVideoTests.swift */; };
@@ -264,6 +266,7 @@
 		D1EC00000000000000000001 /* IPhoneDirectAddress.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPhoneDirect/IPhoneDirectAddress.swift; sourceTree = "<group>"; };
 		D1EC00000000000000000101 /* IPhoneDirectDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPhoneDirect/IPhoneDirectDisplay.swift; sourceTree = "<group>"; };
 		D1EC00000000000000000201 /* IPhoneDirectKey.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPhoneDirect/IPhoneDirectKey.swift; sourceTree = "<group>"; };
+		D1EC00000000000000000801 /* IPhoneImageStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPhoneDirect/IPhoneImageStore.swift; sourceTree = "<group>"; };
 		D1EC00000000000000000301 /* IPhoneDirectSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPhoneDirect/IPhoneDirectSession.swift; sourceTree = "<group>"; };
 		D1EC00000000000000000401 /* IPhoneDirectTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPhoneDirect/IPhoneDirectTransport.swift; sourceTree = "<group>"; };
 		D1EC00000000000000000501 /* IPhoneDirectVideo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPhoneDirect/IPhoneDirectVideo.swift; sourceTree = "<group>"; };
@@ -326,6 +329,7 @@
 		AD17400000000000000000A1 /* IdleAutoLockTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IdleAutoLockTests.swift; sourceTree = "<group>"; };
 		D1EC01000000000000000001 /* IPhoneDirectAddressTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPhoneDirectAddressTests.swift; sourceTree = "<group>"; };
 		D1EC01000000000000000101 /* IPhoneDirectKeyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPhoneDirectKeyTests.swift; sourceTree = "<group>"; };
+		D1EC01000000000000000501 /* IPhoneDirectImageStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPhoneDirectImageStoreTests.swift; sourceTree = "<group>"; };
 		D1EC01000000000000000201 /* IPhoneDirectSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPhoneDirectSessionTests.swift; sourceTree = "<group>"; };
 		D1EC01000000000000000301 /* IPhoneDirectTouchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPhoneDirectTouchTests.swift; sourceTree = "<group>"; };
 		D1EC01000000000000000401 /* IPhoneDirectVideoTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPhoneDirectVideoTests.swift; sourceTree = "<group>"; };
@@ -493,6 +497,7 @@
 				D1EC00000000000000000001 /* IPhoneDirectAddress.swift */,
 				D1EC00000000000000000101 /* IPhoneDirectDisplay.swift */,
 				D1EC00000000000000000201 /* IPhoneDirectKey.swift */,
+				D1EC00000000000000000801 /* IPhoneImageStore.swift */,
 				D1EC00000000000000000301 /* IPhoneDirectSession.swift */,
 				D1EC00000000000000000401 /* IPhoneDirectTransport.swift */,
 				D1EC00000000000000000501 /* IPhoneDirectVideo.swift */,
@@ -550,6 +555,7 @@
 				AD17400000000000000000A1 /* IdleAutoLockTests.swift */,
 				D1EC01000000000000000001 /* IPhoneDirectAddressTests.swift */,
 				D1EC01000000000000000101 /* IPhoneDirectKeyTests.swift */,
+				D1EC01000000000000000501 /* IPhoneDirectImageStoreTests.swift */,
 				D1EC01000000000000000201 /* IPhoneDirectSessionTests.swift */,
 				D1EC01000000000000000301 /* IPhoneDirectTouchTests.swift */,
 				D1EC01000000000000000401 /* IPhoneDirectVideoTests.swift */,
@@ -792,6 +798,7 @@
 				D1EC00000000000000000000 /* IPhoneDirectAddress.swift in Sources */,
 				D1EC00000000000000000100 /* IPhoneDirectDisplay.swift in Sources */,
 				D1EC00000000000000000200 /* IPhoneDirectKey.swift in Sources */,
+				D1EC00000000000000000800 /* IPhoneImageStore.swift in Sources */,
 				D1EC00000000000000000300 /* IPhoneDirectSession.swift in Sources */,
 				D1EC00000000000000000400 /* IPhoneDirectTransport.swift in Sources */,
 				D1EC00000000000000000500 /* IPhoneDirectVideo.swift in Sources */,
@@ -834,6 +841,7 @@
 				AD17400000000000000000A0 /* IdleAutoLockTests.swift in Sources */,
 				D1EC01000000000000000000 /* IPhoneDirectAddressTests.swift in Sources */,
 				D1EC01000000000000000100 /* IPhoneDirectKeyTests.swift in Sources */,
+				D1EC01000000000000000500 /* IPhoneDirectImageStoreTests.swift in Sources */,
 				D1EC01000000000000000200 /* IPhoneDirectSessionTests.swift in Sources */,
 				D1EC01000000000000000300 /* IPhoneDirectTouchTests.swift in Sources */,
 				D1EC01000000000000000400 /* IPhoneDirectVideoTests.swift in Sources */,

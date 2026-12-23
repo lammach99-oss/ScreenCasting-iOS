@@ -159,11 +159,15 @@ final class IPhoneCallbacks: @unchecked Sendable {
 
     private var handle: Handle?
 
-    init?(host: String, port: UInt16, key: Data, callbacks: IPhoneCallbacks) {
+    init?(host: String, port: UInt16, key: Data, image: IPhoneImage? = nil, callbacks: IPhoneCallbacks) {
         var bridge = callbacks.bridge()
         let pointer = host.withCString { name in
             key.withUnsafeBytes { (data: UnsafeRawBufferPointer) in
-                ipd_open(name, port, data.bindMemory(to: UInt8.self).baseAddress, data.count, &bridge)
+                let bytes = data.bindMemory(to: UInt8.self).baseAddress
+                if let image {
+                    return image.withImage { ipd_mount(name, port, bytes, data.count, $0, &bridge) }
+                }
+                return ipd_open(name, port, bytes, data.count, &bridge)
             }
         }
         guard let pointer else { return nil }
