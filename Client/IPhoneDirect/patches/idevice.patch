@@ -1,0 +1,1165 @@
+diff --git a/idevice/Cargo.toml b/idevice/Cargo.toml
+index e322001..8ca7f35 100644
+--- a/idevice/Cargo.toml
++++ b/idevice/Cargo.toml
+@@ -12,4 +12,6 @@ keywords = ["lockdownd", "ios"]
+ 
+ [dependencies]
++subtle = "2"
++zeroize = "1"
+ tokio = { version = "1", features = ["io-util", "time"] }
+ tokio-rustls = { version = "0.26", default-features = false, optional = true }
+diff --git a/idevice/src/remote_pairing/mod.rs b/idevice/src/remote_pairing/mod.rs
+index ae015ed..885ca3c 100644
+--- a/idevice/src/remote_pairing/mod.rs
++++ b/idevice/src/remote_pairing/mod.rs
+@@ -3,5 +3,7 @@
+ use crate::IdeviceError;
+ use base64::Engine as _;
+-use errors::RemotePairingError;
++use errors::RemotePairingError::{self, PairVerifyFailed};
++use tlv::{PairingDataComponentType as Tag, TLV8Entry};
++use zeroize::Zeroizing;
+ 
+ use chacha20poly1305::{
+@@ -44,4 +46,33 @@ const RPPAIRING_MAGIC: &[u8] = b"RPPairing";
+ const WIRE_PROTOCOL_VERSION: u8 = 19;
+ 
++fn valid_controller_id(id: &str) -> bool {
++    !id.trim().is_empty() && id.len() <= 64
++}
++
++fn valid_peer_id(id: &str) -> bool {
++    !id.is_empty() && id.len() <= 64 && id.trim() == id && !id.chars().any(char::is_control)
++}
++
++fn field(entries: &[TLV8Entry], tag: Tag) -> Result<&[u8], RemotePairingError> {
++    let mut values = entries.iter().filter(|t| t.tlv_type == tag);
++    let data = &values.next().ok_or(PairVerifyFailed)?.data;
++    if data.is_empty() || values.next().is_some() {
++        return Err(PairVerifyFailed);
++    }
++    Ok(data)
++}
++
++// HomeKit accessory M2 order. Keep this assumption separate from controller M3.
++fn peer_verify_message(peer: &[u8], id: &[u8], ours: &[u8]) -> Vec<u8> {
++    [peer, id, ours].concat()
++}
++
++fn check_signature(key: &ed25519_dalek::VerifyingKey, data: &[TLV8Entry], message: &[u8])
++    -> Result<(), RemotePairingError>
++{
++    let sig = Signature::from_slice(field(data, Tag::Signature)?).map_err(|_| PairVerifyFailed)?;
++    key.verify_strict(message, &sig).map_err(|_| PairVerifyFailed)
++}
++
+ pub struct RemotePairingClient<R: RpPairingSocketProvider> {
+     inner: R,
+@@ -52,5 +83,5 @@ pub struct RemotePairingClient<R: RpPairingSocketProvider> {
+     /// The shared secret from X25519 (pair-verify) or SRP (initial pairing).
+     /// Used as PSK for the TLS tunnel and to derive per-message encryption keys.
+-    encryption_key: Vec<u8>,
++    encryption_key: Zeroizing<Vec<u8>>,
+ 
+     client_cipher: ChaCha20Poly1305,
+@@ -72,5 +103,5 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+             encrypted_sequence_number: 0,
+             sending_host: sending_host.to_string(),
+-            encryption_key: initial_key,
++            encryption_key: Zeroizing::new(initial_key),
+             client_cipher,
+             server_cipher,
+@@ -81,12 +112,12 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+     fn derive_main_ciphers(key: &[u8]) -> (ChaCha20Poly1305, ChaCha20Poly1305) {
+         let hk = Hkdf::<sha2::Sha512>::new(None, key);
+-        let mut okm = [0u8; 32];
+-        hk.expand(b"ClientEncrypt-main", &mut okm).unwrap();
+-        let client_cipher = ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&okm));
++        let mut okm = Zeroizing::new([0u8; 32]);
++        hk.expand(b"ClientEncrypt-main", &mut *okm).unwrap();
++        let client_cipher = ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&*okm));
+ 
+         let hk = Hkdf::<sha2::Sha512>::new(None, key);
+-        let mut okm = [0u8; 32];
+-        hk.expand(b"ServerEncrypt-main", &mut okm).unwrap();
+-        let server_cipher = ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&okm));
++        let mut okm = Zeroizing::new([0u8; 32]);
++        hk.expand(b"ServerEncrypt-main", &mut *okm).unwrap();
++        let server_cipher = ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&*okm));
+ 
+         (client_cipher, server_cipher)
+@@ -99,6 +130,5 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+     }
+ 
+-    /// Performs the RPPairing handshake, then pair-verify, falling back to a full
+-    /// pair-setup if verification fails.
++    /// Verify a pinned peer. Only a new, unpinned record can enter pair-setup.
+     ///
+     /// Both halves work against either of the services tvOS advertises. A
+@@ -116,8 +146,9 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+         self.attempt_pair_verify().await?;
+ 
+-        if self.validate_pairing(pairing_file).await.is_err() {
+-            self.pair(pairing_file, pin_callback).await?;
++        if pairing_file.peer_public_key.is_some() || pairing_file.peer_identifier.is_some() {
++            return self.validate_pairing(pairing_file).await;
+         }
+-        Ok(())
++        let _ = self.validate_pairing(pairing_file).await;
++        self.pair(pairing_file, pin_callback).await
+     }
+ 
+@@ -170,39 +201,21 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+         let data = tlv::deserialize_tlv8(&data)?;
+ 
+-        if data
+-            .iter()
+-            .any(|x| x.tlv_type == tlv::PairingDataComponentType::ErrorResponse)
+-        {
++        // A fresh controller must end verify before the peer will accept setup.
++        if pairing_file.peer_public_key.is_none() || tlv::contains_component(&data, Tag::ErrorResponse) {
+             self.send_pair_verified_failed().await?;
+             return Err(RemotePairingError::PairVerifyFailed.into());
+         }
+ 
+-        let device_public_key = match data
+-            .iter()
+-            .find(|x| x.tlv_type == tlv::PairingDataComponentType::PublicKey)
+-        {
+-            Some(d) => d,
+-            None => {
+-                warn!("No public key in TLV data");
+-                return Err(IdeviceError::UnexpectedResponse(
+-                    "missing public key in pair-verify TLV data".into(),
+-                ));
+-            }
+-        };
+-        let peer_pub_bytes: [u8; 32] = match device_public_key.data.as_slice().try_into() {
+-            Ok(d) => d,
+-            Err(_) => {
+-                warn!("Device public key isn't the expected size");
+-                return Err(IdeviceError::NotEnoughBytes(
+-                    32,
+-                    device_public_key.data.len(),
+-                ));
+-            }
+-        };
++        if field(&data, Tag::State)? != [2] {
++            return Err(PairVerifyFailed.into());
++        }
++        let peer_pub_bytes: [u8; 32] = field(&data, Tag::PublicKey)?
++            .try_into().map_err(|_| PairVerifyFailed)?;
+         let device_public_key = x25519_dalek::PublicKey::from(peer_pub_bytes);
+         let shared_secret = x_private_key.diffie_hellman(&device_public_key);
+ 
+-        // Save the raw shared secret as the encryption key for tunnel PSK
+-        self.encryption_key = shared_secret.as_bytes().to_vec();
++        if !shared_secret.was_contributory() {
++            return Err(PairVerifyFailed.into());
++        }
+ 
+         // Derive encryption key with HKDF-SHA512
+@@ -210,13 +223,24 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+             Hkdf::<sha2::Sha512>::new(Some(b"Pair-Verify-Encrypt-Salt"), shared_secret.as_bytes());
+ 
+-        let mut okm = [0u8; 32];
+-        hk.expand(b"Pair-Verify-Encrypt-Info", &mut okm).unwrap();
++        let mut okm = Zeroizing::new([0u8; 32]);
++        hk.expand(b"Pair-Verify-Encrypt-Info", &mut *okm).map_err(|_| PairVerifyFailed)?;
+ 
+         // ChaCha20Poly1305 AEAD cipher
+-        let cipher = ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&okm));
++        let cipher = ChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(&*okm));
++
++        let inner = cipher.decrypt(Nonce::from_slice(b"\0\0\0\0PV-Msg02"),
++            field(&data, Tag::EncryptedData)?).map_err(|_| PairVerifyFailed)?;
++        let identity = tlv::deserialize_tlv8(&inner)?;
++        let id = field(&identity, Tag::Identifier)?;
++        let pinned = pairing_file.peer_public_key.as_ref().ok_or(PairVerifyFailed)?;
++        if pairing_file.peer_identifier.as_deref().map(str::as_bytes) != Some(id) {
++            return Err(PairVerifyFailed.into());
++        }
++        check_signature(pinned, &identity,
++            &peer_verify_message(&peer_pub_bytes, id, x_public_key.as_bytes()))?;
+ 
+         let ed25519_signing_key = &mut pairing_file.e_private_key;
+ 
+-        let mut signbuf = Vec::with_capacity(32 + pairing_file.identifier.len() + 32);
++        let mut signbuf = Zeroizing::new(Vec::with_capacity(32 + pairing_file.identifier.len() + 32));
+         signbuf.extend_from_slice(x_public_key.as_bytes()); // 32 bytes
+         signbuf.extend_from_slice(pairing_file.identifier.as_bytes()); // variable
+@@ -245,5 +269,5 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+                 },
+             )
+-            .expect("encryption should not fail");
++            .map_err(RemotePairingError::ChachaEncryption)?;
+ 
+         let msg = vec![
+@@ -276,5 +300,4 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+         };
+         let data = tlv::deserialize_tlv8(&data)?;
+-        debug!("Verify TLV: {data:#?}");
+ 
+         // Check if the device responded with an error (which is expected for a new pairing)
+@@ -291,4 +314,8 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+         }
+ 
++        if field(&data, Tag::State)? != [4] {
++            return Err(PairVerifyFailed.into());
++        }
++        self.encryption_key = Zeroizing::new(shared_secret.as_bytes().to_vec());
+         // Re-derive main encryption ciphers from the X25519 shared secret
+         let (cc, sc) = Self::derive_main_ciphers(&self.encryption_key);
+@@ -368,11 +395,36 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+         Fut: std::future::Future<Output = String>,
+     {
++        if !valid_controller_id(&pairing_file.identifier) {
++            return Err(PairVerifyFailed.into());
++        }
+         let (salt, public_key, pin) = self.request_pair_consent(pin_callback).await?;
+-        let key = self.init_srp_context(&salt, &public_key, &pin).await?;
+-        let tlv = self.save_pair_record_on_peer(pairing_file, &key).await?;
+-        let peer_device = peer_device::parse_peer_device_from_tlv(&tlv)?;
+-
+-        pairing_file.alt_irk = Some(peer_device.alt_irk.clone());
+-        self.paired_peer_device = Some(peer_device);
++        let pin = Zeroizing::new(pin);
++        let key = Zeroizing::new(self.init_srp_context(&salt, &public_key, &pin).await?);
++        // Do not replace the previous record until M6 authenticates the new one.
++        let mut pending = RpPairingFile::generate(&self.sending_host);
++        pending.identifier.clone_from(&pairing_file.identifier);
++        let tlv = self.save_pair_record_on_peer(&pending, &key).await?;
++        if tlv::contains_component(&tlv, Tag::ErrorResponse) {
++            return Err(PairVerifyFailed.into());
++        }
++        let id = std::str::from_utf8(field(&tlv, Tag::Identifier)?)
++            .ok().filter(|id| valid_peer_id(id)).ok_or(PairVerifyFailed)?;
++        let public = ed25519_dalek::VerifyingKey::try_from(field(&tlv, Tag::PublicKey)?)
++            .map_err(|_| PairVerifyFailed)?;
++        let mut x = Zeroizing::new([0u8; 32]);
++        Hkdf::<Sha512>::new(Some(b"Pair-Setup-Accessory-Sign-Salt"), &key)
++            .expand(b"Pair-Setup-Accessory-Sign-Info", &mut *x).map_err(|_| PairVerifyFailed)?;
++        let signed = Zeroizing::new([&x[..], id.as_bytes(), public.as_bytes()].concat());
++        check_signature(&public, &tlv, &signed)?;
++
++        let peer = tlv::contains_component(&tlv, Tag::Info)
++            .then(|| peer_device::parse_peer_device_from_tlv(&tlv)).transpose()?;
++        pending.peer_identifier = Some(id.to_owned());
++        pending.peer_public_key = Some(public);
++        pending.alt_irk = peer.as_ref().map(|p| p.alt_irk.clone());
++        *pairing_file = pending;
++        self.paired_peer_device = peer;
++        (self.client_cipher, self.server_cipher) = Self::derive_main_ciphers(&key);
++        self.encryption_key = key;
+ 
+         Ok(())
+@@ -457,27 +509,10 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+             }
+         })?;
+-        debug!("Received pairingData response: {tlv:#?}");
+-
+-        let mut salt = Vec::new();
+-        let mut public_key = Vec::new();
+-        for t in tlv {
+-            match t.tlv_type {
+-                tlv::PairingDataComponentType::Salt => {
+-                    salt = t.data;
+-                }
+-                tlv::PairingDataComponentType::PublicKey => {
+-                    public_key.extend(t.data);
+-                }
+-                tlv::PairingDataComponentType::ErrorResponse => {
+-                    warn!("Pairing data contained error response");
+-                    return Err(IdeviceError::UnexpectedResponse(
+-                        "pairing data contained error response during pair consent".into(),
+-                    ));
+-                }
+-                _ => {
+-                    continue;
+-                }
+-            }
++
++        if tlv::contains_component(&tlv, Tag::ErrorResponse) || field(&tlv, Tag::State)? != [2] {
++            return Err(PairVerifyFailed.into());
+         }
++        let salt = field(&tlv, Tag::Salt)?.to_vec();
++        let public_key = tlv::collect_component_data(&tlv, Tag::PublicKey);
+ 
+         let pin = match pin {
+@@ -507,13 +542,13 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+         );
+ 
+-        let mut a_private = [0u8; 32];
+-        rand::rng().fill_bytes(&mut a_private);
++        let mut a_private = Zeroizing::new([0u8; 32]);
++        rand::rng().fill_bytes(&mut *a_private);
+ 
+-        let a_public = client.compute_public_ephemeral(&a_private);
++        let a_public = client.compute_public_ephemeral(&*a_private);
+ 
+         let verifier = match client.process_reply(
+-            &a_private,
++            &*a_private,
+             "Pair-Setup".as_bytes(),
+-            &pin.as_bytes()[..6],
++            pin.as_bytes().get(..6).ok_or(PairVerifyFailed)?,
+             salt,
+             public_key,
+@@ -568,18 +603,9 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+         })?;
+ 
+-        debug!("Proof response: {response:#?}");
+ 
+-        let proof = match response
+-            .iter()
+-            .find(|x| x.tlv_type == tlv::PairingDataComponentType::Proof)
+-        {
+-            Some(p) => &p.data,
+-            None => {
+-                warn!("Proof response did not contain server proof");
+-                return Err(IdeviceError::UnexpectedResponse(
+-                    "missing server proof in SRP response".into(),
+-                ));
+-            }
+-        };
++        if tlv::contains_component(&response, Tag::ErrorResponse) || field(&response, Tag::State)? != [4] {
++            return Err(PairVerifyFailed.into());
++        }
++        let proof = field(&response, Tag::Proof)?;
+ 
+         match verifier.verify_server(proof) {
+@@ -594,5 +620,5 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+     async fn save_pair_record_on_peer(
+         &mut self,
+-        pairing_file: &mut RpPairingFile,
++        pairing_file: &RpPairingFile,
+         encryption_key: &[u8],
+     ) -> Result<Vec<tlv::TLV8Entry>, IdeviceError> {
+@@ -601,28 +627,17 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+ 
+         let hk = Hkdf::<Sha512>::new(Some(salt), encryption_key);
+-        let mut setup_encryption_key = [0u8; 32];
+-        hk.expand(info, &mut setup_encryption_key)
+-            .expect("HKDF expand failed");
+-
+-        // Save the SRP session key as the encryption key
+-        self.encryption_key = encryption_key.to_vec();
+-
+-        pairing_file.recreate_signing_keys();
+-        {
+-            // Re-derive main ciphers from the SRP session key
+-            let (cc, sc) = Self::derive_main_ciphers(encryption_key);
+-            self.client_cipher = cc;
+-            self.server_cipher = sc;
+-        }
++        let mut setup_encryption_key = Zeroizing::new([0u8; 32]);
++        hk.expand(info, &mut *setup_encryption_key)
++            .map_err(|_| PairVerifyFailed)?;
+ 
+         let hk = Hkdf::<Sha512>::new(Some(b"Pair-Setup-Controller-Sign-Salt"), encryption_key);
+ 
+-        let mut signbuf = Vec::with_capacity(32 + pairing_file.identifier.len() + 32);
++        let mut signbuf = Zeroizing::new(Vec::with_capacity(32 + pairing_file.identifier.len() + 32));
+ 
+-        let mut hkdf_out = [0u8; 32];
+-        hk.expand(b"Pair-Setup-Controller-Sign-Info", &mut hkdf_out)
+-            .expect("HKDF expand failed");
++        let mut hkdf_out = Zeroizing::new([0u8; 32]);
++        hk.expand(b"Pair-Setup-Controller-Sign-Info", &mut *hkdf_out)
++            .map_err(|_| PairVerifyFailed)?;
+ 
+-        signbuf.extend_from_slice(&hkdf_out);
++        signbuf.extend_from_slice(&*hkdf_out);
+ 
+         signbuf.extend_from_slice(pairing_file.identifier.as_bytes());
+@@ -661,5 +676,5 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+         ]);
+ 
+-        let key = Key::from_slice(&setup_encryption_key); // 32 bytes
++        let key = Key::from_slice(&*setup_encryption_key); // 32 bytes
+         let cipher = ChaCha20Poly1305::new(key);
+ 
+@@ -721,34 +736,12 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+         let tlv = tlv::deserialize_tlv8(&response)?;
+ 
+-        let mut encrypted_data = Vec::new();
+-        for t in tlv {
+-            match t.tlv_type {
+-                tlv::PairingDataComponentType::EncryptedData => encrypted_data.extend(t.data),
+-                tlv::PairingDataComponentType::ErrorResponse => {
+-                    warn!("TLV contained error response");
+-                    return Err(IdeviceError::UnexpectedResponse(
+-                        "TLV error response in pair record save".into(),
+-                    ));
+-                }
+-                _ => {}
+-            }
++        if field(&tlv, Tag::State)? != [6] || tlv::contains_component(&tlv, Tag::ErrorResponse) {
++            return Err(PairVerifyFailed.into());
+         }
+-
+-        let nonce = Nonce::from_slice(b"\x00\x00\x00\x00PS-Msg06");
+-
+-        let plaintext = cipher
+-            .decrypt(
+-                nonce,
+-                Payload {
+-                    msg: &encrypted_data,
+-                    aad: b"",
+-                },
+-            )
+-            .expect("decryption failure!");
+-
+-        let tlv = tlv::deserialize_tlv8(&plaintext)?;
+-
+-        debug!("Decrypted plaintext TLV: {tlv:?}");
+-        Ok(tlv)
++        let encrypted_data = tlv::collect_component_data(&tlv, Tag::EncryptedData);
++        let nonce = Nonce::from_slice(b"\0\0\0\0PS-Msg06");
++        let plaintext = Zeroizing::new(cipher.decrypt(nonce, encrypted_data.as_slice())
++            .map_err(|_| PairVerifyFailed)?);
++        Ok(tlv::deserialize_tlv8(&plaintext)?)
+     }
+ 
+@@ -759,8 +752,8 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+         request: plist::Value,
+     ) -> Result<plist::Value, IdeviceError> {
+-        let plaintext = serde_json::to_vec(
+-            &plist::to_value(&request).map_err(|e| IdeviceError::InternalError(e.to_string()))?,
+-        )
+-        .map_err(|e| IdeviceError::InternalError(e.to_string()))?;
++        let plaintext = {
++            let request = rp_pairing_file::SensitivePlist(request);
++            Zeroizing::new(serde_json::to_vec(&request.0)?)
++        };
+ 
+         // Build nonce: 8-byte LE sequence number + 4 zero bytes
+@@ -848,5 +841,4 @@ impl<R: RpPairingSocketProvider> RemotePairingClient<R> {
+ 
+         let response = self.send_receive_encrypted_request(request).await?;
+-        debug!("createListener response: {response:#?}");
+ 
+         let port = response
+diff --git a/idevice/src/remote_pairing/peer_device.rs b/idevice/src/remote_pairing/peer_device.rs
+index 266e12e..952f216 100644
+--- a/idevice/src/remote_pairing/peer_device.rs
++++ b/idevice/src/remote_pairing/peer_device.rs
+@@ -22,4 +22,10 @@ pub struct PeerDevice {
+ }
+ 
++impl Drop for PeerDevice {
++    fn drop(&mut self) {
++        zeroize::Zeroize::zeroize(&mut self.alt_irk);
++    }
++}
++
+ impl PeerDevice {
+     /// Validates a `_remotepairing._tcp` mDNS `authTag`.
+@@ -46,5 +52,5 @@ impl PeerDevice {
+ 
+     pub fn try_from_info_dictionary(dict: &plist::Dictionary) -> Result<Self, IdeviceError> {
+-        let alt_irk = required_data_field(dict, "altIRK")?;
++        let mut alt_irk = zeroize::Zeroizing::new(required_data_field(dict, "altIRK")?);
+         if alt_irk.len() != 16 {
+             return Err(IdeviceError::UnexpectedResponse(format!(
+@@ -56,8 +62,8 @@ impl PeerDevice {
+         Ok(Self {
+             account_id: required_string_field(dict, "accountID")?,
+-            alt_irk,
+             model: required_string_field(dict, "model")?,
+             name: required_string_field(dict, "name")?,
+             remotepairing_udid: required_string_field(dict, "remotepairing_udid")?,
++            alt_irk: std::mem::take(&mut *alt_irk),
+         })
+     }
+@@ -82,7 +88,7 @@ fn required_data_field(dict: &plist::Dictionary, key: &str) -> Result<Vec<u8>, I
+ }
+ 
+-fn parse_info_dictionary_from_tlv(
++pub(super) fn parse_peer_device_from_tlv(
+     entries: &[tlv::TLV8Entry],
+-) -> Result<plist::Dictionary, IdeviceError> {
++) -> Result<PeerDevice, IdeviceError> {
+     if tlv::contains_component(entries, tlv::PairingDataComponentType::ErrorResponse) {
+         return Err(IdeviceError::UnexpectedResponse(
+@@ -91,5 +97,5 @@ fn parse_info_dictionary_from_tlv(
+     }
+ 
+-    let info = tlv::collect_component_data(entries, tlv::PairingDataComponentType::Info);
++    let info = zeroize::Zeroizing::new(tlv::collect_component_data(entries, tlv::PairingDataComponentType::Info));
+     if info.is_empty() {
+         return Err(IdeviceError::UnexpectedResponse(
+@@ -104,5 +110,6 @@ fn parse_info_dictionary_from_tlv(
+     })?;
+ 
+-    let info_dict = info_plist
++    let guarded = super::rp_pairing_file::SensitivePlist(info_plist);
++    let info_dict = guarded.0
+         .as_dictionary()
+         .ok_or(IdeviceError::UnexpectedResponse(
+@@ -110,12 +117,5 @@ fn parse_info_dictionary_from_tlv(
+         ))?;
+ 
+-    Ok(info_dict.to_owned())
+-}
+-
+-pub(super) fn parse_peer_device_from_tlv(
+-    entries: &[tlv::TLV8Entry],
+-) -> Result<PeerDevice, IdeviceError> {
+-    let info = parse_info_dictionary_from_tlv(entries)?;
+-    PeerDevice::try_from_info_dictionary(&info)
++    PeerDevice::try_from_info_dictionary(info_dict)
+ }
+ 
+diff --git a/idevice/src/remote_pairing/rp_pairing_file.rs b/idevice/src/remote_pairing/rp_pairing_file.rs
+index 84c9247..a30e58f 100644
+--- a/idevice/src/remote_pairing/rp_pairing_file.rs
++++ b/idevice/src/remote_pairing/rp_pairing_file.rs
+@@ -5,11 +5,30 @@ use std::path::Path;
+ 
+ use ed25519_dalek::{SigningKey, VerifyingKey};
+-use plist::Dictionary;
++use plist::Value;
+ use plist_macro::plist_to_xml_bytes;
+ use serde::de::Error;
+-use tracing::{debug, warn};
++use zeroize::{Zeroize, Zeroizing};
+ 
+ use crate::IdeviceError;
+ 
++// Keep the original parse tree guarded, including malformed fields and
++// early returns. The listener request also contains a base64 session key.
++pub(super) struct SensitivePlist(pub Value);
++
++impl Drop for SensitivePlist {
++    fn drop(&mut self) {
++        fn wipe(v: &mut Value) {
++            match v {
++                Value::Data(bytes) => bytes.zeroize(),
++                Value::String(s) => s.zeroize(),
++                Value::Array(a) => a.iter_mut().for_each(wipe),
++                Value::Dictionary(d) => d.values_mut().for_each(wipe),
++                _ => {}
++            }
++        }
++        wipe(&mut self.0);
++    }
++}
++
+ #[derive(Clone)]
+ pub struct RpPairingFile {
+@@ -18,4 +37,13 @@ pub struct RpPairingFile {
+     pub identifier: String,
+     pub alt_irk: Option<Vec<u8>>,
++    pub peer_identifier: Option<String>,
++    pub peer_public_key: Option<VerifyingKey>,
++}
++
++impl Drop for RpPairingFile {
++    fn drop(&mut self) {
++        self.alt_irk.zeroize();
++        // SigningKey zeroizes itself on drop.
++    }
+ }
+ 
+@@ -28,5 +56,5 @@ impl RpPairingFile {
+     /// Returns the Ed25519 private key bytes (32 bytes).
+     pub fn private_key_bytes(&self) -> Vec<u8> {
+-        self.e_private_key.to_bytes().to_vec()
++        self.e_private_key.as_bytes().to_vec()
+     }
+ 
+@@ -54,15 +82,9 @@ impl RpPairingFile {
+             identifier,
+             alt_irk: None,
++            peer_identifier: None,
++            peer_public_key: None,
+         }
+     }
+ 
+-    pub(crate) fn recreate_signing_keys(&mut self) {
+-        let ed25519_private_key = SigningKey::generate(&mut rand::rng());
+-        let ed25519_public_key = VerifyingKey::from(&ed25519_private_key);
+-        self.e_public_key = ed25519_public_key;
+-        self.e_private_key = ed25519_private_key;
+-        self.alt_irk = None;
+-    }
+-
+     /// Serialize to XML plist bytes.
+     pub fn to_bytes(&self) -> Vec<u8> {
+@@ -74,5 +96,5 @@ impl RpPairingFile {
+         dict.insert(
+             "private_key".into(),
+-            plist::Value::Data(self.e_private_key.to_bytes().to_vec()),
++            plist::Value::Data(self.e_private_key.as_bytes().to_vec()),
+         );
+         dict.insert(
+@@ -83,60 +105,42 @@ impl RpPairingFile {
+             dict.insert("alt_irk".into(), plist::Value::Data(irk.clone()));
+         }
+-        plist_to_xml_bytes(&dict)
++        if let (Some(id), Some(key)) = (&self.peer_identifier, &self.peer_public_key) {
++            dict.insert("peer_identifier".into(), plist::Value::String(id.clone()));
++            dict.insert("peer_public_key".into(), plist::Value::Data(key.as_bytes().to_vec()));
++        }
++        let bytes = plist_to_xml_bytes(&dict);
++        drop(SensitivePlist(Value::Dictionary(dict)));
++        bytes
+     }
+ 
+     /// Parse from plist bytes (XML or binary).
+     pub fn from_bytes(bytes: &[u8]) -> Result<Self, IdeviceError> {
+-        let mut p: Dictionary = plist::from_bytes(bytes)?;
+-        debug!("Read dictionary for rppairingfile: {p:#?}");
+-
+-        let public_key = match p
+-            .remove("public_key")
+-            .and_then(|x| x.into_data())
+-            .filter(|x| x.len() == 32)
+-            .and_then(|x| VerifyingKey::from_bytes(&x[..32].try_into().unwrap()).ok())
+-        {
+-            Some(p) => p,
+-            None => {
+-                warn!("plist did not contain valid public key bytes");
+-                return Err(IdeviceError::Plist(plist::Error::missing_field(
+-                    "public_key",
+-                )));
+-            }
+-        };
+-
+-        let private_key = match p
+-            .remove("private_key")
+-            .and_then(|x| x.into_data())
+-            .filter(|x| x.len() == 32)
+-        {
+-            Some(p) => SigningKey::from_bytes(&p.try_into().unwrap()),
+-            None => {
+-                warn!("plist did not contain valid private key bytes");
+-                return Err(IdeviceError::Plist(plist::Error::missing_field(
+-                    "private_key",
+-                )));
+-            }
+-        };
+-
+-        let identifier = match p.remove("identifier").and_then(|x| x.into_string()) {
+-            Some(i) => i,
+-            None => {
+-                warn!("plist did not contain identifier");
+-                return Err(IdeviceError::Plist(plist::Error::missing_field(
+-                    "identifier",
+-                )));
+-            }
+-        };
+-
+-        let alt_irk = match p.remove("alt_irk").and_then(|x| x.into_data()) {
+-            Some(irk) => Some(irk),
+-            None => {
+-                warn!("plist did not contain alt_irk");
+-                None
+-            }
++        let parsed = SensitivePlist(Value::from_reader(std::io::Cursor::new(bytes))?);
++        let invalid = |name| IdeviceError::Plist(plist::Error::missing_field(name));
++        let p = parsed.0.as_dictionary().ok_or_else(|| invalid("pairing"))?;
++        let private_key = p.get("private_key").and_then(Value::as_data)
++            .and_then(|b| b.try_into().ok()).map(SigningKey::from_bytes)
++            .ok_or_else(|| invalid("private_key"))?;
++        let public = |name| p.get(name).and_then(Value::as_data)
++            .and_then(|b| VerifyingKey::try_from(b).ok())
++            .filter(|key| !key.is_weak())
++            .ok_or_else(|| invalid(name));
++        let public_key = public("public_key")?;
++        let peer_public_key = public("peer_public_key")?;
++        let identifier = p.get("identifier").and_then(Value::as_string)
++            .filter(|id| super::valid_controller_id(id))
++            .ok_or_else(|| invalid("identifier"))?.to_owned();
++        let peer_identifier = p.get("peer_identifier").and_then(Value::as_string)
++            .filter(|id| super::valid_peer_id(id))
++            .ok_or_else(|| invalid("peer_identifier"))?.to_owned();
++        let alt_irk = match p.get("alt_irk") {
++            None => None,
++            Some(Value::Data(bytes)) if bytes.len() == 16 => Some(bytes.clone()),
++            _ => return Err(invalid("alt_irk")),
+         };
+ 
+         Ok(Self {
++            peer_identifier: Some(peer_identifier),
++            peer_public_key: Some(peer_public_key),
+             e_private_key: private_key,
+             e_public_key: public_key,
+@@ -148,5 +152,5 @@ impl RpPairingFile {
+     #[cfg(not(target_arch = "wasm32"))]
+     pub async fn write_to_file(&self, path: impl AsRef<Path>) -> Result<(), IdeviceError> {
+-        tokio::fs::write(path, self.to_bytes()).await?;
++        tokio::fs::write(path, Zeroizing::new(self.to_bytes())).await?;
+         Ok(())
+     }
+@@ -154,5 +158,5 @@ impl RpPairingFile {
+     #[cfg(not(target_arch = "wasm32"))]
+     pub async fn read_from_file(path: impl AsRef<Path>) -> Result<Self, IdeviceError> {
+-        let bytes = tokio::fs::read(path).await?;
++        let bytes = Zeroizing::new(tokio::fs::read(path).await?);
+         Self::from_bytes(&bytes)
+     }
+@@ -161,9 +165,5 @@ impl RpPairingFile {
+ impl std::fmt::Debug for RpPairingFile {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+-        f.debug_struct("RpPairingFile")
+-            .field("e_public_key", &self.e_public_key)
+-            .field("identifier", &self.identifier)
+-            .field("alt_irk", &self.alt_irk)
+-            .finish()
++        f.write_str("RpPairingFile")
+     }
+ }
+diff --git a/idevice/src/remote_pairing/socket.rs b/idevice/src/remote_pairing/socket.rs
+index 473ce93..7112d06 100644
+--- a/idevice/src/remote_pairing/socket.rs
++++ b/idevice/src/remote_pairing/socket.rs
+@@ -2,10 +2,10 @@
+ 
+ use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+-use plist_macro::{plist, pretty_print_plist};
++use plist_macro::plist;
+ use serde::Serialize;
+ use serde_json::json;
+ use std::{fmt::Debug, pin::Pin};
+ use tokio::io::{AsyncReadExt, AsyncWriteExt};
+-use tracing::{debug, trace, warn};
++use tracing::{debug, warn};
+ 
+ use crate::{
+@@ -131,8 +131,4 @@ impl<R: ReadWrite> RpPairingSocketProvider for RpPairingSocket<R> {
+ 
+             debug!("recv_rppairing: {packet_len} json bytes");
+-            trace!(
+-                "recv_rppairing payload: {}",
+-                String::from_utf8_lossy(&value)
+-            );
+ 
+             let value: serde_json::Value = serde_json::from_slice(&value)?;
+@@ -144,8 +140,8 @@ impl<R: ReadWrite> RpPairingSocketProvider for RpPairingSocket<R> {
+                 .and_then(|x| x.get("_0"))
+             {
+-                Ok(plist::to_value(v).unwrap())
++                Ok(plist::to_value(v)?)
+             } else {
+                 // Return the full message for encrypted handling
+-                Ok(plist::to_value(&value).unwrap())
++                Ok(plist::to_value(&value)?)
+             }
+         })
+@@ -182,5 +178,4 @@ impl<R: ReadWrite> RpPairingSocketProvider for RemoteXpcClient<R> {
+             }
+         });
+-        debug!("Sending XPC: {v:#?}");
+ 
+         Box::pin(async move {
+@@ -215,5 +210,4 @@ impl<R: ReadWrite> RpPairingSocketProvider for RemoteXpcClient<R> {
+         Box::pin(async move {
+             let msg = self.recv_root().await?;
+-            debug!("Received RemoteXPC {}", pretty_print_plist(&msg));
+             let msg = msg.into_dictionary().and_then(|mut x| x.remove("value"));
+ 
+diff --git a/idevice/src/remote_pairing/tls_psk.rs b/idevice/src/remote_pairing/tls_psk.rs
+index 9b7360c..02d6828 100644
+--- a/idevice/src/remote_pairing/tls_psk.rs
++++ b/idevice/src/remote_pairing/tls_psk.rs
+@@ -15,4 +15,8 @@ use std::task::{Context, Poll};
+ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+ use tracing::debug;
++use subtle::ConstantTimeEq;
++use zeroize::Zeroizing;
++
++type Secret = Zeroizing<Vec<u8>>;
+ 
+ use crate::IdeviceError;
+@@ -74,13 +78,13 @@ impl CipherSuite {
+ 
+ struct KeyBlock {
+-    client_mac_key: Vec<u8>,
+-    server_mac_key: Vec<u8>,
+-    client_write_key: Vec<u8>,
+-    server_write_key: Vec<u8>,
++    client_mac_key: Secret,
++    server_mac_key: Secret,
++    client_write_key: Secret,
++    server_write_key: Secret,
+     suite: CipherSuite,
+ }
+ 
+-fn hmac_compute(key: &[u8], data: &[u8], suite: CipherSuite) -> Vec<u8> {
+-    match suite {
++fn hmac_compute(key: &[u8], data: &[u8], suite: CipherSuite) -> Secret {
++    Zeroizing::new(match suite {
+         CipherSuite::Aes128CbcSha => {
+             // PRF uses SHA256 for P_hash, but record MAC uses SHA1
+@@ -94,22 +98,22 @@ fn hmac_compute(key: &[u8], data: &[u8], suite: CipherSuite) -> Vec<u8> {
+             mac.finalize().into_bytes().to_vec()
+         }
+-    }
++    })
+ }
+ 
+ /// TLS 1.2 PRF: P_hash with the suite's PRF hash
+-fn prf(secret: &[u8], label: &[u8], seed: &[u8], len: usize, suite: CipherSuite) -> Vec<u8> {
++fn prf(secret: &[u8], label: &[u8], seed: &[u8], len: usize, suite: CipherSuite) -> Secret {
+     let mut label_seed = label.to_vec();
+     label_seed.extend_from_slice(seed);
+ 
+     let mut a = hmac_compute(secret, &label_seed, suite);
+-    let mut out = Vec::with_capacity(len);
++    let mut out = Zeroizing::new(Vec::with_capacity(len));
+ 
+     while out.len() < len {
+-        let mut input = a.clone();
+-        input.extend_from_slice(&label_seed);
+-        out.extend_from_slice(&hmac_compute(secret, &input, suite));
++        let input = Zeroizing::new([&a[..], &label_seed].concat());
++        let block = hmac_compute(secret, &input, suite);
++        let take = block.len().min(len - out.len());
++        out.extend_from_slice(&block[..take]);
+         a = hmac_compute(secret, &a, suite);
+     }
+-    out.truncate(len);
+     out
+ }
+@@ -131,6 +135,6 @@ fn derive_master_secret(
+     server_random: &[u8; 32],
+     suite: CipherSuite,
+-) -> Vec<u8> {
+-    let premaster = psk_premaster(psk);
++) -> Secret {
++    let premaster = Zeroizing::new(psk_premaster(psk));
+     let mut seed = client_random.to_vec();
+     seed.extend_from_slice(server_random);
+@@ -159,8 +163,8 @@ fn derive_key_block(
+     let server_write_key = kb[pos..pos + key_len].to_vec();
+     KeyBlock {
+-        client_mac_key,
+-        server_mac_key,
+-        client_write_key,
+-        server_write_key,
++        client_mac_key: Zeroizing::new(client_mac_key),
++        server_mac_key: Zeroizing::new(server_mac_key),
++        client_write_key: Zeroizing::new(client_write_key),
++        server_write_key: Zeroizing::new(server_write_key),
+         suite,
+     }
+@@ -260,5 +264,9 @@ fn decrypt_record(
+     // Remove PKCS#7 padding: last byte is pad_value, remove (pad_value+1) bytes
+     let pad_value = *decrypted.last().unwrap() as usize;
+-    let content_len = decrypted.len() - (pad_value + 1);
++    let content_len = decrypted.len().checked_sub(pad_value + 1)
++        .ok_or_else(|| IdeviceError::InternalError("Invalid TLS padding".into()))?;
++    if !bool::from(decrypted[content_len..].ct_eq(&vec![pad_value as u8; pad_value + 1])) {
++        return Err(IdeviceError::InternalError("Invalid TLS padding".into()));
++    }
+     let mac_len = keys.suite.mac_key_len();
+     if content_len < mac_len {
+@@ -272,5 +280,5 @@ fn decrypt_record(
+ 
+     let expected_mac = compute_mac(mac_key, seq, ct, plaintext, keys.suite);
+-    if received_mac != expected_mac.as_slice() {
++    if !bool::from(received_mac.ct_eq(&expected_mac)) {
+         return Err(IdeviceError::InternalError(
+             "TLS MAC verification failed".into(),
+@@ -292,5 +300,5 @@ fn finished_verify_data(
+         CipherSuite::Aes256CbcSha384 => sha2::Sha384::digest(transcript).to_vec(),
+     };
+-    prf(master, label, &hash, 12, suite).try_into().unwrap()
++    prf(master, label, &hash, 12, suite).as_slice().try_into().unwrap()
+ }
+ 
+@@ -320,19 +328,6 @@ async fn read_record<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(u8, Vec<u8
+ }
+ 
+-/// Extract handshake messages from a record payload.
+-/// A single record can contain multiple handshake messages.
+-fn parse_handshake_messages(data: &[u8]) -> Vec<(u8, Vec<u8>)> {
+-    let mut msgs = Vec::new();
+-    let mut pos = 0;
+-    while pos + 4 <= data.len() {
+-        let msg_type = data[pos];
+-        let msg_len = u32::from_be_bytes([0, data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+-        if pos + 4 + msg_len > data.len() {
+-            break;
+-        }
+-        msgs.push((msg_type, data[pos..pos + 4 + msg_len].to_vec()));
+-        pos += 4 + msg_len;
+-    }
+-    msgs
++fn invalid_handshake() -> IdeviceError {
++    IdeviceError::InternalError("Invalid TLS-PSK handshake".into())
+ }
+ 
+@@ -345,5 +340,5 @@ pub async fn tls_psk_handshake<S: AsyncRead + AsyncWrite + Unpin + Send>(
+     rand::fill(&mut client_random);
+     let mut server_random = [0u8; 32];
+-    let mut selected_cipher = [0u8; 2];
++    let mut suite = None;
+     let mut transcript = Vec::new();
+ 
+@@ -365,78 +360,42 @@ pub async fn tls_psk_handshake<S: AsyncRead + AsyncWrite + Unpin + Send>(
+ 
+     // 2. Read ServerHello, optional ServerKeyExchange (PSK hint), ServerHelloDone
+-    loop {
+-        let (ct, payload) = read_record(&mut stream).await?;
+-        if ct == 21 {
+-            // TLS Alert
+-            let level = payload.first().copied().unwrap_or(0);
+-            let desc = payload.get(1).copied().unwrap_or(0);
+-            return Err(IdeviceError::InternalError(format!(
+-                "TLS Alert: level={level} desc={desc} ({})",
+-                match desc {
+-                    0 => "close_notify",
+-                    10 => "unexpected_message",
+-                    20 => "bad_record_mac",
+-                    40 => "handshake_failure",
+-                    47 => "illegal_parameter",
+-                    70 => "protocol_version",
+-                    71 => "insufficient_security",
+-                    80 => "internal_error",
+-                    _ => "unknown",
+-                }
+-            )));
++    // Follow handshake lengths across record boundaries. Random bytes and
++    // session IDs can contain the four bytes of a ServerHelloDone message.
++    let mut pos = transcript.len();
++    let mut hint = false;
++    let mut remaining = 16;
++    let suite = 'flight: loop {
++        if remaining == 0 {
++            return Err(invalid_handshake());
+         }
+-        if ct != CT_HANDSHAKE {
+-            return Err(IdeviceError::InternalError(format!(
+-                "Expected handshake, got ct={ct}"
+-            )));
++        remaining -= 1;
++        let (ct, payload) = read_record(&mut stream).await?;
++        if ct != CT_HANDSHAKE || payload.len() > TLS_MAX_PLAINTEXT {
++            return Err(invalid_handshake());
+         }
+         transcript.extend_from_slice(&payload);
+-
+-        for (msg_type, _msg_bytes) in parse_handshake_messages(&payload) {
+-            match msg_type {
+-                HS_SERVER_HELLO => {
+-                    // ServerHello layout (after 4-byte handshake header):
+-                    // 2 bytes version, 32 bytes random, 1 byte session_id_len,
+-                    // session_id, 2 bytes cipher_suite
+-                    if payload.len() >= 4 + 2 + 32 {
+-                        server_random.copy_from_slice(&payload[6..38]);
+-                        let sid_len = payload[38] as usize;
+-                        if payload.len() >= 39 + sid_len + 2 {
+-                            selected_cipher
+-                                .copy_from_slice(&payload[39 + sid_len..39 + sid_len + 2]);
+-                        }
+-                    }
+-                    debug!("Got ServerHello, cipher={selected_cipher:02x?}");
++        while let [kind, a, b, c, rest @ ..] = &transcript[pos..] {
++            let len = u32::from_be_bytes([0, *a, *b, *c]) as usize;
++            let Some(body) = rest.get(..len) else { break };
++            pos += 4 + len;
++            match *kind {
++                HS_SERVER_HELLO if suite.is_none() && body.starts_with(&TLS_12) => {
++                    let sid = *body.get(34).ok_or_else(invalid_handshake)? as usize;
++                    let Some(&[hi, lo, 0, ..]) = body.get(35 + sid..) else {
++                        return Err(invalid_handshake());
++                    };
++                    server_random.copy_from_slice(&body[2..34]);
++                    suite = Some(CipherSuite::from_bytes([hi, lo]).ok_or_else(invalid_handshake)?);
+                 }
+-                HS_SERVER_HELLO_DONE => {
+-                    debug!("Got ServerHelloDone");
++                12 if suite.is_some() && !hint => hint = true, // ServerKeyExchange
++                HS_SERVER_HELLO_DONE if len == 0 && pos == transcript.len() => {
++                    break 'flight suite.ok_or_else(invalid_handshake)?;
+                 }
+-                _ => {
+-                    debug!("Got handshake msg type {msg_type}");
+-                }
+-            }
+-        }
+-
+-        // Check if we've seen ServerHelloDone
+-        if payload.contains(&HS_SERVER_HELLO_DONE) && payload.len() >= 4 {
+-            // Simple check: if ServerHelloDone is in the payload, we're done
+-            // ServerHelloDone is a 0-length message: [0x0E, 0x00, 0x00, 0x00]
+-            if payload
+-                .windows(4)
+-                .any(|w| w == [HS_SERVER_HELLO_DONE, 0x00, 0x00, 0x00])
+-            {
+-                break;
++                _ => return Err(invalid_handshake()),
+             }
+         }
+-    }
+-
+-    // 3. Determine cipher suite and derive keys
+-    let suite = CipherSuite::from_bytes(selected_cipher).ok_or_else(|| {
+-        IdeviceError::InternalError(format!(
+-            "Server selected unsupported cipher: {selected_cipher:02x?}"
+-        ))
+-    })?;
+-    debug!("Using cipher suite: {suite:?}");
++    };
+ 
++    // 3. Derive keys
+     let master = derive_master_secret(psk, &client_random, &server_random, suite);
+     let keys = derive_key_block(&master, &client_random, &server_random, suite);
+@@ -466,37 +425,17 @@ pub async fn tls_psk_handshake<S: AsyncRead + AsyncWrite + Unpin + Send>(
+ 
+     // 7. Read server ChangeCipherSpec + Finished
+-    let mut server_seq: u64 = 0;
+-    loop {
+-        let (ct, payload) = read_record(&mut stream).await?;
+-        if ct == 21 {
+-            let level = payload.first().copied().unwrap_or(0);
+-            let desc = payload.get(1).copied().unwrap_or(0);
+-            return Err(IdeviceError::InternalError(format!(
+-                "TLS Alert after Finished: level={level} desc={desc}"
+-            )));
+-        }
+-        match ct {
+-            CT_CHANGE_CIPHER_SPEC => {
+-                debug!("Got server ChangeCipherSpec");
+-            }
+-            CT_APPLICATION_DATA | CT_HANDSHAKE => {
+-                let plaintext = decrypt_record(&keys, true, server_seq, CT_HANDSHAKE, &payload)?;
+-                server_seq += 1;
+-
+-                if plaintext.len() >= 4 && plaintext[0] == HS_FINISHED {
+-                    let server_vd =
+-                        finished_verify_data(&master, b"server finished", &transcript, suite);
+-                    if plaintext[4..] == server_vd {
+-                        debug!("Server Finished verified!");
+-                    } else {
+-                        debug!("Server Finished verify_data mismatch (continuing anyway)");
+-                    }
+-                    break;
+-                }
+-            }
+-            _ => {
+-                debug!("Unexpected record type {ct} during handshake");
+-            }
+-        }
++    let (ct, change) = read_record(&mut stream).await?;
++    if ct != CT_CHANGE_CIPHER_SPEC || change != [1] {
++        return Err(invalid_handshake());
++    }
++    let (ct, payload) = read_record(&mut stream).await?;
++    if ct != CT_HANDSHAKE {
++        return Err(invalid_handshake());
++    }
++    let plaintext = decrypt_record(&keys, true, 0, ct, &payload)?;
++    // RFC 5246 section 7.4.9 includes the plaintext client Finished above.
++    let expected = finished_verify_data(&master, b"server finished", &transcript, suite);
++    if !bool::from(plaintext.ct_eq(&make_handshake(HS_FINISHED, &expected))) {
++        return Err(invalid_handshake());
+     }
+ 
+@@ -507,5 +446,5 @@ pub async fn tls_psk_handshake<S: AsyncRead + AsyncWrite + Unpin + Send>(
+         keys,
+         write_seq: 1, // seq 0 was used for client Finished
+-        read_seq: server_seq,
++        read_seq: 1,
+         read_buf: Vec::new(),
+         pending_record: Vec::new(),
+@@ -662,4 +601,5 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncWrite for TlsPskStrea
+         while !this.write_buf.is_empty() {
+             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
++                Poll::Ready(Ok(0)) => return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into())),
+                 Poll::Ready(Ok(n)) => {
+                     this.write_buf.drain(..n);
+@@ -670,4 +610,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncWrite for TlsPskStrea
+         }
+ 
++        if data.is_empty() { return Poll::Ready(Ok(0)); }
++
+         // Clamp to TLS max record size to avoid oversized records
+         let chunk = &data[..data.len().min(TLS_MAX_PLAINTEXT)];
+@@ -691,7 +633,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncWrite for TlsPskStrea
+             }
+             Poll::Pending => {
+-                // Buffer the entire record for later flush
++                // The buffered record owns the chunk, so the caller must advance.
+                 this.write_buf = record;
+-                Poll::Pending
++                Poll::Ready(Ok(chunk.len()))
+             }
+         }
+@@ -704,4 +646,5 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncWrite for TlsPskStrea
+         while !this.write_buf.is_empty() {
+             match Pin::new(&mut this.inner).poll_write(cx, &this.write_buf) {
++                Poll::Ready(Ok(0)) => return Poll::Ready(Err(std::io::ErrorKind::WriteZero.into())),
+                 Poll::Ready(Ok(n)) => {
+                     this.write_buf.drain(..n);
+@@ -715,5 +658,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + Sync> AsyncWrite for TlsPskStrea
+     }
+ 
+-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
++    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
++        std::task::ready!(self.as_mut().poll_flush(cx))?;
+         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+     }
+diff --git a/idevice/src/remote_pairing/tlv.rs b/idevice/src/remote_pairing/tlv.rs
+index 46412de..32bda17 100644
+--- a/idevice/src/remote_pairing/tlv.rs
++++ b/idevice/src/remote_pairing/tlv.rs
+@@ -46,4 +46,10 @@ pub struct TLV8Entry {
+ }
+ 
++impl Drop for TLV8Entry {
++    fn drop(&mut self) {
++        zeroize::Zeroize::zeroize(&mut self.data);
++    }
++}
++
+ pub fn collect_component_data(
+     entries: &[TLV8Entry],
+@@ -95,4 +101,7 @@ pub fn deserialize_tlv8(input: &[u8]) -> Result<Vec<TLV8Entry>, RemotePairingErr
+     }
+ 
++    if index != input.len() {
++        return Err(RemotePairingError::MalformedTlv);
++    }
+     Ok(result)
+ }
+diff --git a/idevice/src/remote_pairing/tunnel.rs b/idevice/src/remote_pairing/tunnel.rs
+index b66be37..fb96a28 100644
+--- a/idevice/src/remote_pairing/tunnel.rs
++++ b/idevice/src/remote_pairing/tunnel.rs
+@@ -65,5 +65,4 @@ pub async fn connect_tls_psk_tunnel_native<S: ReadWrite>(
+         .map_err(|e| IdeviceError::InternalError(e.to_string()))?;
+ 
+-    debug!("CDTunnel handshake response: {response:#?}");
+ 
+     let client_params =
+@@ -112,5 +111,4 @@ pub async fn connect_tls_psk_tunnel_native<S: ReadWrite>(
+     };
+ 
+-    debug!("CDTunnel established: {info:?}");
+ 
+     Ok(CdTunnel {
+diff --git a/idevice/src/services/core_device/mod.rs b/idevice/src/services/core_device/mod.rs
+index f39f510..db24e68 100644
+--- a/idevice/src/services/core_device/mod.rs
++++ b/idevice/src/services/core_device/mod.rs
+@@ -219,5 +219,4 @@ impl<R: ReadWrite> CoreDeviceServiceClient<R> {
+                 // its contents (commonly under "CoreDevice.error") so callers can
+                 // see why a feature invocation was rejected.
+-                warn!("XPC response did not have an output: {res:?}");
+                 return match res.get("CoreDevice.error") {
+                     Some(e) => Err(CoreDeviceError::DeviceError(format!("{e:?}")).into()),
+diff --git a/idevice/src/xpc/format.rs b/idevice/src/xpc/format.rs
+index afa8fe1..557a96d 100644
+--- a/idevice/src/xpc/format.rs
++++ b/idevice/src/xpc/format.rs
+@@ -534,5 +534,4 @@ impl XPCMessage {
+         };
+ 
+-        debug!("Decoded {res:#?}");
+         Ok(res)
+     }

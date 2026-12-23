@@ -27,11 +27,12 @@
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>ScreenCasting uses the local network to find and connect to your Windows PC for remote control or, on iPad, as a secondary display.</string>
+	<string>ScreenCasting uses the local network to find and control your Windows PC. You can also use your iPad as a second display or to view and control your iPhone.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_screencasting._tcp</string>
 		<string>_sc-remote._tcp</string>
+		<string>_remotepairing._tcp</string>
 	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>

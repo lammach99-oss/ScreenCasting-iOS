@@ -1,0 +1,419 @@
+use idevice::{
+    IdeviceError, ReadWrite, RsdService,
+    core_device::{
+        CallInfoBlob, CoreDeviceError, DisplayServiceClient, build_screen_audio_offer, build_screen_video_offer,
+        build_start_audio_parameters, build_start_video_parameters,
+    },
+    rsd::RsdHandshake,
+    tcp::handle::{AdapterHandle, UdpSocketHandle},
+};
+use tokio::time::{Duration, Instant, interval_at, timeout};
+use uuid::Uuid;
+
+use crate::{Error, Result, Worker, device, input, lock, protect};
+use std::sync::atomic::Ordering::SeqCst;
+use crate::feedback::Feedback;
+use crate::rtp::{Sequence, Video};
+
+type Display = DisplayServiceClient<Box<dyn ReadWrite>>;
+const AUDIO_PORT: u16 = 50000;
+const VIDEO_PORT: u16 = 50001;
+const FEATURES: u64 = 140;
+const SECOND: Duration = Duration::from_secs(1);
+
+struct Session {
+    audio: UdpSocketHandle,
+    video: UdpSocketHandle,
+    audio_feedback: Feedback,
+    video_feedback: Feedback,
+    started: Instant,
+}
+
+enum StreamState {
+    Idle,
+    Pending,
+    Active,
+}
+
+impl StreamState {
+    async fn request(
+        &mut self,
+        display: &mut Display,
+        params: idevice::xpc::Dictionary,
+    ) -> std::result::Result<plist::Value, IdeviceError> {
+        // Cancellation leaves an uncorrelated reply outstanding on this connection.
+        *self = Self::Pending;
+        let result = display.start_media_stream(params).await;
+        *self = match &result {
+            Ok(_) => Self::Active,
+            // stop_media_stream sends stopAll, including other controllers' streams.
+            Err(IdeviceError::CoreDevice(CoreDeviceError::DeviceError(_))
+                | IdeviceError::DeviceLocked) => Self::Idle,
+            Err(_) => Self::Pending,
+        };
+        result
+    }
+
+    async fn stop(
+        self,
+        display: Display,
+        reconnect: impl Future<Output = Result<Display>>,
+    ) -> Result<()> {
+        let mut display = match self {
+            Self::Idle => return Ok(()),
+            Self::Active => display,
+            Self::Pending => {
+                drop(display);
+                reconnect.await?
+            }
+        };
+        display.stop_media_stream().await.map_err(|e| device(e, Error::Lost))?;
+        let status = display.get_media_stream_server_status().await
+            .map_err(|e| device(e, Error::Lost))?;
+        if has_stream_config(&status) {
+            return Err(Error::Video);
+        }
+        Ok(())
+    }
+}
+
+// The display service exposes negotiated streamConfig while a session is live.
+fn has_stream_config(status: &plist::Value) -> bool {
+    match status {
+        plist::Value::Dictionary(d) => d.contains_key("streamConfig") || d.values().any(has_stream_config),
+        plist::Value::Array(a) => a.iter().any(has_stream_config),
+        _ => false,
+    }
+}
+
+async fn start(
+    adapter: &AdapterHandle,
+    display: &mut Display,
+    state: &mut StreamState,
+) -> Result<Session> {
+    let audio = adapter.bind_udp(0).await.map_err(|_| Error::Lost)?;
+    let video = adapter.bind_udp(0).await.map_err(|_| Error::Lost)?;
+    let host = adapter.host_ip().to_string();
+    let peer = adapter.peer_ip().to_string();
+    // Compatibility fields and controller feature mask from idevice's screen offer.
+    let info = CallInfoBlob {
+        call_id: 0,
+        client_version: 1,
+        device_type: "Mac17,7".into(),
+        framework_version: "2205.3.1".into(),
+        os_version: "25F71".into(),
+        device_name: None,
+        audio_device_uid: None,
+    };
+    let session = Uuid::new_v4();
+    let call_id = || Uuid::new_v4().to_string().to_uppercase();
+    let ours = (Uuid::new_v4().as_u128() as u32).max(1);
+    let audio_offer = build_screen_audio_offer(&call_id(), &info)
+        .map_err(|_| Error::Internal)?;
+    let video_offer = build_screen_video_offer(&call_id(), &info, ours)
+        .map_err(|_| Error::Internal)?;
+    let audio_params = build_start_audio_parameters(
+        &host, audio.local_port(), &peer, AUDIO_PORT, audio_offer, FEATURES, session,
+    );
+    let video_params = build_start_video_parameters(
+        &host, video.local_port(), &peer, VIDEO_PORT, video_offer, FEATURES, 1, session,
+    );
+    let audio_answer = state.request(display, audio_params).await
+        .map_err(|e| device(e, Error::Video))?;
+    let video_answer = state.request(display, video_params).await
+        .map_err(|e| device(e, Error::Video))?;
+    Ok(Session {
+        audio, video,
+        audio_feedback: Feedback::new(&audio_answer, 0, AUDIO_PORT, None),
+        video_feedback: Feedback::new(&video_answer, ours, VIDEO_PORT, Some(100)),
+        started: Instant::now(),
+    })
+}
+
+// Once synced, an idle encoder can send just RTCP. Start a new recovery
+// deadline only when video resumes, never from the last displayed picture.
+struct Watch {
+    last_packet: Instant,
+    waiting_since: Option<Instant>,
+}
+
+impl Watch {
+    fn new(start: Instant) -> Self {
+        Self { last_packet: start, waiting_since: Some(start) }
+    }
+
+    fn packet(&mut self, now: Instant) {
+        self.last_packet = now;
+        self.waiting_since.get_or_insert(now);
+    }
+
+    fn complete(&mut self, now: Instant) {
+        self.last_packet = now;
+        self.waiting_since = None;
+    }
+
+    fn probe(&self, now: Instant, report: Option<Instant>) -> bool {
+        let last = report.unwrap_or(self.last_packet).max(self.last_packet);
+        self.waiting_since.is_some_and(|start| now >= start + SECOND)
+            || now >= last + 10 * SECOND
+    }
+
+    fn stalled(&self, now: Instant, report: Option<Instant>) -> bool {
+        let last = report.unwrap_or(self.last_packet).max(self.last_packet);
+        now >= last + 30 * SECOND
+            || self.waiting_since.is_some_and(|start| now >= start + 10 * SECOND)
+    }
+}
+
+impl Session {
+    async fn receive(&mut self, worker: &Worker) -> Result<()> {
+        let shared = &worker.shared;
+        let mut audio = Sequence::default();
+        let mut video = Video::default();
+        let mut watch = Watch::new(self.started);
+        let mut tick = interval_at(self.started + SECOND, SECOND);
+        let mut batch = 0;
+        loop {
+            // Always yield to HID and cancellation, even for a saturated
+            // tunnel whose UDP receive futures never return Pending.
+            batch += 1;
+            if batch == 32 {
+                batch = 0;
+                tokio::task::yield_now().await;
+            }
+            tokio::select! {
+                _ = tick.tick() => {
+                    tick.reset();
+                    let now = Instant::now();
+                    if watch.stalled(now, self.video_feedback.last_report()) {
+                        return Err(Error::Video);
+                    }
+                    // At most one FIR per report interval, including explicit
+                    // requests and recovery from a missing marker or packet.
+                    let need = shared.take_request() || !video.synced
+                        || watch.probe(now, self.video_feedback.last_report());
+                    self.video_feedback.send(&self.video, &video.seq, need).await?;
+                    self.audio_feedback.send(&self.audio, &audio, false).await?;
+                }
+                dg = self.audio.recv() => {
+                    let dg = dg.map_err(|_| Error::Lost)?;
+                    if let Some(packet) = self.audio_feedback.parse(&dg.data) {
+                        audio.observe(packet.sequence_number);
+                    }
+                }
+                dg = self.video.recv() => {
+                    let dg = dg.map_err(|_| Error::Lost)?;
+                    let Some(packet) = self.video_feedback.parse(&dg.data) else { continue };
+                    let now = Instant::now();
+                    let previous = video.seq.expected;
+                    let frame = video.receive_checked(packet);
+                    {
+                        let mut stats = lock(&shared.stats);
+                        stats.missing_packets = video.seq.missing.min(u32::MAX.into()) as u32;
+                        stats.dropped_frames = video.dropped;
+                    }
+                    // Late or duplicate packets only adjust loss accounting.
+                    if previous == video.seq.expected {
+                        continue;
+                    }
+                    let Some(frame) = frame.filter(|f| f.picture) else {
+                        if !video.synced || video.in_progress() {
+                            watch.packet(now);
+                        } else {
+                            // Standalone parameter sets can precede a long idle.
+                            watch.complete(now);
+                        }
+                        continue;
+                    };
+                    watch.complete(now);
+                    {
+                        let mut stats = lock(&shared.stats);
+                        if stats.frames == 0 {
+                            stats.first_keyframe_ms = self.started.elapsed().as_millis() as u32;
+                        }
+                        stats.frames = stats.frames.saturating_add(1);
+                        stats.video_bytes = stats.video_bytes.saturating_add(frame.data.len() as u64);
+                    }
+                    worker.frame(&frame.data, frame.key, video.time);
+                    if frame.key && !shared.streaming.load(SeqCst) {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) async fn pump<R: ReadWrite>(
+    worker: &Worker,
+    receive: impl Future<Output = Result<()>>,
+    connect: impl Future<Output = Result<input::Hid<R>>>,
+    hid: &mut Option<input::Hid<R>>,
+) -> Result<()> {
+    // Preserve the decoder across HID startup. jktcp cannot service RTCP
+    // writes while establishing a TCP connection, so pause reception here.
+    tokio::pin!(receive);
+    tokio::select! {
+        biased;
+        _ = worker.shared.ready.notified() => {}
+        r = &mut receive => return r,
+    }
+    let clients = hid.insert(connect.await?);
+    worker.state(2);
+    tokio::select! {
+        r = receive => r,
+        r = input::run(&worker.shared, clients) => r,
+    }
+}
+
+pub(super) async fn run(
+    worker: &Worker,
+    adapter: &mut AdapterHandle,
+    rsd: &mut RsdHandshake,
+) -> Result<()> {
+    let shared = &worker.shared;
+    let mut display = tokio::select! {
+        biased;
+        _ = shared.cancelled() => return Ok(()),
+        r = timeout(10 * SECOND, Display::connect_rsd(adapter, rsd)) =>
+            r.map_err(|_| Error::Lost)?.map_err(|e| device(e, Error::DeveloperImage))?,
+    };
+    let mut state = StreamState::Idle;
+    let mut hid = None;
+    let work = async {
+        let mut media = timeout(15 * SECOND, start(adapter, &mut display, &mut state))
+            .await.map_err(|_| Error::Video)??;
+        let warm = media.started + Duration::from_millis(300);
+        pump(worker, media.receive(worker), input::connect(adapter, rsd, warm), &mut hid).await
+    };
+    let result = tokio::select! {
+        biased;
+        _ = shared.cancelled() => Ok(()),
+        result = protect(work) => result,
+    };
+    // Never race cancellation against cleanup. Keep the media stream active
+    // through both release attempts, even on timeout, failure or panic.
+    shared.streaming.store(false, SeqCst);
+    if let Some(mut hid) = hid {
+        hid.release().await;
+    }
+    let reconnect = async {
+        Display::connect_rsd(adapter, rsd).await.map_err(|e| device(e, Error::Lost))
+    };
+    let cleanup = timeout(Duration::from_millis(2400), state.stop(display, reconnect))
+        .await.unwrap_or(Err(Error::Lost));
+    result.and(cleanup)
+}
+
+#[cfg(test)]
+mod control_tests {
+    use super::*;
+    use idevice::xpc::XPCMessage;
+    use plist::{Dictionary, Value};
+    use tokio::io::{AsyncWriteExt, DuplexStream, duplex};
+
+    async fn connection() -> (Display, DuplexStream) {
+        let (client, peer) = duplex(16384);
+        (Display::from_stream(Box::new(client)).await.unwrap(), peer)
+    }
+
+    async fn reply(peer: &mut DuplexStream, key: &str, value: Value) {
+        let body = Value::Dictionary(Dictionary::from_iter([(key, value)]));
+        let msg = XPCMessage::new(None, Some(body.into()), None).encode(1).unwrap();
+        // HTTP/2 DATA on RemoteXPC reply channel 3.
+        peer.write_all(&(msg.len() as u32).to_be_bytes()[1..]).await.unwrap();
+        peer.write_all(&[0, 0, 0, 0, 0, 3]).await.unwrap();
+        peer.write_all(&msg).await.unwrap();
+    }
+
+    fn empty() -> Value {
+        Value::Dictionary(Dictionary::new())
+    }
+
+    #[tokio::test]
+    async fn stale_start_reply_cannot_acknowledge_stop() {
+        let (mut display, mut old) = connection().await;
+        let mut state = StreamState::Idle;
+        let pending = state.request(&mut display, Default::default());
+        assert!(timeout(Duration::from_millis(10), pending).await.is_err());
+        reply(&mut old, "CoreDevice.output", empty()).await;
+
+        let (fresh, mut peer) = connection().await;
+        reply(&mut peer, "CoreDevice.error", Value::from("refused")).await;
+        let stop = state.stop(display, async { Ok(fresh) });
+        assert_eq!(timeout(SECOND, stop).await.unwrap(), Err(Error::Lost));
+    }
+
+    #[tokio::test]
+    async fn cancelled_video_start_stops_and_checks_status_on_fresh_connection() {
+        let (mut display, mut old) = connection().await;
+        let mut state = StreamState::Idle;
+        reply(&mut old, "CoreDevice.output", empty()).await;
+        state.request(&mut display, Default::default()).await.unwrap();
+        tokio::select! {
+            biased;
+            _ = state.request(&mut display, Default::default()) => panic!("expected pending video"),
+            _ = std::future::ready(()) => {}
+        }
+        let (fresh, mut peer) = connection().await;
+        reply(&mut peer, "CoreDevice.output", empty()).await;
+        reply(&mut peer, "CoreDevice.output", empty()).await;
+        let stop = state.stop(display, async { Ok(fresh) });
+        assert_eq!(timeout(SECOND, stop).await.unwrap(), Ok(()));
+        let mut sent = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut sent).await.unwrap();
+        for feature in ["stopmediastream", "getmediastreamserverstatus"] {
+            assert!(sent.windows(feature.len()).any(|part| part == feature.as_bytes()));
+        }
+    }
+
+    async fn check_refusal(audio_started: bool) {
+        let (mut display, mut peer) = connection().await;
+        let mut state = StreamState::Idle;
+        if audio_started {
+            reply(&mut peer, "CoreDevice.output", empty()).await;
+            state.request(&mut display, Default::default()).await.unwrap();
+        }
+        reply(&mut peer, "CoreDevice.error", Value::from("refused")).await;
+        assert!(state.request(&mut display, Default::default()).await.is_err());
+        reply(&mut peer, "CoreDevice.error", Value::from("unexpected stop")).await;
+        assert_eq!(state.stop(display, async { panic!("unexpected reconnect") }).await, Ok(()));
+        let mut sent = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut sent).await.unwrap();
+        assert!(!sent.windows(7).any(|part| part == b"stopAll"));
+    }
+
+    #[tokio::test]
+    async fn refused_start_never_sends_stop_all() {
+        check_refusal(false).await;
+        check_refusal(true).await;
+    }
+
+    #[tokio::test]
+    async fn stop_checks_for_a_still_active_stream() {
+        let (display, mut peer) = connection().await;
+        reply(&mut peer, "CoreDevice.output", empty()).await;
+        let status = Dictionary::from_iter([("streamConfig", empty())]);
+        reply(&mut peer, "CoreDevice.output", Value::Dictionary(status)).await;
+        let result = StreamState::Active.stop(display, async { panic!("unexpected reconnect") }).await;
+        assert_eq!(result, Err(Error::Video));
+    }
+}
+
+#[test]
+fn sparse_static_screen_is_alive_but_silence_or_unrecoverable_loss_is_not() {
+    let start = Instant::now();
+    let later = start + 120 * SECOND;
+    let mut watch = Watch::new(start);
+    assert!(watch.stalled(start + 10 * SECOND, Some(start + 9 * SECOND)));
+    watch.complete(start + SECOND);
+    assert!(!watch.stalled(later, Some(later - SECOND)));
+    assert!(watch.stalled(later, None));
+    assert!(watch.probe(start + 12 * SECOND, None));
+    assert!(!watch.probe(later, Some(later - SECOND)));
+    watch.packet(later);
+    assert!(!watch.stalled(later + 9 * SECOND, None));
+    assert!(watch.stalled(later + 10 * SECOND, Some(later + 9 * SECOND)));
+    watch.complete(later + 11 * SECOND);
+    assert!(!watch.stalled(later + 35 * SECOND, None));
+}

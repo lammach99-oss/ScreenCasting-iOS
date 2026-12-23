@@ -1,0 +1,3 @@
+build_ios.sh text eol=lf
+prepare.sh text eol=lf
+patches/idevice.patch text eol=lf
