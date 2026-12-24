@@ -2626,7 +2626,9 @@ enum PhonePanelSection: String, CaseIterable {
                 if !network.adaptiveQualityAvailable {
                     Text(network.adaptiveQualityUnavailableReason).font(.footnote)
                 }
-                if !network.autoQualityEnabled {
+                if network.fixedRemoteBitrate {
+                    Text("H.264 uses a fixed bitrate.").font(.footnote)
+                } else if !network.autoQualityEnabled {
                     LabeledContent("Bitrate", value: String(format: "%.0f Mbps", bitrate))
                     Slider(value: $bitrate, in: 3...100, step: 1) {
                         Text("Bitrate")
@@ -2638,7 +2640,9 @@ enum PhonePanelSection: String, CaseIterable {
                 }
                 Divider()
                 LabeledContent("Rendered", value: String(format: "%.0f FPS", stream.currentFPS))
-                LabeledContent("Bitrate in use", value: String(format: "%.1f Mbps", network.effectiveBitrateMbps))
+                if !network.fixedRemoteBitrate {
+                    LabeledContent("Bitrate in use", value: String(format: "%.1f Mbps", network.effectiveBitrateMbps))
+                }
             }.padding()
         }
         .frame(width: 280)

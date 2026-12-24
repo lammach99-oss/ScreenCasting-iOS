@@ -1080,6 +1080,29 @@ final class SecureDesktopRecoveryTests: XCTestCase {
         return renderer
     }
 
+    @MainActor func testPadRemoteDrawCatchesUpOnlyWhenLookAheadIsDue() async throws {
+        var buffer: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 16, 16, kCVPixelFormatType_32BGRA, nil, &buffer), kCVReturnSuccess)
+        let pixel = try XCTUnwrap(buffer)
+        for remote in [false, true] {
+            let network = NetworkManager(capabilities: .init(family: .pad))
+            defer { network.stopForTesting() }
+            _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: remote)
+            await drain(network)
+            for mode in [PresentationCadenceMode.office, .game] {
+                let renderer = try bindSurface(network)
+                renderer.setPresentationMode(mode)
+                renderer.beginSession(generation: 7)
+                renderer.remotePresentationDeadline = { sequence, _, now in sequence == 2 ? now + 1 : now }
+                for sequence in UInt32(1)...2 { renderer.updateFrame(pixel, sequence: sequence, generation: 7) }
+                XCTAssertEqual(renderer.presentOrdinaryFocusFrameForTesting(), 1)
+                renderer.remotePresentationDeadline = { _, _, now in now }
+                for sequence in UInt32(3)...9 { renderer.updateFrame(pixel, sequence: sequence, generation: 7) }
+                XCTAssertEqual(renderer.presentOrdinaryFocusFrameForTesting(), remote ? 9 : 2)
+            }
+        }
+    }
+
     @MainActor func testPhoneAndPadSecureHandoffOnOneAuthenticatedConnection() async throws {
         for family in [ClientDeviceCapabilities.Family.phone, .pad] {
             let suite = UUID().uuidString

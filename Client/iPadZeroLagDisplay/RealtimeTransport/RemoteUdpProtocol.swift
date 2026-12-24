@@ -288,6 +288,7 @@ final class RemoteUdpHevcReceiver {
 
     private let ssrc: UInt32
     private let requiresCaptureTime: Bool
+    private let avc: Bool
     private let clock: () -> TimeInterval
     private struct Hole {
         let observed: TimeInterval
@@ -348,10 +349,11 @@ final class RemoteUdpHevcReceiver {
     private(set) var received = 0, lost = 0, late = 0, reordered = 0, duplicates = 0, invalid = 0
     var maxReorderDepth = 0
 
-    init(ssrc: UInt32, initialSequence: UInt16 = 1, requiresCaptureTime: Bool = false,
+    init(ssrc: UInt32, initialSequence: UInt16 = 1, requiresCaptureTime: Bool = false, avc: Bool = false,
          clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.ssrc = ssrc
         self.requiresCaptureTime = requiresCaptureTime
+        self.avc = avc
         highest = Int64(initialSequence) - 1
         next = Int64(initialSequence)
         self.clock = clock
@@ -524,8 +526,8 @@ final class RemoteUdpHevcReceiver {
             }
         }
         guard p.end else { return }
-        let idr = pictureType == 19 || pictureType == 20
-        if !discard && (pictureType == nil || fuOffset != nil || (irap && sets != 7) || independent != idr) {
+        let idr = avc ? pictureType == 5 : (pictureType == 19 || pictureType == 20)
+        if !discard && (pictureType == nil || fuOffset != nil || (irap && sets != (avc ? 3 : 7)) || independent != idr) {
             drop(.invalidPayload, at: now, events: &events)
         }
         if !discard && waiting && !irap { drop(.needsIrap, at: now, events: &events) }
@@ -544,7 +546,44 @@ final class RemoteUdpHevcReceiver {
         bytes.removeAll(keepingCapacity: true)
     }
 
+    // RFC 6184 single NAL or FU-A. Share the marked AU, repair and size limits with HEVC.
+    private func appendAVC(_ packet: RemoteUdpRtpPacket) -> Loss? {
+        let p = packet.payload
+        guard let header = p.first, header & 0x80 == 0 else { return .invalidPayload }
+        let nri = header & 0x60
+        let fu = header & 31 == 28
+        guard !fu || (p.count >= 3 && p[1] & 0x20 == 0) else { return .invalidPayload }
+        let type = Int((fu ? p[1] : header) & 31)
+        let start = !fu || p[1] & 0x80 != 0
+        let end = !fu || p[1] & 0x40 != 0
+        let body = p.dropFirst(fu ? 2 : 1)
+        guard type == 1 || (5...12).contains(type),
+              !(type == 5 || type == 7 || type == 8) || nri != 0,
+              !(type == 6 || type >= 9) || nri == 0,
+              !body.isEmpty || type == 6 || type >= 10,
+              !(fu && start && end), !packet.end || end,
+              start == (fuOffset == nil), start || (fuType == type && fuTid == nri) else { return .invalidPayload }
+        guard bytes.count + body.count + (start ? 5 : 0) <= 4 * 1024 * 1024 else { return .capacity }
+        if start {
+            if type == 7 || type == 8 {
+                guard pictureType == nil else { return .invalidPayload }
+                sets |= 1 << (type - 7)
+            }
+            if type == 1 || type == 5 {
+                if let pictureType, pictureType != type { return .invalidPayload }
+                pictureType = type
+                irap = type == 5
+            }
+            fuOffset = bytes.count
+            fuType = type
+            fuTid = nri
+            bytes.append(contentsOf: [0, 0, 0, 0, nri | UInt8(type)])
+        }
+        return appendBody(body, end: end)
+    }
+
     private func append(_ packet: RemoteUdpRtpPacket) -> Loss? {
+        if avc { return appendAVC(packet) }
         let p = packet.payload
         guard p.count >= 3, p[0] & 0x81 == 0, (1...7).contains(p[1]) else { return .invalidPayload }
         let fu = p[0] >> 1 == 49
@@ -568,6 +607,10 @@ final class RemoteUdpHevcReceiver {
             fuTid = p[1]
             bytes.append(contentsOf: [0, 0, 0, 0, UInt8(type << 1), p[1]])
         }
+        return appendBody(body, end: end)
+    }
+
+    private func appendBody(_ body: Data, end: Bool) -> Loss? {
         bytes.append(contentsOf: body)
         if end, let offset = fuOffset {
             bytes.storeLittleEndian(UInt32(bytes.count - offset - 4).byteSwapped, at: offset)

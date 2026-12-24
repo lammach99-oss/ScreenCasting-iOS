@@ -274,6 +274,9 @@ struct RemoteAVCStream {
     var preferencesSent = false
     private var pendingACK: Data?
     private var streaming = false
+    // Session permission for lane controls survives a context change.
+    private(set) var hasStartedTLSVideo = false
+    private(set) var verifiedTLSRestart = false
     private(set) var configuration: RemoteAVCConfiguration?
     private var source: RemoteInputContextCommand?
     private var decoder: UInt64?
@@ -287,6 +290,7 @@ struct RemoteAVCStream {
             guard configuration?.matches(context) != false else { return false }
             source = context
         }
+        verifiedTLSRestart = false
         needsRestart = true
         return true
     }
@@ -317,6 +321,7 @@ struct RemoteAVCStream {
 
     mutating func park() {
         decoder = nil
+        verifiedTLSRestart = false
         needsRestart = true
     }
 
@@ -334,6 +339,15 @@ struct RemoteAVCStream {
         guard streaming, let configuration,
               flags == (WireProtocol.videoFlagLengthPrefixed | (restart ? WireProtocol.videoFlagIDR : 0)),
               configuration.accepts(data, restart: restart) else { return .reject }
+        // A parked decoder drops the picture, but the peer has started valid TLS video.
+        if restart { hasStartedTLSVideo = true }
+        let admission = admitValidated(restart: restart, generation: generation, parked: parked)
+        if restart && admission == .decode { verifiedTLSRestart = true }
+        return admission
+    }
+
+    // UDP pins the same configuration and validates before activating its epoch.
+    mutating func admitValidated(restart: Bool, generation: UInt64, parked: Bool) -> Admission {
         if parked { return .drop }
         guard let decoder else { return .reject }
         if decoder != generation {

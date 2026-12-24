@@ -90,6 +90,26 @@ final class AccessUnitMailboxTests: XCTestCase {
         XCTAssertTrue(mailbox.waitingForIDR)
     }
 
+    func testReplacementRootRearmsFailureNotificationBeforeWriterDeadline() throws {
+        var now = 0.0
+        var losses = [AccessUnitDropReason]()
+        let mailbox = AccessUnitMailbox(clock: { now }, onPhoneRecovery: { _, reason in losses.append(reason) })
+        mailbox.beginSession(generation: 1)
+        func root(_ sequence: UInt32) throws -> DecodeTicket {
+            try XCTUnwrap(mailbox.publish(AccessUnit(owner: AccessUnitOwner(data: Data([0x65, 1])),
+                sequence: sequence, sessionGeneration: 1, isIDR: true, receivedAt: now, phoneCodec: .h264)))
+        }
+        _ = mailbox.complete(try root(1), succeeded: false)
+        now = 0.010
+        let replacement = try root(2)
+        now = 0.299
+        XCTAssertEqual(mailbox.expireIfNeeded(replacement)?.disposition, .failed)
+        XCTAssertEqual(losses, [.decodeFailed, .expired])
+        _ = mailbox.complete(try root(3), succeeded: true)
+        XCTAssertFalse(mailbox.waitingForIDR)
+        XCTAssertEqual(losses.count, 2)
+    }
+
     func testPhoneQueuedIDRRecoversFailedDecodeWithoutAnotherRequest() throws {
         var requests = 0
         let mailbox = AccessUnitMailbox(clock: { 0 }, onRecoveryNeeded: { requests += 1 })

@@ -1895,6 +1895,8 @@ final class VirtualDisplayRotationRecoveryTests: XCTestCase {
         let cases: [(UInt8, String)] = [
             (3, "End the Remote control session on the PC, then try casting again."),
             (4, "Restart ScreenCasting as administrator on the PC, or select Mirror, then try again."),
+            (1, "Could not apply this display mode."),
+            (2, "Could not apply this display mode."),
             (255, "Could not apply this display mode.")
         ]
         for (reason, message) in cases {
@@ -1906,6 +1908,8 @@ final class VirtualDisplayRotationRecoveryTests: XCTestCase {
             try await awaitFixtureCondition("display failure \(reason)") {
                 manager.displayConfigurationFailureMessage == message && !manager.isDisplayConfigurationPending
             }
+            XCTAssertEqual(manager.displayConfigurationFailureReason, DisplayConfigurationFailureReason(rawValue: reason) ?? .unknown)
+            XCTAssertEqual(manager.displayConfigurationFailureReason == .applyFailed, reason == 2)
         }
     }
 
@@ -1925,6 +1929,7 @@ final class VirtualDisplayRotationRecoveryTests: XCTestCase {
         try await awaitFixtureCondition("display retry pending") {
             manager.isDisplayConfigurationPending && manager.displayConfigurationFailureMessage == nil
         }
+        XCTAssertNil(manager.displayConfigurationFailureReason)
         feed.ready(.landscape, id: 2)
         try await awaitFixtureCondition("retried display ready") { manager.effectiveDisplayState != nil }
     }

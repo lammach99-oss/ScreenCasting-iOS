@@ -750,12 +750,13 @@ public class Renderer: NSObject, MTKViewDelegate {
     }
 
     #if targetEnvironment(simulator)
-    func presentOrdinaryFocusFrameForTesting() {
+    @discardableResult func presentOrdinaryFocusFrameForTesting() -> UInt32? {
         lock.lock()
         let frame = takeCadenceFrame()?.0
         lock.unlock()
-        guard let frame, case .ordinary = secureAdmission?(frame.identity.generation, frame.identity.sequence) ?? .ordinary else { return }
+        guard let frame, case .ordinary = secureAdmission?(frame.identity.generation, frame.identity.sequence) ?? .ordinary else { return nil }
         notifyPresentation(frame.identity, frame: frame.pixelBuffer, repeated: false) {}
+        return frame.identity.sequence
     }
 
     func selectedSecureDrawForTesting() -> (() -> Bool)? {
@@ -783,6 +784,8 @@ public class Renderer: NSObject, MTKViewDelegate {
     var onFramePresented: ((UInt32, UInt64, CGSize) -> Void)?
     // Only a device drawable with positive presentation time can complete a target handshake.
     var onRemoteTargetPresented: ((UInt32, UInt64, CGSize) -> Void)?
+    weak var remoteVideoTiming: RemoteVideoPresentationTiming?
+    var preferLatestRemote: (() -> Bool)?
     var remotePresentationDeadline: ((UInt32, UInt64, TimeInterval) -> TimeInterval)?
     public var onFrameRendered: ((UInt32, UInt64) -> Void)?
     public var onDrawableCommitted: ((UInt32, UInt64) -> Void)?
@@ -1080,6 +1083,7 @@ public class Renderer: NSObject, MTKViewDelegate {
                     pixelBuffer: pixelBuffer,
                     identity: identity)
                 gameOffer = gameHandoff.offer(identity)
+                remoteVideoTiming?.retainForPresentation(ready: gameHandoff.ready, lookAhead: gameHandoff.lookAhead)
                 if gameReadyFrame == nil {
                     gameReadyFrame = frame
                 } else if gameLookAheadFrame == nil {
@@ -1090,6 +1094,7 @@ public class Renderer: NSObject, MTKViewDelegate {
             } else if presentationCadenceMode == .office,
                       let identity = freshness.takePending() {
                 let result = officeHandoff.offer(identity)
+                remoteVideoTiming?.retainForPresentation(ready: officeHandoff.ready, lookAhead: officeHandoff.lookAhead)
                 let frame = OfficeFrame(
                     pixelBuffer: pixelBuffer,
                     identity: identity)
@@ -1139,6 +1144,25 @@ public class Renderer: NSObject, MTKViewDelegate {
     }
 
     private func takeCadenceFrame() -> (GameFrame, DrawKind)? {
+        // At equal source and panel cadence a full look-ahead slot otherwise
+        // stays full forever. Skip only already decoded, due Remote frames.
+        let newer = presentationCadenceMode == .game ? gameHandoff.lookAhead : officeHandoff.lookAhead
+        if let newer, adaptiveAwaitingPresentation == nil, secureFrame == nil,
+           preferLatestRemote?() == true, freshness.isCurrent(newer) {
+            let now = CACurrentMediaTime()
+            if (remotePresentationDeadline?(newer.sequence, newer.generation, now) ?? now) <= now {
+                if presentationCadenceMode == .game {
+                    _ = gameHandoff.take(currentGeneration: newer.generation)
+                    gameReadyFrame = gameLookAheadFrame
+                    gameLookAheadFrame = nil
+                } else {
+                    _ = officeHandoff.take(currentGeneration: newer.generation)
+                    officeReadyFrame = officeLookAheadFrame
+                    officeLookAheadFrame = nil
+                }
+                cadenceCounters.record(.pendingReplaced)
+            }
+        }
         let drawSelection: (GameFrame, DrawKind)?
         if presentationCadenceMode == .game,
            let generation = freshness.sessionGeneration {

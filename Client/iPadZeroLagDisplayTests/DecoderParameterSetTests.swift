@@ -5,6 +5,76 @@ import CoreVideo
 
 final class DecoderParameterSetTests: XCTestCase {
     #if targetEnvironment(simulator)
+    func testPadRemoteDrainsPhotoBurstButCastingKeepsOneDependent() throws {
+        var buffer: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 2, 2, kCVPixelFormatType_32BGRA, nil, &buffer), kCVReturnSuccess)
+        let pixel = try XCTUnwrap(buffer)
+        let config = try XCTUnwrap(RemoteAVCConfiguration(remoteAVCConfig))
+        let sets = Data([0,0,0,13]) + config.sps + Data([0,0,0,4]) + config.pps
+        for (remote, avc, count) in [(true, false, 3), (true, true, 3), (true, false, 16),
+                                     (true, true, 16), (false, false, 3)] {
+            let network = NetworkManager(capabilities: .init(family: .pad))
+            defer { network.stopForTesting() }
+            network.controlSendForAudioTesting = { _, done in done(nil) }
+            _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: remote)
+            let decoder = network.decoderForTesting
+            network.beginTransferWriterForTesting()
+            if avc {
+                decoder.replaceAVCFormatForTesting = { _, _ in true }
+                network.beginRemoteMonitorForTesting(acceptedFeatures: 0x04000003, offerAVC: true)
+                for _ in 0..<128 { if network.writerIdleForTesting { break } }
+                network.receiveIdentityWireForTesting(type: .videoConfigV2, payload: remoteAVCConfig)
+                for _ in 0..<128 { if network.writerIdleForTesting { break } }
+                XCTAssertTrue(network.writerIdleForTesting)
+                XCTAssertFalse(decoder.usingHEVCForTesting)
+            }
+            XCTAssertTrue(decoder.configureRefreshRate(120))
+            let submitted = DispatchSemaphore(value: 0), finish = DispatchSemaphore(value: 0)
+            var decoded = [UInt32]()
+            decoder.submitDecodeForTesting = { sequence in
+                decoded.append(sequence)
+                if sequence == 1 {
+                    submitted.signal()
+                    XCTAssertEqual(finish.wait(timeout: .now() + 5), .success)
+                }
+                return pixel
+            }
+            func receive(_ sequence: UInt32, at time: TimeInterval) {
+                network.networkQueueForTesting.sync { network.connectionVideoReceivedAtForTesting = time }
+                var payload = avc ? Data([0,0,0,5,65,226,40,7,140]) : Data([0,0,0,3,2,1,128])
+                if sequence == 1 {
+                    payload = avc ? sets : Data()
+                    let size = 1_410_000 - payload.count - 4
+                    let offset = payload.count
+                    payload.append(Data(count: 4))
+                    payload.storeLittleEndian(UInt32(size).byteSwapped, at: offset)
+                    payload.append(avc ? Data([101,184,74]) : Data([38,1,128]))
+                    payload.append(Data(repeating: 1, count: size - 3))
+                }
+                network.receiveIdentityWireForTesting(type: .video, payload: payload,
+                    flags: WireProtocol.videoFlagLengthPrefixed | (sequence == 1 ? WireProtocol.videoFlagIDR : 0),
+                    sequence: sequence)
+            }
+            decoder.setMailboxClockForTesting(to: 105.9103)
+            receive(1, at: 105.9101)
+            XCTAssertEqual(submitted.wait(timeout: .now() + 2), .success)
+            receive(2, at: 105.9103)
+            decoder.setMailboxClockForTesting(to: 105.9126)
+            for sequence in UInt32(3)...UInt32(count) { receive(sequence, at: 105.9126) }
+            // The first delta was already over the 120 Hz budget at 105.9195.
+            decoder.setMailboxClockForTesting(to: 105.9200)
+            finish.signal()
+            for _ in 0...count { decoder.sessionQueueForTesting.sync {} }
+            XCTAssertEqual(decoded, remote ? Array(UInt32(1)...UInt32(count)) : [1])
+            if remote {
+                decoder.setMailboxClockForTesting(to: 105.937)
+                receive(17, at: 105.937)
+                decoder.sessionQueueForTesting.sync {}
+                XCTAssertEqual(decoded.last, 17)
+            }
+        }
+    }
+
     func testChangedParametersOnDependentWaitForIDRWithoutRepeatedSets() throws {
         var buffer: CVPixelBuffer?
         XCTAssertEqual(CVPixelBufferCreate(nil, 2, 2, kCVPixelFormatType_32BGRA, nil, &buffer), kCVReturnSuccess)
@@ -390,6 +460,41 @@ extension DecoderParameterSetTests {
     }
 
     #if targetEnvironment(simulator)
+    func testRemoteAVCAllowsOnlyHeaderOnlyAncillaryNALsAlongsidePictures() throws {
+        let decoder = DecoderManager()
+        defer { decoder.invalidate() }
+        let config = try XCTUnwrap(RemoteAVCConfiguration(remoteAVCConfig))
+        decoder.replaceAVCFormatForTesting = { _, _ in true }
+        XCTAssertTrue(decoder.configureH264(sps: config.sps, pps: config.pps))
+        var buffer: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 2, 2, kCVPixelFormatType_32BGRA, nil, &buffer), kCVReturnSuccess)
+        let pixel = try XCTUnwrap(buffer)
+        decoder.setMailboxClockForTesting(to: 10)
+        var submitted = [UInt32]()
+        decoder.submitDecodeForTesting = { submitted.append($0); return pixel }
+        let sets = Data([0,0,0,13]) + config.sps + Data([0,0,0,4]) + config.pps
+        let idr = Data([0,0,0,3,101,184,74])
+        let delta = Data([0,0,0,5,65,226,40,7,140])
+        for header: UInt8 in [6, 10, 11, 12] {
+            let extra = Data([0,0,0,1,header])
+            XCTAssertNil(LengthPrefixedNALScanner.ranges(in: extra + delta))
+            let unit = header == 6 ? sets + extra + idr : delta + extra
+            XCTAssertTrue(config.accepts(unit, restart: header == 6))
+            decoder.processInputData(unit, sequence: UInt32(header), isIDR: header == 6,
+                isLengthPrefixed: true, receivedAt: 10, phoneCodec: .h264)
+            decoder.sessionQueueForTesting.sync {}
+        }
+        XCTAssertEqual(submitted, [6, 10, 11, 12])
+        for header: UInt8 in [0x41, 0x65, 0x67, 0x68, 9, 0x66, 0x86] {
+            let empty = Data([0,0,0,1,header])
+            XCTAssertFalse(config.accepts(empty + delta, restart: false))
+            decoder.processInputData(sets + empty, sequence: UInt32(header), isIDR: true,
+                isLengthPrefixed: true, receivedAt: 10, phoneCodec: .h264)
+            decoder.sessionQueueForTesting.sync {}
+        }
+        XCTAssertEqual(submitted, [6, 10, 11, 12])
+    }
+
     func testRemoteAVCStaleSuccessfulDecodeCannotUnlockReconnectedDecoder() throws {
         let decoder = DecoderManager()
         defer { decoder.invalidate() }

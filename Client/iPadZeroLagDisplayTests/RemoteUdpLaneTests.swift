@@ -1,3 +1,6 @@
+import CoreGraphics
+import CoreVideo
+import MetalKit
 import Network
 import XCTest
 @testable import iPadCasting
@@ -735,6 +738,72 @@ final class RemoteUdpLaneTests: XCTestCase {
         ])
     }
 
+    @MainActor func testTimedRemoteRetainsReadyAndLookAheadAcrossFullDecoderQueue() throws {
+        let session = try Session()
+        defer { session.stop() }
+        let network = session.network, decoder = network.decoderForTesting
+        network.remoteAudioOutputForTesting = { _, _ in }
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 0x203, requestRemoteAudio: true)
+        let state = RemoteAudioProtocol.Message.state(phase: .streaming, reason: .none, requestId: 0,
+                                                      audioEpoch: 1, startUs: 1_000_000)
+        network.receiveIdentityWireForTesting(type: .remoteAudioState, payload: try XCTUnwrap(RemoteAudioProtocol.encode(state)))
+        let generation = decoder.currentSessionGeneration
+        let view = MTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
+        guard let renderer = Renderer(metalView: view) else { throw XCTSkip("Metal unavailable") }
+        network.bindSecureRenderer(renderer)
+        renderer.setPresentationMode(.office)
+        renderer.beginSession(generation: generation)
+        var buffer: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 2, 2, kCVPixelFormatType_32BGRA, nil, &buffer), kCVReturnSuccess)
+        let pixel = try XCTUnwrap(buffer)
+        decoder.replaceHEVCFormatForTesting = { _, _, _ in true }
+        decoder.setMailboxClockForTesting(to: 10)
+        network.networkQueueForTesting.sync { network.connectionVideoReceivedAtForTesting = 10 }
+        network.setRemoteAudioClockForTesting(.init(captureUs: 1_000_000, playoutAt: 10))
+        let started = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        decoder.submitDecodeForTesting = { sequence in
+            if sequence == 3 {
+                started.signal()
+                XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+            }
+            return pixel
+        }
+        decoder.onFrameDecoded = { renderer.updateFrame($0, sequence: $1, generation: $2) }
+        func send(_ sequence: UInt32) throws {
+            let bytes = try LaneFixtures.vector(sequence == 1 ? "idrAU" : "deltaAU")
+            let unit = RemoteAudioProtocol.Message.timedVideo(videoFlags: sequence == 1 ? 3 : 2,
+                frameSequence: sequence, totalBytes: UInt32(bytes.count), offset: 0,
+                captureUs: 1_000_000 + UInt64(sequence) * 1000, fragment: bytes)
+            network.receiveIdentityWireForTesting(type: .remoteTimedVideo,
+                payload: try XCTUnwrap(RemoteAudioProtocol.encode(unit, sequence: sequence)), sequence: sequence)
+        }
+        func deadline(_ sequence: UInt32) -> TimeInterval {
+            network.remoteVideoPresentationDeadline(sequence: sequence, generation: generation, now: 10)
+        }
+        for sequence in UInt32(1)...2 {
+            try send(sequence)
+            decoder.sessionQueueForTesting.sync {}
+        }
+        try send(3)
+        XCTAssertEqual(started.wait(timeout: .now() + 2), .success)
+        for sequence in UInt32(4)...18 { try send(sequence) }
+        for sequence in UInt32(1)...18 {
+            XCTAssertEqual(deadline(sequence), 10 + Double(sequence) / 1000, accuracy: 0.000001)
+        }
+        XCTAssertEqual(network.remoteVideoPresentationDeadline(sequence: 1, generation: generation &+ 1, now: 10), 10)
+        release.signal()
+        for _ in 3...18 { decoder.sessionQueueForTesting.sync {} }
+        // Keep the first frame ready while the decoder overwrites look-ahead repeatedly.
+        for sequence in UInt32(19)...40 {
+            try send(sequence)
+            decoder.sessionQueueForTesting.sync {}
+        }
+        XCTAssertEqual(deadline(1), 10.001, accuracy: 0.000001)
+        XCTAssertEqual(deadline(40), 10.040, accuracy: 0.000001)
+        XCTAssertEqual(deadline(2), 10)
+    }
+
     func testStreamingOnActiveLaneKeepsTimedUDPAndRetiresLegacyUDP() throws {
         try checkStreamingCutover(timed: true, streamBeforeCommit: false)
         try checkStreamingCutover(timed: false, streamBeforeCommit: false)
@@ -989,6 +1058,330 @@ final class RemoteUdpLaneTests: XCTestCase {
         return session.network.remoteVideo?.status
     }
 
+    // AvcDecoderTests.AvcUdpFixture, with the same decoder framing on both lanes.
+    private let avcConfigBytes = Data([2,0,73,0,2,1,66,30, 9,0,0,0,0,0,0,0,
+            64,1,192,0,64,1,192,0, 60,0,1,0,192,198,45,0,
+            8,1,1,1,13,1,4,2, 1,0,0,0,13,0,4,0, 0,0,0,0,0,0,0,0,
+            103,66,192,30,218,5,6,105,184,8,104,8,16,104,206,60,128])
+
+    @MainActor private func beginAVC(_ session: Session, token: UInt64) throws -> Data {
+        let config = try XCTUnwrap(RemoteAVCConfiguration(avcConfigBytes))
+        let network = session.network
+        ClientStreamSettingsStore.saveRemoteVideo(.compatibility, hostID: Data(count: 16), defaults: session.defaults)
+        network.decoderForTesting.replaceAVCFormatForTesting = { $0 == config.sps && $1 == config.pps }
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 0x14040003, requestUDP: true, offerAVC: true)
+        session.drain()
+        network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: token,
+            desktopEpoch: 1, left: 0, top: 0, width: 320, height: 192), keyframe: false)
+        network.receiveIdentityWireForTesting(type: .videoConfigV2, payload: avcConfigBytes)
+        session.drain()
+        XCTAssertEqual(network.remoteKeyboardGeneration, session.generation)
+        let sets = Data([0,0,0,13]) + config.sps + Data([0,0,0,4]) + config.pps
+        return sets + Data([0,0,0,244,101,184,74]) + Data(repeating: 39, count: 240) + Data([128])
+    }
+
+    @MainActor func testAVCEarlyOfferGrantsOnlyMatchingRetryAfterContextRestart() throws {
+        let bytes = try freshOffer(1)
+        let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(bytes))
+        let old = try XCTUnwrap(RemoteUdpProtocol.Offer(freshOffer(0)))
+        let schedule = try XCTUnwrap(RemoteUdpProtocol.Control(.retryScheduled))
+        let reply = try XCTUnwrap(RemoteUdpProtocol.Control(.retryAccepted)).encode(for: offer)
+        for scheduleFirst in [false, true] {
+            let session = try Session()
+            defer { session.stop() }
+            let network = session.network
+            let restart = try beginAVC(session, token: offer.contextToken &- 1)
+            var frames = [UInt32]()
+            network.captureTargetDecodeForTesting = { _, sequence, _ in frames.append(sequence) }
+            network.receiveIdentityWireForTesting(type: .video, payload: restart, flags: 3, sequence: 40)
+            network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: offer.contextToken,
+                desktopEpoch: 1, left: 0, top: 0, width: 320, height: 192), keyframe: false)
+            session.receive(try freshOffer(0))
+            session.receive(bytes)
+            session.receive(schedule.encode(for: old))
+            var invalid = schedule.encode(for: offer)
+            invalid[44] = 1
+            session.receive(invalid)
+            if scheduleFirst { session.receive(schedule.encode(for: offer)) }
+            XCTAssertTrue(session.writes.isEmpty)
+            XCTAssertNil(session.socket.receive)
+            network.receiveIdentityWireForTesting(type: .video, payload: restart, flags: 3, sequence: 41)
+            session.drain()
+            XCTAssertEqual(frames, [40, 41])
+            XCTAssertEqual(session.writes, scheduleFirst ? [reply] : [])
+            session.receive(schedule.encode(for: offer))
+            session.receive(schedule.encode(for: offer))
+            XCTAssertEqual(session.writes, [reply])
+            XCTAssertNil(session.socket.receive)
+            session.receive(try freshOffer(2))
+            XCTAssertNotNil(session.socket.receive)
+        }
+    }
+
+    @MainActor func testAVCDeferredRetryRechecksAuthorityAtWriterAdmission() throws {
+        let session = try Session()
+        defer { session.stop() }
+        let network = session.network
+        let bytes = try freshOffer(0)
+        let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(bytes))
+        let restart = try beginAVC(session, token: offer.contextToken)
+        network.captureTargetDecodeForTesting = { _, _, _ in }
+        network.receiveIdentityWireForTesting(type: .video, payload: restart, flags: 3, sequence: 40)
+        network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: offer.contextToken &+ 1,
+            desktopEpoch: 1, left: 0, top: 0, width: 320, height: 192), keyframe: false)
+        session.receive(bytes) // Stale context only permits retaining the public header.
+        network.receiveIdentityWireForTesting(type: .video, payload: restart, flags: 3, sequence: 41)
+        session.drain()
+        session.holdPing = true
+        _ = network.fillRecoveryWriterForTesting(count: 1)
+        let release = try XCTUnwrap(session.heldPing)
+        let schedule = try XCTUnwrap(RemoteUdpProtocol.Control(.retryScheduled)).encode(for: offer)
+        network.receiveIdentityWireForTesting(type: .remoteUdpLane, payload: schedule)
+        network.setRemoteUDP(false, generation: session.generation)
+        XCTAssertFalse(network.writerIdleForTesting)
+        release(nil)
+        session.drain()
+        XCTAssertTrue(session.writes.isEmpty)
+        session.prefer(true)
+        let reply = try XCTUnwrap(RemoteUdpProtocol.Control(.retryAccepted)).encode(for: offer)
+        XCTAssertEqual(session.writes, [reply])
+        XCTAssertNil(session.socket.receive)
+    }
+
+    @MainActor func testParkedFirstAVCIDRAllowsControlButOnlyResumeRestartAllowsUDP() throws {
+        let session = try Session()
+        defer { session.stop() }
+        let network = session.network
+        let bytes = try freshOffer(0)
+        let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(bytes))
+        network.enterFocusMode()
+        let restart = try beginAVC(session, token: offer.contextToken)
+        var frames = [UInt32]()
+        network.captureTargetDecodeForTesting = { _, sequence, _ in frames.append(sequence) }
+        network.receiveIdentityWireForTesting(type: .video, payload: restart, flags: 3, sequence: 40)
+        XCTAssertEqual(network.remoteKeyboardGeneration, session.generation)
+        session.receive(bytes)
+        session.receive(try XCTUnwrap(RemoteUdpProtocol.Control(.retryScheduled)).encode(for: offer))
+        XCTAssertEqual(network.remoteKeyboardGeneration, session.generation)
+        XCTAssertFalse(network.remoteInputReadyForTesting)
+        XCTAssertTrue(frames.isEmpty)
+        XCTAssertTrue(session.writes.isEmpty)
+        XCTAssertNil(session.socket.receive)
+        network.leaveFocusMode()
+        session.receive(try freshOffer(1))
+        XCTAssertNil(session.socket.receive)
+        network.receiveIdentityWireForTesting(type: .video, payload: restart, flags: 3, sequence: 41)
+        session.receive(try XCTUnwrap(RemoteUdpProtocol.Control(.retryScheduled)).encode(for: offer))
+        XCTAssertEqual(frames, [41])
+        XCTAssertTrue(session.writes.isEmpty)
+        session.receive(try freshOffer(2))
+        XCTAssertNotNil(session.socket.receive)
+    }
+
+    @MainActor func testParkedAVCKeepsScheduledRetryUntilResumeRestart() throws {
+        for scheduleBeforePark in [false, true] {
+            let session = try Session()
+            defer { session.stop() }
+            let network = session.network
+            let bytes = try freshOffer(0)
+            let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(bytes))
+            let schedule = try XCTUnwrap(RemoteUdpProtocol.Control(.retryScheduled)).encode(for: offer)
+            let reply = try XCTUnwrap(RemoteUdpProtocol.Control(.retryAccepted)).encode(for: offer)
+            let restart = try beginAVC(session, token: offer.contextToken)
+            network.captureTargetDecodeForTesting = { _, _, _ in }
+            network.receiveIdentityWireForTesting(type: .video, payload: restart, flags: 3, sequence: 40)
+            network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: offer.contextToken &+ 1,
+                desktopEpoch: 1, left: 0, top: 0, width: 320, height: 192), keyframe: false)
+            session.receive(bytes)
+            if scheduleBeforePark { session.receive(schedule) }
+            network.enterFocusMode()
+            session.drain()
+            if !scheduleBeforePark { session.receive(schedule) }
+            network.receiveIdentityWireForTesting(type: .video, payload: restart, flags: 3, sequence: 41)
+            session.drain()
+            XCTAssertTrue(session.writes.isEmpty)
+            network.leaveFocusMode()
+            session.drain()
+            XCTAssertTrue(session.writes.isEmpty)
+            network.receiveIdentityWireForTesting(type: .video, payload: restart, flags: 3, sequence: 42)
+            session.drain()
+            XCTAssertEqual(session.writes, [reply])
+            XCTAssertNil(session.socket.receive)
+        }
+    }
+
+    @MainActor func testParkedAVCDeltaDoesNotAuthorizeUDPControl() throws {
+        let session = try Session()
+        defer { session.stop() }
+        let bytes = try freshOffer(0)
+        let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(bytes))
+        session.network.enterFocusMode()
+        _ = try beginAVC(session, token: offer.contextToken)
+        session.network.receiveIdentityWireForTesting(type: .video, payload: Data([0,0,0,5,65,226,40,7,140]),
+                                                      flags: 2, sequence: 40)
+        XCTAssertEqual(session.network.remoteKeyboardGeneration, session.generation)
+        session.receive(bytes)
+        XCTAssertNotEqual(session.network.remoteKeyboardGeneration, session.generation)
+        XCTAssertNil(session.socket.receive)
+    }
+
+    @MainActor func testAVCLaneNeedsTLSRestartPinsSetsAndRestoresTCP() async throws {
+        let configBytes = avcConfigBytes
+        let config = try XCTUnwrap(RemoteAVCConfiguration(configBytes))
+        let idr = Data([101,184,74]) + Data(repeating: 39, count: 240) + Data([128])
+        let sets = Data([0,0,0,13]) + config.sps + Data([0,0,0,4]) + config.pps
+        let restart = sets + Data([0,0,0,244]) + idr
+        let delta = Data([0,0,0,5,65,226,40,7,140])
+        let bytes = try freshOffer(0)
+        let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(bytes))
+        for scenario in ["early", "renewed", "retiring", "changed", "desktop", "badTCP", "switch"] {
+            let session = try Session()
+            defer { session.stop() }
+            let network = session.network
+            ClientStreamSettingsStore.saveRemoteVideo(.compatibility, hostID: Data(count: 16), defaults: session.defaults)
+            network.decoderForTesting.replaceAVCFormatForTesting = { $0 == config.sps && $1 == config.pps }
+            network.beginRemoteMonitorForTesting(acceptedFeatures: 0x14040003, requestUDP: true, offerAVC: true)
+            session.drain()
+            network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: offer.contextToken,
+                desktopEpoch: 1, left: 0, top: 0, width: 320, height: 192), keyframe: false)
+            network.receiveIdentityWireForTesting(type: .videoConfigV2, payload: configBytes)
+            session.drain()
+            XCTAssertFalse(network.decoderForTesting.usingHEVCForTesting)
+            var frames = [Data](), generations = [UInt64]()
+            network.captureTargetDecodeForTesting = { data, _, generation in
+                frames.append(data)
+                generations.append(generation)
+            }
+            if scenario == "early" {
+                session.receive(bytes)
+                XCTAssertNil(session.socket.receive)
+                XCTAssertTrue(session.writes.isEmpty)
+                continue
+            }
+            network.receiveIdentityWireForTesting(type: .video, payload: restart, flags: 3, sequence: 40)
+            if scenario == "renewed" {
+                var renewed = try freshOffer(1)
+                let token = offer.contextToken &+ 1
+                renewed.storeLittleEndian(token, at: 120)
+                network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: token,
+                    desktopEpoch: 1, left: 0, top: 0, width: 320, height: 192), keyframe: false)
+                session.receive(renewed)
+                XCTAssertNil(session.socket.receive)
+                XCTAssertTrue(session.writes.isEmpty)
+                XCTAssertEqual(network.remoteKeyboardGeneration, session.generation)
+                network.receiveIdentityWireForTesting(type: .video, payload: restart, flags: 3, sequence: 41)
+                session.receive(renewed)
+                XCTAssertNotNil(session.socket.receive)
+                XCTAssertEqual(frames, [restart, restart])
+
+                // A retry scheduled while the probe retires must wake on the next TLS root.
+                let probe = try XCTUnwrap(RemoteUdpProtocol.Offer(renewed))
+                network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: token &+ 1,
+                    desktopEpoch: 1, left: 0, top: 0, width: 320, height: 192), keyframe: false)
+                session.receive(try XCTUnwrap(RemoteUdpProtocol.Control(.retryScheduled)).encode(for: probe))
+                XCTAssertEqual(session.writes.last, try XCTUnwrap(RemoteUdpProtocol.Control(.abort)).encode(for: probe))
+                XCTAssertFalse(network.fastUdpTimerForTesting)
+                network.receiveIdentityWireForTesting(type: .video, payload: restart, flags: 3, sequence: 42)
+                XCTAssertTrue(network.fastUdpTimerForTesting)
+                network.tickRemoteUDPForTesting(at: 1)
+                session.drain()
+                XCTAssertEqual(session.writes.last, try XCTUnwrap(RemoteUdpProtocol.Control(.retryAccepted)).encode(for: probe))
+                continue
+            }
+            try session.commit(bytes)
+            if scenario == "retiring" {
+                network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: offer.contextToken &+ 1,
+                    desktopEpoch: 1, left: 0, top: 0, width: 320, height: 192), keyframe: false)
+                session.drain()
+                let fallback = try XCTUnwrap(RemoteUdpProtocol.Control(.fallback)).encode(for: offer)
+                XCTAssertEqual(session.writes.last, fallback)
+                session.receive(fallback)
+                XCTAssertEqual(session.writes.last, try XCTUnwrap(RemoteUdpProtocol.Control(.restored)).encode(for: offer))
+                session.receive(try XCTUnwrap(RemoteUdpProtocol.Control(.restored)).encode(for: offer))
+                network.receiveIdentityWireForTesting(type: .video, payload: restart, flags: 3, sequence: 41)
+                XCTAssertEqual(frames, [restart, restart])
+                continue
+            }
+            let probing = await publishedStatus(session)
+            XCTAssertEqual(probing, "H.264 over TCP. Trying UDP.")
+            let sender = try SrtpSession(key: bytes.subdata(in: 64..<80), salt: bytes.subdata(in: 80..<92), ssrc: offer.hostSSRC)
+            let peer = try XCTUnwrap(network.remoteUdpPeerForTesting)
+            var sps = config.sps
+            if scenario == "changed" { sps[1] ^= 1 }
+            func send(_ sequence: UInt8, _ flags: UInt8, _ nal: Data) throws {
+                var packet = Data([0x90, 96, 0, sequence, 0,0,0,1,
+                    0,0,0,0,0xbe,0xde,0,1,0x20,flags,0,0])
+                if flags & 64 != 0 { packet[1] |= 128 }
+                if sequence == 4 { packet[7] = 2 }
+                packet.storeLittleEndian(offer.hostSSRC.bigEndian, at: 8)
+                packet.append(nal)
+                let length = packet.count
+                packet.append(Data(count: RemoteUdpProtocol.tagSize))
+                _ = try sender.protectRtp(&packet, plaintextLength: length)
+                network.networkQueueForTesting.sync { session.socket.receive?(.datagram(packet, peer)) }
+            }
+            try send(1, 0xa0, sps)
+            try send(2, 0x20, config.pps)
+            XCTAssertEqual(frames, [restart])
+            try send(3, 0x60, idr)
+            if scenario == "changed" {
+                XCTAssertEqual(frames, [restart])
+                XCTAssertTrue(session.socket.closed)
+                continue
+            }
+            XCTAssertFalse(network.decoderForTesting.usingHEVCForTesting)
+            network.receiveIdentityWireForTesting(type: .video, payload: delta, flags: 2, sequence: 45)
+            try send(4, 0xc0, Data(delta.dropFirst(4)))
+            XCTAssertEqual(frames, [restart, restart, delta])
+            guard generations.count == 3 else { continue }
+            let size = CGSize(width: 320, height: 192)
+            network.recordCapturePresentation(sequence: 40, generation: generations[0], sourceSize: size)
+            XCTAssertFalse(network.remoteInputReadyForTesting)
+            network.recordCapturePresentation(sequence: 42, generation: generations[2], sourceSize: size)
+            XCTAssertTrue(network.remoteInputReadyForTesting)
+            let active = await publishedStatus(session)
+            XCTAssertEqual(active, "H.264 over UDP")
+            if scenario == "desktop" {
+                network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 2, token: 2,
+                    desktopEpoch: 2, left: 0, top: 0, width: 320, height: 192), keyframe: false)
+                XCTAssertTrue(session.socket.closed)
+                XCTAssertFalse(network.fastUdpTimerForTesting)
+                XCTAssertFalse(network.remoteInputReadyForTesting)
+                continue
+            }
+            session.prefer(false)
+            XCTAssertTrue(session.socket.closed)
+            XCTAssertEqual(session.writes.last, try XCTUnwrap(RemoteUdpProtocol.Control(.fallback)).encode(for: offer))
+            for op in [RemoteUdpProtocol.Opcode.fallback, .restored] {
+                session.receive(try XCTUnwrap(RemoteUdpProtocol.Control(op)).encode(for: offer))
+            }
+            network.receiveIdentityWireForTesting(type: .video, payload: delta, flags: 2, sequence: 50)
+            XCTAssertFalse(network.remoteInputReadyForTesting)
+            if scenario == "badTCP" {
+                var bad = restart
+                bad[5] ^= 1
+                network.receiveIdentityWireForTesting(type: .video, payload: bad, flags: 3, sequence: 51)
+                XCTAssertEqual(frames, [restart, restart, delta])
+                XCTAssertNotEqual(network.remoteKeyboardGeneration, session.generation)
+                continue
+            }
+            network.receiveIdentityWireForTesting(type: .video, payload: restart, flags: 3, sequence: 51)
+            XCTAssertEqual(frames, [restart, restart, delta, restart])
+            XCTAssertEqual(Set(generations).count, 3)
+            XCTAssertFalse(network.decoderForTesting.usingHEVCForTesting)
+            let restored = await publishedStatus(session)
+            XCTAssertEqual(restored, "H.264 over TCP")
+            session.prefer(true)
+            XCTAssertEqual(session.writes.last, try XCTUnwrap(RemoteUdpProtocol.Control(.preference, value: 1)).encode(for: offer))
+            let pending = await publishedStatus(session)
+            XCTAssertEqual(pending, "H.264 over TCP. UDP retry pending.")
+            let replacement = Socket()
+            network.remoteUdpSocketForTesting = replacement
+            session.receive(try freshOffer(1))
+            XCTAssertNotNil(replacement.receive)
+        }
+    }
+
     @MainActor func testOnTimeoutAndWriteFailureStillAllowLaterOffer() async throws {
         for fail in [false, true] {
             let session = try Session()
@@ -1162,6 +1555,59 @@ final class RemoteUdpLaneTests: XCTestCase {
         XCTAssertFalse(session.network.fastUdpTimerForTesting)
     }
 
+    func testReplacementIDRFailureRetriesOnFeedbackWithoutMoreVideo() throws {
+        var buffer: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 2, 2, kCVPixelFormatType_32BGRA, nil, &buffer), kCVReturnSuccess)
+        let pixel = try XCTUnwrap(buffer)
+        for phone in [false, true] {
+            for succeeds in [false, true] {
+                let session = try Session(phone: phone)
+                defer { session.stop() }
+                let network = session.network, decoder = network.decoderForTesting
+                var submitted = [UInt32]()
+                decoder.submitDecodeForTesting = { sequence in
+                    submitted.append(sequence)
+                    return succeeds && sequence == 2 ? pixel : nil
+                }
+                for (sequence, time) in [(UInt32(1), 0.0), (UInt32(2), 0.100)] {
+                    network.tickRemoteUDPForTesting(at: time)
+                    decoder.setMailboxClockForTesting(to: time)
+                    network.networkQueueForTesting.sync { network.connectionVideoReceivedAtForTesting = time }
+                    network.receiveIdentityWireForTesting(type: .video, payload: Data([0,0,0,3,38,1,128]),
+                        flags: WireProtocol.videoFlagLengthPrefixed | WireProtocol.videoFlagIDR, sequence: sequence)
+                    decoder.sessionQueueForTesting.sync {}
+                    session.drain()
+                    XCTAssertEqual(session.requests, 1)
+                }
+                XCTAssertEqual(submitted, [1, 2])
+                for time in [0.299, 0.300, 0.301] {
+                    network.tickRemoteUDPForTesting(at: time)
+                    network.recoveryFeedbackForTesting(reportDecodeLoss: false)
+                    session.drain()
+                    XCTAssertEqual(session.requests, succeeds || time < 0.300 ? 1 : 2)
+                }
+            }
+        }
+    }
+
+    func testPadRemoteFeedbackSharesTheWriterRecoveryDeadline() throws {
+        let session = try Session()
+        defer { session.stop() }
+        let decoder = session.network.decoderForTesting
+        decoder.onPhoneRecovery?(decoder.currentSessionGeneration &+ 1, .expired)
+        session.drain()
+        XCTAssertEqual(session.requests, 0)
+        decoder.onPhoneRecovery?(decoder.currentSessionGeneration, .expired)
+        session.drain()
+        XCTAssertEqual(session.requests, 1)
+        for (time, requests) in [(0.0, 1), (0.299, 1), (0.300, 2)] {
+            session.network.tickRemoteUDPForTesting(at: time)
+            session.network.recoveryFeedbackForTesting()
+            session.drain()
+            XCTAssertEqual(session.requests, requests)
+        }
+    }
+
     func testPhoneUdpAndDecoderLossShareOneCadence() throws {
         let session = try Session(phone: true)
         defer { session.stop() }
@@ -1198,6 +1644,48 @@ final class RemoteUdpLaneTests: XCTestCase {
         session.network.tickRemoteUDPForTesting(at: 1)
         session.drain()
         XCTAssertEqual(session.writes.last, try XCTUnwrap(RemoteUdpProtocol.Control(.retryAccepted)).encode(for: offer))
+    }
+
+    func testQueuedUDPRequestChecksForReplacementAtWriterAdmission() throws {
+        for replaced in [false, true] {
+            let session = try Session()
+            defer { session.stop() }
+            let network = session.network
+            var decoded = [Data]()
+            network.captureTargetDecodeForTesting = { data, _, _ in decoded.append(data) }
+            let bytes = try freshOffer(0)
+            try session.commit(bytes)
+            session.holdPing = true
+            _ = network.fillRecoveryWriterForTesting(count: 1)
+            let release = try XCTUnwrap(session.heldPing)
+            try session.datagram("idr1")
+            network.tickRemoteUDPForTesting(at: 0.061)
+            if replaced {
+                // Start a complete, later IDR after the incomplete first picture expired.
+                let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(bytes))
+                let fixture = try RemoteUdpCrypto(offer: offer)
+                let sender = try SrtpSession(key: bytes.subdata(in: 64..<80), salt: bytes.subdata(in: 80..<92),
+                                             ssrc: offer.hostSSRC)
+                let peer = try XCTUnwrap(network.remoteUdpPeerForTesting)
+                for index in 1...6 {
+                    var packet = try fixture.unprotectVideo(LaneFixtures.vector("idr\(index)"))
+                    packet[3] = UInt8(index + 1)
+                    packet[7] &+= 1
+                    let length = packet.count
+                    packet.append(Data(count: RemoteUdpProtocol.tagSize))
+                    _ = try sender.protectRtp(&packet, plaintextLength: length)
+                    network.networkQueueForTesting.sync { session.socket.receive?(.datagram(packet, peer)) }
+                }
+                XCTAssertEqual(decoded, [try LaneFixtures.vector("idrAU")])
+            }
+            release(nil)
+            session.drain()
+            let requests = session.writes.filter { $0[1] == RemoteUdpProtocol.Opcode.requestIdr.rawValue }
+            XCTAssertEqual(requests.count, replaced ? 0 : 1)
+            network.recoveryFeedbackForTesting()
+            session.drain()
+            XCTAssertEqual(session.requests, replaced ? 1 : 0)
+        }
     }
 
     func testPhoneIncompleteUdpPictureAndFeedbackShareWriterDeadline() throws {
@@ -1257,7 +1745,7 @@ final class RemoteUdpLaneTests: XCTestCase {
         XCTAssertNotNil(socket.receive)
     }
 
-    func testCrossedOffersAdvanceIdentityThroughThreeAttemptsAndHostBackoff() throws {
+    @MainActor func testCrossedOffersAdvanceIdentityThroughThreeAttemptsAndHostBackoff() async throws {
         for count in 2...3 {
             let session = try Session()
             defer { session.stop() }
@@ -1279,6 +1767,11 @@ final class RemoteUdpLaneTests: XCTestCase {
                 XCTAssertTrue(session.writes.contains(on))
                 if index < 2 {
                     XCTAssertEqual(session.writes.last, try XCTUnwrap(RemoteUdpProtocol.Control(.retryAccepted)).encode(for: offer))
+                }
+                if index == 2 {
+                    let status = await publishedStatus(session)
+                    XCTAssertEqual(status, "UDP applies at the next connection.")
+                    XCTAssertEqual(session.network.remoteVideo?.transportHint, status)
                 }
                 session.network.tickRemoteUDPForTesting(at: Double(index + 1) * 30)
                 XCTAssertNil(session.socket.receive)
@@ -1605,6 +2098,31 @@ final class RemoteUdpLaneTests: XCTestCase {
 }
 
 extension RemoteUdpLaneTests {
+    // AvcDecoderTests.AvcUdp, plus an expired selection and an unrelated Pong.
+    func testAVCRequiresMatchingMarkedPongAndAllThreeBits() throws {
+        let cases: [(Bool, UInt64, Bool)] = [
+            (false, 0x04000000, true), (false, 0x14040000, false),
+            (true, 0x04000000, true), (true, 0x14040000, true), (true, 0x04040000, false),
+            (true, 0x14000000, false), (true, 0x10040000, false)]
+        for (echo, mask, valid) in cases {
+            var f = RemoteFeatureNegotiation.trackpadSession()
+            XCTAssertTrue(f.begin(now: 0, offerAVC: true))
+            let probe = Data(count: 16)
+            XCTAssertEqual(f.recordProbe(probe, clipboard: true, requestRealtimeVideo: true), 0x6800)
+            XCTAssertNil(f.consumeProbeReply(Data(repeating: 1, count: 16)))
+            XCTAssertEqual(f.consumeProbeReply(probe), true)
+            let bytes = try XCTUnwrap(f.pong(flags: echo ? 0x6000 : 0x4000, now: 1,
+                requestSecureDesktop: true, requestRemoteAudio: true, requestRealtimeVideo: true))
+            XCTAssertEqual(RemoteFeaturesMessage.decode(bytes)?.features, echo ? 0x14040013 : 0x04000013)
+            let result = RemoteFeaturesMessage(features: mask).encode()
+            var late = f
+            _ = late.result(flags: 0, payload: result, now: 3)
+            XCTAssertEqual(late.accepted & 0x14040000, 0)
+            XCTAssertEqual(f.result(flags: 0, payload: result, now: 1), valid)
+            XCTAssertEqual(f.accepted, valid ? mask : 0)
+        }
+    }
+
     func testClassicAVCExcludesUDPAndIncompatibleFeaturesEvenWhenPreferred() throws {
         var f = RemoteFeatureNegotiation.trackpadSession()
         XCTAssertTrue(f.begin(now: 0, offerAVC: true))

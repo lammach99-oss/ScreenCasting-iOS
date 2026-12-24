@@ -553,7 +553,7 @@ enum RemoteVideoPreference: String {
 struct RemoteVideoSettings {
     let codec: RemoteVideoPreference
     let prefersUDP: Bool
-    var usesUDP: Bool { codec == .automatic && prefersUDP }
+    var usesUDP: Bool { prefersUDP }
 }
 
 enum ClientStreamSettingsStore {

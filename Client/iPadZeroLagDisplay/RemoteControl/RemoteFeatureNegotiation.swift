@@ -132,11 +132,15 @@ struct RemoteFeatureNegotiation {
     static let remoteSasAvailabilityFeature: UInt64 = 0x800
     static let phaseAFeatures = fileFeatures | remoteAudioFeature | remoteSecureDesktopFeature | remoteSasAvailabilityFeature
     static let videoSelection: UInt64 = 1 << 26
+    static let avcUdp: UInt64 = 1 << 28
+    static let avcUdpProbe: UInt16 = 0x2000
+    private static let avcLane = avcUdp | realtimeVideo
+    var selectedAVCUDP: Bool { selectedAVC && accepted & Self.avcLane == Self.avcLane }
     static let shutdownFeature: UInt64 = 0x02000000
 
     static func supportsShutdown(_ features: UInt64) -> Bool { features & shutdownFeature != 0 }
 
-    static let knownFeatures: UInt64 = videoSelection | shutdownFeature | 0x1f | realtimeFeatures | remoteVideoStandby | RemoteWakeInfo.feature | phaseAFeatures | RemoteClipboardProtocol.features
+    static let knownFeatures: UInt64 = avcUdp | videoSelection | shutdownFeature | 0x1f | realtimeFeatures | remoteVideoStandby | RemoteWakeInfo.feature | phaseAFeatures | RemoteClipboardProtocol.features
     private var requestedFeatures: UInt64
     private(set) var reconnectFeatures: UInt64 = 0
     static let enhancedInput: UInt64 = 3
@@ -150,7 +154,8 @@ struct RemoteFeatureNegotiation {
     }
     var offeredAVC: Bool { requestedFeatures & Self.videoSelection != 0 }
     var declinedUDP: Bool {
-        phase == .complete && requestedFeatures & Self.realtimeVideo != 0 && accepted & Self.realtimeVideo == 0
+        phase == .complete && (requestedFeatures & Self.realtimeVideo != 0 || (offeredAVC && avcUdpProbed)) &&
+            accepted & Self.realtimeVideo == 0
     }
     var declinedFeatures: UInt64 {
         guard phase == .complete else { return 0 }
@@ -185,7 +190,7 @@ struct RemoteFeatureNegotiation {
 
     // Keep explicit masks available to the compatibility codec.
     init(requestedFeatures: UInt64 = 3) {
-        let deferred = RemoteClipboardProtocol.features | Self.realtimeFeatures | Self.videoSelection
+        let deferred = RemoteClipboardProtocol.features | Self.realtimeFeatures | Self.videoSelection | Self.avcUdp
         self.requestedFeatures = requestedFeatures & ~(Self.phaseAFeaturesEnabled ? deferred : deferred | Self.phaseAFeatures)
     }
     private enum Phase { case initial, pong, result, timedOut, legacy, complete }
@@ -201,6 +206,8 @@ struct RemoteFeatureNegotiation {
     private var deadline: TimeInterval = 0
     private var retried = false
     private var probeChallenges: [Data: Bool] = [:]
+    private var avcUdpChallenge: Data?
+    private(set) var avcUdpProbed = false
     var nextPongDeadline: TimeInterval? {
         if phase == .result { return offeringAVC ? deadline : resultDeadline }
         guard phase == .pong else { return nil }
@@ -230,15 +237,22 @@ struct RemoteFeatureNegotiation {
         return true
     }
 
-    mutating func recordProbe(_ payload: Data, clipboard: Bool) {
-        guard phase == .pong else { return }
+    @discardableResult
+    mutating func recordProbe(_ payload: Data, clipboard: Bool, requestRealtimeVideo: Bool = false) -> UInt16 {
+        guard phase == .pong else { return 0 }
         probeChallenges[payload] = clipboard
+        let flags = clipboard ? RemoteClipboardProtocol.marker : Self.supportedFlag
+        guard offeringAVC && requestRealtimeVideo else { return flags }
+        avcUdpChallenge = payload
+        return flags | Self.avcUdpProbe
     }
 
     /// Returns whether the matched ping requested clipboard support.
     mutating func consumeProbeReply(_ payload: Data) -> Bool? {
         guard phase == .pong, let clipboard = probeChallenges[payload] else { return nil }
         probeChallenges.removeAll()
+        avcUdpProbed = avcUdpChallenge == payload
+        avcUdpChallenge = nil
         return clipboard
     }
 
@@ -257,6 +271,7 @@ struct RemoteFeatureNegotiation {
             lockLegacyVideo()
             phase = .legacy
             probeChallenges.removeAll()
+            avcUdpChallenge = nil
             return false
         }
         guard now >= retryAt, !retried else { return false }
@@ -291,6 +306,9 @@ struct RemoteFeatureNegotiation {
             // Keep negotiated power commands alongside ordered AVC.
             requestedFeatures &= 0x1b | Self.fileFeatures | RemoteClipboardProtocol.features | RemoteWakeInfo.feature | Self.shutdownFeature
             requestedFeatures |= Self.videoSelection
+            if requestRealtimeVideo, avcUdpProbed, flags & Self.avcUdpProbe != 0 {
+                requestedFeatures |= Self.avcLane
+            }
             deadline = now + (requestRemoteFiles ? 5 : 2)
         }
         phase = .result; return RemoteFeaturesMessage(features: requestedFeatures).encode()
@@ -302,6 +320,8 @@ struct RemoteFeatureNegotiation {
         guard flags == 0, let message = RemoteFeaturesMessage.decode(payload),
               staged ? RemoteTargetProtocol.validFeatures(message.features) : message.features & ~Self.knownFeatures == 0,
               message.features & ~requestedFeatures == 0,
+              !offeredAVC || message.features & Self.avcLane == 0 ||
+                message.features & (Self.videoSelection | Self.avcLane) == (Self.videoSelection | Self.avcLane),
               message.features & Self.realtimeTimedVideo == 0 || message.features & Self.realtimeVideo != 0,
               message.features & Self.remoteSasAvailabilityFeature == 0 || message.features & Self.remoteSecureDesktopFeature != 0,
               message.features & Self.extendedCreditFeature == 0 || message.features & Self.remoteFileFeature != 0,
@@ -317,7 +337,7 @@ struct RemoteFeatureNegotiation {
             controlResumeAt = (now ?? resultDeadline) + Self.controlHold
         }
         accepted = message.features
-        if !offeringAVC { accepted &= ~Self.videoSelection }
+        if offeredAVC && !offeringAVC { accepted &= ~(Self.videoSelection | Self.avcLane) }
         offeringAVC = false
         if accepted & (RemoteClipboardProtocol.features | 3) != (RemoteClipboardProtocol.features | 3) {
             accepted &= ~RemoteClipboardProtocol.features

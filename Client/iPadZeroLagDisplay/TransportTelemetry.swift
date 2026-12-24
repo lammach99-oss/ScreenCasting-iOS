@@ -1486,14 +1486,16 @@ final class TransportTelemetry {
         phoneCadenceLock.unlock()
     }
 
-    func phoneCadenceSuffix() -> String {
+    func phoneCadenceSuffix(phone: Bool = true) -> String {
         phoneCadenceLock.lock()
         let now = CACurrentMediaTime(), elapsed = max(0.001, now - phoneWindowStart)
         let events = Double(pointerEvents) / elapsed, sends = Double(pointerSends) / elapsed
+        let hasWait = waitSamples > 0
         let wait = waitTotalMs / Double(max(1, waitSamples))
         phoneWindowStart = now
         pointerEvents = 0; pointerSends = 0; waitSamples = 0; waitTotalMs = 0
         phoneCadenceLock.unlock()
+        if !phone { return hasWait ? String(format: " decode_inflight_wait_ms=%.2f", wait) : "" }
         return String(format: " input_events_per_s=%.1f input_sent_per_s=%.1f decode_inflight_wait_ms=%.2f",
                       events, sends, wait)
     }

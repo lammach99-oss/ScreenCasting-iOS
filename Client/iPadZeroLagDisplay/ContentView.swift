@@ -669,9 +669,16 @@ struct DashboardPCDisplay: Equatable {
 
         var body: some View {
             if networkManager.connectionState == .streaming, !networkManager.isRemoteControlSession,
-               networkManager.effectiveDisplayState == nil, let message = networkManager.displayConfigurationFailureMessage {
+               networkManager.effectiveDisplayState == nil, let reason = networkManager.displayConfigurationFailureReason {
                 VStack(spacing: 16) {
-                    Text(message).font(.headline).multilineTextAlignment(.center)
+                    Text(reason.message).font(.headline).multilineTextAlignment(.center)
+                    if reason == .applyFailed {
+                        Text("For Extend, check Display settings on the PC, then tap Retry. You can also select Mirror on the PC.")
+                            .font(.subheadline)
+                            .foregroundStyle(Color.inkSecondary)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     HStack {
                         Button("Disconnect") {
                             let check = networkManager.transferStopCheck()
@@ -689,6 +696,7 @@ struct DashboardPCDisplay: Equatable {
                     .controlSize(.large)
                 }
                 .padding()
+                .frame(maxWidth: 420)
                 .background(Color.inkSurface, in: RoundedRectangle(cornerRadius: 14))
                 .foregroundStyle(Color.inkText)
                 .padding()

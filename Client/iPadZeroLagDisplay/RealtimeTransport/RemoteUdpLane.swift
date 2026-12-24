@@ -273,6 +273,12 @@ final class RemoteUdpLane {
             countedLanes < 3 || hasHostSlot(after: previous, at: clock())
         }
 
+        func canDefer(_ offer: RemoteUdpProtocol.Offer, previous: RemoteUdpLane?) -> Bool {
+            guard !lanes.contains(offer.laneID) else { return false }
+            guard let previous else { return lanes.isEmpty }
+            return previous.canReceiveReplacement && mayRetry(after: previous)
+        }
+
         mutating func admit(_ payload: Data, offer: RemoteUdpProtocol.Offer, previous: RemoteUdpLane?) -> Bool {
             let now = clock()
             let hostSlot = hasHostSlot(after: previous, at: now)
@@ -301,6 +307,7 @@ final class RemoteUdpLane {
     private let peer: NWEndpoint?
     private let transport: RemoteUdpTransport?
     private let requiresCaptureTime: Bool
+    private let avc: RemoteAVCConfiguration?
     private let clock: () -> TimeInterval
     private let authorized: () -> Bool
     private let post: (Data) -> Bool
@@ -355,6 +362,7 @@ final class RemoteUdpLane {
     private var jitter: Double = 0, trend: Double = 0
 
     init(offer: RemoteUdpProtocol.Offer, peer: NWEndpoint?, transport: RemoteUdpTransport?, requiresCaptureTime: Bool = false,
+         avc: RemoteAVCConfiguration? = nil,
          clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          authorized: @escaping () -> Bool = { true }, retryAuthorized: (() -> Bool)? = nil,
          post: @escaping (Data) -> Bool, deliver: @escaping (RemoteUdpHevcReceiver.AccessUnit) -> Void,
@@ -364,6 +372,7 @@ final class RemoteUdpLane {
         self.peer = peer
         self.transport = transport
         self.requiresCaptureTime = requiresCaptureTime
+        self.avc = avc
         self.clock = clock
         self.authorized = authorized
         self.retryAuthorized = retryAuthorized ?? authorized
@@ -379,7 +388,7 @@ final class RemoteUdpLane {
         note(.offered, .offer)
         do { crypto = try RemoteUdpCrypto(offer: offer, clock: clock) }
         catch { abort(.crypto); return }
-        receiver = RemoteUdpHevcReceiver(ssrc: offer.hostSSRC, requiresCaptureTime: requiresCaptureTime, clock: clock)
+        receiver = RemoteUdpHevcReceiver(ssrc: offer.hostSSRC, requiresCaptureTime: requiresCaptureTime, avc: avc != nil, clock: clock)
         deadline = clock() + 3
         startedSocket = true
         transport.start(peer: peer) { [weak self] event in self?.socketEvent(event) }
@@ -519,6 +528,8 @@ final class RemoteUdpLane {
               let op = Op(rawValue: bytes[1]) else { return false }
         switch op {
         case .fallback, .restored, .abort: return true
+        case .requestIdr:
+            return needsIdr && authorized() && (state == .committed || state == .active)
         case .preference:
             guard let control = RemoteUdpProtocol.Control(bytes, header: header) else { return false }
             if control.value == 0 {
@@ -589,6 +600,11 @@ final class RemoteUdpLane {
             switch event {
             case .requestKeyFrame: needsIdr = true
             case .completed(let unit):
+                // Validate the entire picture before it can commit the new decoder epoch.
+                if let avc, !avc.accepts(unit.bytes, restart: unit.isIDR) {
+                    retire(.codec)
+                    return
+                }
                 if state == .committed {
                     guard unit.isIDR else { needsIdr = true; continue }
                     state = .active
@@ -689,7 +705,11 @@ final class RemoteUdpLane {
         case .waitingForIDR:
             guard flags & WireProtocol.videoFlagIDR != 0 else { return false }
             let prefixed = flags & WireProtocol.videoFlagLengthPrefixed != 0
-            guard Self.restoresDecoder(bytes, prefixed: prefixed, codec: codec) else { return false }
+            if let avc {
+                guard codec == .h264, prefixed, avc.accepts(bytes, restart: true) else { return false }
+            } else {
+                guard Self.restoresDecoder(bytes, prefixed: prefixed, codec: codec) else { return false }
+            }
             state = .tcpLocked
             nextRecovery = nil
             flushPreference()
@@ -703,11 +723,12 @@ final class RemoteUdpLane {
         if codec == .hevc && prefixed {
             return RemoteStandbyClient.isResumePicture(bytes, isIDR: true, lengthPrefixed: true)
         }
-        guard let ranges = prefixed ? LengthPrefixedNALScanner.ranges(in: bytes) : AnnexBNALScanner.ranges(in: bytes)
+        guard let ranges = prefixed ? LengthPrefixedNALScanner.ranges(in: bytes, codec: codec) : AnnexBNALScanner.ranges(in: bytes)
         else { return false }
         var sets = Set<UInt8>()
         var idr = false
         for range in ranges {
+            if prefixed && codec == .h264 && range.count == 1 { continue }
             guard range.count >= 2 else { return false }
             let header = bytes[range.lowerBound]
             if codec == .h264 {

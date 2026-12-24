@@ -97,6 +97,24 @@ class RemoteSettingsChecks(unittest.TestCase):
         self.assertIn('remote: remoteInputConnection', receive)
         self.assertIn('if remoteInputConnection {', receive)
 
+    def test_fixed_remote_bitrate_replaces_both_sliders_and_stale_readouts(self):
+        view = read('SettingsView.swift')
+        rail = read('SessionPanelOverlay.swift').split('struct PhoneRailQuality: View', 1)[1].split('enum PhoneRailQualityChoice', 1)[0]
+        for source, slider, manual in [(view, 'owner.$draftBitrate', 'SettingsCopy.showsBitrateSlider'),
+                                       (rail, '$bitrate', '!network.autoQualityEnabled')]:
+            with self.subTest(slider=slider):
+                before, after = source.split('Slider(value: ' + slider, 1)
+                self.assertRegex(before, r'if (?:owner\.networkManager|network)\.fixedRemoteBitrate \{\s*'
+                                         r'Text\("H\.264 uses a fixed bitrate\."\)[^\n]*\s*\} else if ' + re.escape(manual))
+                self.assertRegex(after, r'if !(?:owner\.networkManager|network)\.fixedRemoteBitrate \{\s*'
+                                        r'LabeledContent\("Bitrate in use"')
+        self.assertIn('if !owner.networkManager.fixedRemoteBitrate,', view)
+        # Only negotiated Remote AVC is fixed. A saved preference can still fall back to HEVC.
+        network = read('NetworkManager.swift')
+        self.assertIn('if capabilities.family == .pad { return remoteVideo?.selectedAVC == true }', network)
+        self.assertIn('remoteFeatures.selectedAVC || activeVideoCodec == .h264', network)
+        self.assertIn('remoteInputConnection && targetOnQueue == nil &&', network)
+
     def test_remote_controls_cannot_send_unsupported_options(self):
         view = read('SettingsView.swift')
         self.assertEqual(view.count('.disabled(!owner.supportsAudioAndAuto'), 2)
@@ -106,11 +124,11 @@ class RemoteSettingsChecks(unittest.TestCase):
         visibility = view.split('func showsBitrateSlider(autoQuality: Bool, automaticBitrate: Bool) -> Bool {', 1)[1]
         self.assertEqual(visibility.split('}', 1)[0].strip(), '!autoQuality && !automaticBitrate')
         lines = view.splitlines()
-        start = next(i for i, line in enumerate(lines) if line.lstrip().startswith('if SettingsCopy.showsBitrateSlider('))
+        start = next(i for i, line in enumerate(lines) if line.lstrip().startswith('} else if SettingsCopy.showsBitrateSlider('))
         indent = lines[start][:len(lines[start]) - len(lines[start].lstrip())]
         end = lines.index(indent + '}', start + 1)
         block = ' '.join(' '.join(lines[start:end]).split())
-        self.assertTrue(block.startswith('if SettingsCopy.showsBitrateSlider(autoQuality: owner.networkManager.autoQualityEnabled, '
+        self.assertTrue(block.startswith('} else if SettingsCopy.showsBitrateSlider(autoQuality: owner.networkManager.autoQualityEnabled, '
                                          'automaticBitrate: automaticBitrate) {'))
         self.assertIn('Slider(value: owner.$draftBitrate', block)
         self.assertIn('ClientStreamSettingsPreference.remoteUnsupportedReason', view)

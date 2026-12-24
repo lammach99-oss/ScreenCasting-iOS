@@ -4,6 +4,8 @@ import XCTest
 final class RemoteUdpProtocolTests: XCTestCase {
     // Generated and asserted independently by RemoteUdpGoldenVectors.Run().
     private let vectors: [String: String] = [
+        // RemoteUdpTests.cs before Array.Resize.
+        "avcKey": "0000001A674D401495A0507E9B808680A0000003002000000781B41108D40000000468CE38800000000265B8",
         "offer": "0101000033221100554477668899AABBCCDDEEFF98BADCFE5476103289ABCDEF0123456702000000000000008C69B0040200000000000000123456789ABCDEF0000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F202122232425262728292A2B2C2D2E2F30313233343536370807060504030201",
         "control1": "0101000033221100554477668899AABBCCDDEEFF98BADCFE5476103289ABCDEF01234567020000000000000000000000",
         "control2": "0102000033221100554477668899AABBCCDDEEFF98BADCFE5476103289ABCDEF01234567020000000000000031D40000",
@@ -258,6 +260,78 @@ final class RemoteUdpProtocolTests: XCTestCase {
         d.storeLittleEndian(stamp.byteSwapped, at: 4)
         d.append(payload)
         return d
+    }
+
+    func testWindowsAVCSingleNALAndFUAWithRepair() throws {
+        var key = try vector("avcKey")
+        key.append(Data(count: 3200 - key.count))
+        key.storeLittleEndian(UInt32(3158).bigEndian, at: 38)
+        // 1200 minus the 16-byte tag, marked header and two FU bytes.
+        let bodies = [Data(key[4..<30]), Data(key[34..<38]),
+                      Data([0x7c, 0x85]) + key[43..<1205],
+                      Data([0x7c, 0x05]) + key[1205..<2367],
+                      Data([0x7c, 0x45]) + key[2367..<3200]]
+        let flags: [UInt8] = [0xa0, 0x20, 0x20, 0x20, 0x60]
+        func replay(_ input: [Data], avc: Bool = true, missing: Bool = false, repair: Bool = false) -> [Data] {
+            var now = 0.0, completed = [Data](), requested = [UInt16]()
+            let receiver = RemoteUdpHevcReceiver(ssrc: 1, initialSequence: 0, avc: avc, clock: { now })
+            receiver.enableRepair(rttMs: 10) { first, _, _ in requested.append(first) }
+            func send(_ index: Int) {
+                var bytes = packet(UInt16(index), stamp: 0, flags: flags[index], payload: input[index])
+                bytes.storeLittleEndian(UInt32(1).bigEndian, at: 8)
+                for case .completed(let unit) in receiver.receive(bytes) {
+                    XCTAssertTrue(unit.isIDR)
+                    completed.append(unit.bytes)
+                }
+            }
+            for index in input.indices where !missing || index != 3 { send(index) }
+            if missing {
+                XCTAssertTrue(completed.isEmpty)
+                XCTAssertEqual(requested.first, 3)
+                now = repair ? 0.010 : 0.100
+                send(3)
+                XCTAssertEqual(receiver.repaired, repair ? 1 : 0)
+            }
+            return completed
+        }
+        XCTAssertEqual(replay(bodies), [key])
+        XCTAssertEqual(replay(bodies, missing: true, repair: true), [key])
+        XCTAssertTrue(replay(bodies, missing: true).isEmpty)
+        XCTAssertTrue(replay(bodies, avc: false).isEmpty)
+        let malformed: [(Int, [UInt8])] = [
+            (0, []), (0, [0x66, 1]), (0, [0xe7, 1]), (0, [0x07, 1]), (0, [0x67]),
+            (0, [0x40, 1, 1]), (1, [0x78, 1, 2]), (1, [0x7d, 1, 2]), (1, [0x41, 1]),
+            (2, [0x7c]), (2, [0x7c, 0x85]), (2, [0x7c, 0xc5, 1]), (2, [0x7c, 0xa5, 1]),
+            (2, [0x7c, 5, 1]), (3, [0x5c, 5, 1]), (3, [0x7c, 1, 1]), (3, [0x7c, 0x85, 1]),
+            (3, [0x65, 1]), (4, [0x7c, 5, 1]), (4, [0x7c, 0x45])
+        ]
+        for (index, value) in malformed {
+            var bad = bodies
+            bad[index] = Data(value)
+            XCTAssertTrue(replay(bad).isEmpty)
+        }
+        var mixed = bodies
+        mixed[2] = Data([0x41, 1])
+        mixed[3] = Data([0x65, 1])
+        mixed[4] = Data([0x65, 2])
+        XCTAssertTrue(replay(mixed).isEmpty)
+
+        // FU-A contributes one four-byte length and one restored header per NAL.
+        let limit = 4 * 1024 * 1024
+        let receiver = RemoteUdpHevcReceiver(ssrc: 0x12345678, avc: true, clock: { 0 })
+        var remaining = limit - 5
+        var sequence: UInt16 = 1
+        while remaining > 0 {
+            let count = min(1162, remaining)
+            let fragment = Data([0x7c, sequence == 1 ? 0x85 : 0x05]) + Data(count: count)
+            let events = receiver.receive(packet(sequence, flags: sequence == 1 ? 0xa0 : 0x20, payload: fragment))
+            XCTAssertTrue(events.isEmpty)
+            remaining -= count
+            sequence += 1
+        }
+        let overflow = receiver.receive(packet(sequence, flags: 0x60, payload: Data([0x7c, 0x45, 1])))
+        XCTAssertTrue(overflow.contains(.loss(.capacity)))
+        for case .completed(_) in overflow { XCTFail("Oversize picture delivered") }
     }
 
     func testRepairAtTenMillisecondsAcrossRollover() {

@@ -73,7 +73,7 @@ enum AnnexBNALScanner {
 }
 
 enum LengthPrefixedNALScanner {
-    static func ranges(in data: Data) -> [Range<Data.Index>]? {
+    static func ranges(in data: Data, codec: VideoDecoderCodec = .hevc) -> [Range<Data.Index>]? {
         var result: [Range<Data.Index>] = []
         let valid = data.withUnsafeBytes { raw -> Bool in
             let bytes = raw.bindMemory(to: UInt8.self)
@@ -86,8 +86,10 @@ enum LengthPrefixedNALScanner {
                     (Int(bytes[offset + 2]) << 8) |
                     Int(bytes[offset + 3])
                 offset += 4
-                guard nalLength >= 2, nalLength <= bytes.count - offset else {
-                    return false
+                guard nalLength > 0, nalLength <= bytes.count - offset else { return false }
+                if nalLength == 1 {
+                    // Only zero-NRI AVC SEI, end markers and filler may omit the body.
+                    guard codec == .h264, [6, 10, 11, 12].contains(bytes[offset]) else { return false }
                 }
                 let lower = data.startIndex + offset
                 offset += nalLength
@@ -737,7 +739,7 @@ public final class DecoderManager {
 
         let ranges: [Range<Data.Index>]
         if accessUnit.isLengthPrefixed {
-            guard let canonicalRanges = LengthPrefixedNALScanner.ranges(in: data) else {
+            guard let canonicalRanges = LengthPrefixedNALScanner.ranges(in: data, codec: activeCodec) else {
                 finish(ticket, lifetime: lifetime, succeeded: false)
                 return
             }
@@ -746,8 +748,14 @@ public final class DecoderManager {
             ranges = AnnexBNALScanner.ranges(in: data)
         }
         var frameRanges: [Range<Data.Index>] = []
+        var repack = !accessUnit.isLengthPrefixed
         for range in ranges where !range.isEmpty {
             if activeCodec == .h264 {
+                if accessUnit.isLengthPrefixed && range.count == 1 {
+                    // Strip even embedded/trailing empty ancillary units before VT.
+                    repack = true
+                    continue
+                }
                 let nalType = data[range.lowerBound] & 0x1f
                 switch nalType {
                 case 7: spsData = Data(data[range])
@@ -829,7 +837,7 @@ public final class DecoderManager {
 
         let blockBuffer: CMBlockBuffer
         let sampleSize: Int
-        if accessUnit.isLengthPrefixed {
+        if !repack {
             guard let frameRange = HevcCanonicalAccessUnit.frameRange(
                 in: data,
                 nalRanges: frameRanges, codec: activeCodec),

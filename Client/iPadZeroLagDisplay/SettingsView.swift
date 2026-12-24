@@ -458,8 +458,10 @@ import SwiftUI
                     }))
                     .tint(owner.switchTint)
                     .disabled(!owner.supportsAudioAndAuto || manualFallback)
-                if SettingsCopy.showsBitrateSlider(autoQuality: owner.networkManager.autoQualityEnabled,
-                                                  automaticBitrate: automaticBitrate) {
+                if owner.networkManager.fixedRemoteBitrate {
+                    Text("H.264 uses a fixed bitrate.").font(.footnote).foregroundStyle(owner.secondary)
+                } else if SettingsCopy.showsBitrateSlider(autoQuality: owner.networkManager.autoQualityEnabled,
+                                                         automaticBitrate: automaticBitrate) {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text("Bitrate")
@@ -647,7 +649,8 @@ import SwiftUI
         }
 
         @ViewBuilder private var rows: some View {
-                    if !owner.networkManager.isRemoteControlSession || owner.networkManager.effectiveQualitySummary == nil {
+                    if !owner.networkManager.fixedRemoteBitrate,
+                       !owner.networkManager.isRemoteControlSession || owner.networkManager.effectiveQualitySummary == nil {
                         LabeledContent("PC is using", value: SettingsCopy.pcSettingsValue(
                             adaptive: owner.networkManager.isAdaptiveBitrate,
                             mbps: owner.networkManager.effectiveBitrateMbps,
@@ -658,8 +661,10 @@ import SwiftUI
                     }
                     owner.latencyRow("Receiving a frame", owner.networkManager.lastFrameReceiveDurationMs)
                     owner.latencyRow("Decoding a frame", owner.networkManager.lastDecodeLatencyMs)
-                    LabeledContent("Bitrate in use",
-                                   value: String(format: "%.0f Mbps", owner.networkManager.effectiveBitrateMbps))
+                    if !owner.networkManager.fixedRemoteBitrate {
+                        LabeledContent("Bitrate in use",
+                                       value: String(format: "%.0f Mbps", owner.networkManager.effectiveBitrateMbps))
+                    }
                     LabeledContent("Video received",
                                    value: String(format: "%.1f Mbps", owner.networkManager.hudTelemetry.videoRxMbps))
                     if owner.phone {
@@ -994,9 +999,7 @@ extension View {
 
     var body: some View {
         let nextConnection = "Applies the next time you connect to this PC."
-        let tcpReason = "H.264 on iPad uses TCP."
-        let locked = settings.codec == .compatibility
-        let codec = locked ? "H.264" : "HEVC (recommended)"
+        let codec = settings.codec == .compatibility ? "H.264" : "HEVC (recommended)"
         let transport = settings.usesUDP ? "UDP (recommended)" : "TCP only"
         Menu {
             Picker("Video codec", selection: Binding(get: { settings.codec }, set: setCodec)) {
@@ -1023,18 +1026,7 @@ extension View {
         }
         .accessibilityLabel("Video transport")
         .accessibilityValue(Text(transport))
-        .accessibilityHint(Text(locked ? tcpReason : (transportHint ?? nextConnection)))
-        .disabled(locked)
-        .opacity(locked ? 0.6 : 1)
-
-        if locked {
-            Text(tcpReason)
-                .font(.footnote)
-                .foregroundStyle(live ? Color(uiColor: SessionInk.secondary) : Color.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.bottom, live ? 0 : 8)
-                .accessibilityHidden(true) // Already included in the transport hint.
-        }
+        .accessibilityHint(Text(transportHint ?? nextConnection))
     }
 }
 

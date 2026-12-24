@@ -68,7 +68,7 @@ struct AccessUnit {
     // Set only for a picture that nothing newer replaces.
     let lifetime: TimeInterval?
 
-    // A phone can receive several complete AUs in one ordered TLS read.
+    // phoneCodec selects the ordered queue for classic Remote on iPad and iPhone.
     // Keep at most 250 ms of queued work at the 60 Hz Remote target.
     func expired(age: TimeInterval, defaultBudget: TimeInterval) -> Bool {
         age < 0 || age > (lifetime ?? (phoneCodec == nil ? defaultBudget : 0.250))
@@ -147,7 +147,7 @@ struct DecodeCompletion {
 }
 
 /// One in-flight submission. Casting has a replaceable pending unit.
-/// Phone Remote admits a bounded FIFO for ordered TLS delivery bursts.
+/// Classic Remote admits a bounded FIFO for TLS and UDP delivery bursts.
 /// Every state transition and generation check occurs under this one lock.
 final class AccessUnitMailbox {
     typealias Clock = () -> TimeInterval
@@ -245,7 +245,12 @@ final class AccessUnitMailbox {
         if !accepting || unit.owner.count == 0 {
             releases.append((unit, accepting ? .invalid : .invalidated))
         } else if unit.phoneCodec != nil {
-            if unit.isIDR { phoneNeedsRoot = false }
+            if unit.isIDR {
+                phoneNeedsRoot = false
+                // Arrival cancels network recovery. Report a failed replacement even
+                // inside the writer's 300 ms window so periodic feedback can retry.
+                lastPhoneRequest = nil
+            }
             let rootAvailable = inFlight?.unit.isIDR == true || phonePending.contains { $0.unit.isIDR }
             if !unit.isIDR && (phoneNeedsRoot || (waitingForIDRStorage && !rootAvailable)) {
                 releases.append((unit, .waitingForIDR))

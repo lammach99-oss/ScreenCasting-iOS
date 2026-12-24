@@ -236,17 +236,44 @@ final class RemoteVideoPresentationTiming {
 
     private let lock = NSLock()
     private var frames: [Frame] = []
+    private var ready: RenderFrameIdentity?
+    private var lookAhead: RenderFrameIdentity?
+
+    // A stalled surface can keep its ready frame through any number of look-ahead replacements.
+    func retainForPresentation(ready: RenderFrameIdentity?, lookAhead: RenderFrameIdentity?) {
+        lock.lock()
+        self.ready = ready
+        self.lookAhead = lookAhead
+        lock.unlock()
+    }
+
+    func discard(sequence: UInt32, generation: UInt64) {
+        lock.lock()
+        frames.removeAll { $0.sequence == sequence && $0.generation == generation }
+        lock.unlock()
+    }
 
     func record(sequence: UInt32, generation: UInt64, captureUs: UInt64, receivedAt: TimeInterval) {
         lock.lock()
         defer { lock.unlock() }
-        if frames.count == 16 { frames.removeFirst() }
+        // A completion can be releasing 15 expired dependents outside the mailbox
+        // lock while ingress fills all 16 slots again. Allow both batches, two
+        // renderer slots and the incoming record before admission or rejection.
+        if frames.count == 35 {
+            let oldest = frames.firstIndex { frame in
+                !(frame.sequence == ready?.sequence && frame.generation == ready?.generation) &&
+                !(frame.sequence == lookAhead?.sequence && frame.generation == lookAhead?.generation)
+            }
+            frames.remove(at: oldest ?? 0)
+        }
         frames.append(.init(sequence: sequence, generation: generation, captureUs: captureUs, receivedAt: receivedAt))
     }
 
     func reset() {
         lock.lock()
         frames.removeAll(keepingCapacity: true)
+        ready = nil
+        lookAhead = nil
         lock.unlock()
     }
 
