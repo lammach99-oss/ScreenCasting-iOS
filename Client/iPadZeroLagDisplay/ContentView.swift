@@ -549,6 +549,7 @@ struct DashboardPCDisplay: Equatable {
     @State private var presentationGeometry: PresentationSurfaceGeometry?
     @State private var lastGeometrySnapshotLine = ""
     @State private var isSettingsPresented = false
+    @State private var settingsTarget: HealthControlAction?
     @State private var targetDial: DashboardDial?
     @State private var choosingRemoteFlow = false
     @State private var isTransferPresented = false
@@ -655,8 +656,8 @@ struct DashboardPCDisplay: Equatable {
             offerGestureGuideIfNew()
         }
         .onChange(of: networkManager.mirrorControlState?.mode) { _, _ in offerGestureGuideIfNew() }
-        .sheet(isPresented: $isSettingsPresented) {
-            SettingsView(networkManager: networkManager, pairFocus: focus, pairScene: scene)
+        .sheet(isPresented: $isSettingsPresented, onDismiss: { settingsTarget = nil }) {
+            SettingsView(networkManager: networkManager, pairFocus: focus, pairScene: scene, initialFocus: settingsTarget)
         }
         .sheet(isPresented: $isTransferPresented) {
             TransferCenterSheet(networkManager: networkManager)
@@ -1227,6 +1228,25 @@ struct DashboardPCDisplay: Equatable {
 
     // MARK: - Streaming HUD
 
+    @MainActor private struct HealthHudWarning: View {
+        @ObservedObject var networkManager: NetworkManager
+
+        var body: some View {
+            let device: HealthDevice = networkManager.capabilities.family == .phone ? .iPhone : .iPad
+            let status = ConnectionHealthCopy.status(for: networkManager.connectionHealth.verdict, device: device)
+            Group {
+                if status.isWarning {
+                    Image(systemName: status.symbol)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color(uiColor: SessionInk.warning))
+                        .shadow(color: Color(uiColor: SessionInk.canvas), radius: 0.5, x: 0, y: 1)
+                        .accessibilityLabel(status.verdictText)
+                        .accessibilityIdentifier("session.performance.warning")
+                }
+            }
+        }
+    }
+
     private var streamingHUD: some View {
         GeometryReader { proxy in
             let safeArea = presentationGeometry?.safeAreaInsets ?? .zero
@@ -1234,8 +1254,9 @@ struct DashboardPCDisplay: Equatable {
             let safeTrailing = max(proxy.safeAreaInsets.trailing, safeArea.right)
             if isHudVisible && !isSessionPanelOpen {
                 VStack {
-                    HStack {
+                    HStack(spacing: 6) {
                         Spacer(minLength: 0)
+                        HealthHudWarning(networkManager: networkManager)
                         SessionPerformanceReadout(fps: Double(streamManager.currentFPS),
                             frameReceiveMs: Double(streamManager.frameReceiveMs), videoRxMbps: networkManager.hudTelemetry.videoRxMbps)
                     }
@@ -1418,7 +1439,10 @@ struct DashboardPCDisplay: Equatable {
                             frameReceiveMs: Double(owner.streamManager.frameReceiveMs), videoRxMbps: owner.networkManager.hudTelemetry.videoRxMbps) : nil,
                         onPillHeightChange: { owner.sessionPillHeight = $0 },
                         onFiles: { owner.isTransferPresented = true },
-                        onSettings: { owner.isSettingsPresented = true },
+                        onSettings: { target in
+                            owner.settingsTarget = target
+                            owner.isSettingsPresented = true
+                        },
                         onGestures: { owner.showGestureGuide = true },
                         pairFocus: owner.focus, pairScene: owner.scene)
                     VStack {
@@ -1606,7 +1630,7 @@ struct DashboardPCDisplay: Equatable {
                         stacksVertically: owner.stacksRowsVertically,
                         showsSettingsButton: owner.focus == nil && !owner.isConnectBusy,
                         addressChip: { owner.iPadAddressChip },
-                        onOpenSettings: { if !owner.isConnectBusy { owner.isSettingsPresented = true } }
+                        onOpenSettings: { if !owner.isConnectBusy { owner.settingsTarget = nil; owner.isSettingsPresented = true } }
                     )
                     if let focus = owner.focus {
                         pairControls(focus: focus)
@@ -1659,7 +1683,7 @@ struct DashboardPCDisplay: Equatable {
                     Button("Retry selected PC") { PairSession.shared.retry(focus.model.selected) }
                         .frame(minHeight: 44)
                 }
-                Button("Settings") { if !owner.isConnectBusy { owner.isSettingsPresented = true } }
+                Button("Settings") { if !owner.isConnectBusy { owner.settingsTarget = nil; owner.isSettingsPresented = true } }
                     .disabled(owner.isConnectBusy)
                     .frame(minHeight: 44)
             }

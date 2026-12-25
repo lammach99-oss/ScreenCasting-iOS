@@ -1,0 +1,251 @@
+[
+  {"name":"startup","timeline":[
+    {"waiting":true,"rtt":200,"seconds":4,"expect":"waiting"},
+    {"expect":"good"}
+  ]},
+  {"name":"still desktop","timeline":[
+    {"shown":1,"rtt":10,"decode":2,"fps":60,"gap":1000,"rate":20,"rx":0.01,"seconds":8,"expect":"good"}
+  ]},
+  {"name":"one loss","timeline":[
+    {"lost":1,"expect":"good","total":1},
+    {"seconds":9,"expect":"good","total":1},
+    {"expect":"good","total":0}
+  ]},
+  {"name":"priority and clearing","timeline":[
+    {"lost":1,"rtt":200,"decode":48,"fps":60,"seconds":2,"expect":"good"},
+    {"lost":1,"rtt":200,"decode":48,"fps":60,"expect":"losingData","total":3},
+    {"seconds":4,"expect":"losingData"},
+    {"expect":"good"}
+  ]},
+  {"name":"repaired chains","timeline":[
+    {"lane":"udp","repair":true,"seconds":2,"expect":"good"},
+    {"lane":"udp","repair":true,"tcp":true,"expect":"good","advice":"none","total":0}
+  ]},
+  {"name":"TCP retransmission","timeline":[
+    {"resend":true,"seconds":2,"expect":"good"},
+    {"resend":true,"udp":true,"expect":"losingData","advice":"tryUdp"},
+    {"resend":true,"expect":"losingData","advice":"none"}
+  ]},
+  {"name":"relay","timeline":[
+    {"path":"relay","rtt":150,"seconds":2,"expect":"good"},
+    {"path":"relay","rtt":150,"expect":"longDelay","advice":"directConnection"}
+  ]},
+  {"name":"LAN","timeline":[
+    {"path":"lan","rtt":50,"seconds":2,"expect":"good"},
+    {"path":"lan","rtt":50,"wifi":true,"expect":"longDelay","advice":"closerOrCable"}
+  ]},
+  {"name":"direct","timeline":[
+    {"path":"direct","rtt":149,"seconds":4,"expect":"good"}
+  ]},
+  {"name":"slow decoder","timeline":[
+    {"rtt":10,"decode":20,"fps":60,"seconds":2,"expect":"good"},
+    {"rtt":10,"decode":20,"fps":60,"expect":"deviceSlow","advice":"closePrograms"}
+  ]},
+  {"name":"slow display","timeline":[
+    {"rtt":10,"queue":34,"fps":30,"seconds":2,"expect":"good"},
+    {"rtt":10,"queue":34,"fps":30,"expect":"deviceSlow"}
+  ]},
+  {"name":"incomplete","timeline":[
+    {"decode":50,"seconds":4,"expect":"good"},
+    {"decode":50,"fps":30,"seconds":2,"expect":"good"},
+    {"decode":50,"fps":30,"seconds":3,"expect":"deviceSlow"},
+    {"rtt":20,"decode":50,"seconds":4,"expect":"deviceSlow"},
+    {"rtt":20,"decode":50,"seconds":5,"expect":"good"}
+  ]},
+  {"name":"growing gaps","timeline":[
+    {"gap":210,"rate":10,"expect":"good"},
+    {"gap":250,"rate":10,"expect":"good"},
+    {"gap":290,"rate":10,"lower":true,"expect":"good"}
+  ]},
+  {"name":"queue and low rate","timeline":[
+    {"queue":8,"rate":10,"rx":6,"expect":"good"},
+    {"queue":50,"rate":10,"rx":6,"expect":"good"},
+    {"queue":85,"rate":10,"rx":6,"expect":"good"}
+  ]},
+  {"name":"no rate deficit","timeline":[
+    {"queue":8,"rate":10,"rx":7,"expect":"good"},
+    {"queue":50,"rate":10,"rx":7,"expect":"good"},
+    {"queue":85,"rate":10,"rx":7,"expect":"good"}
+  ]},
+  {"name":"hidden or parked","timeline":[
+    {"rtt":200,"seconds":2,"expect":"good"},
+    {"waiting":true,"rtt":200,"lost":8,"seconds":5,"expect":"waiting"},
+    {"rtt":10,"expect":"good","total":0}
+  ]},
+  {"name":"source or secure transition","timeline":[
+    {"rtt":200,"seconds":2,"expect":"good"},
+    {"pause":true,"rx":6,"rate":10,"rtt":200,"expect":"good"},
+    {"rtt":200,"seconds":4,"expect":"good"},
+    {"rtt":200,"expect":"longDelay"}
+  ]},
+  {"name":"lane change","timeline":[
+    {"rtt":200,"seconds":2,"expect":"good"},
+    {"lane":"udp","rx":6,"rtt":200,"seconds":5,"expect":"good"},
+    {"lane":"udp","rtt":200,"expect":"longDelay","advice":"none"}
+  ]},
+  {"name":"bitrate change","timeline":[
+    {"rate":20,"rtt":200,"seconds":2,"expect":"good"},
+    {"pause":true,"rate":10,"rx":8,"rtt":200,"expect":"good"},
+    {"rate":10,"rx":8,"rtt":200,"seconds":4,"expect":"good"},
+    {"rate":10,"rx":8,"rtt":200,"expect":"longDelay","advice":"none"}
+  ]},
+  {"name":"interrupted","timeline":[
+    {"rtt":200,"seconds":2,"expect":"good"},
+    {"expect":"good"},
+    {"rtt":200,"seconds":2,"expect":"good"}
+  ]},
+  {"name":"one incident repaired later","timeline":[
+    {"lost":1,"expect":"good"},
+    {"expect":"good"},
+    {"repair":true,"expect":"good","total":1}
+  ]},
+  {"name":"less urgent cause still needs recovery","timeline":[
+    {"lost":1,"seconds":2,"expect":"good"},
+    {"lost":1,"expect":"losingData"},
+    {"rtt":200,"seconds":4,"expect":"losingData"},
+    {"rtt":200,"expect":"longDelay"},
+    {"seconds":4,"expect":"longDelay"},
+    {"expect":"good"}
+  ]},
+  {"name":"warm window","timeline":[
+    {"expect":"good"},
+    {"lost":1,"seconds":2,"expect":"good"},
+    {"lost":1,"expect":"losingData"}
+  ]},
+  {"name":"loss before slow decoding","timeline":[
+    {"rtt":10,"decode":40,"fps":60,"seconds":2,"expect":"good"},
+    {"rtt":10,"decode":40,"fps":60,"expect":"deviceSlow"},
+    {"lost":1,"seconds":2,"expect":"deviceSlow"},
+    {"lost":1,"expect":"losingData"}
+  ]},
+  {"name":"delayed bitrate confirmation","timeline":[
+    {"rate":10,"expect":"good"},
+    {"expect":"good"},
+    {"rate":12,"seconds":5,"expect":"good"}
+  ]},
+  {"name":"zero RTT is unavailable","timeline":[
+    {"rtt":0,"seconds":5,"expect":"good"}
+  ]},
+  {"name":"TCP at minimum bitrate","timeline":[
+    {"burst":true,"gap":210,"rate":3,"expect":"good"},
+    {"burst":true,"gap":250,"rate":3,"expect":"good"},
+    {"burst":true,"gap":300,"rate":3,"udp":true,"wifi":true,"expect":"tooSlow","advice":"tryUdp"},
+    {"burst":true,"rate":3,"wifi":true,"expect":"tooSlow","advice":"closerOrCable"},
+    {"burst":true,"rate":3,"expect":"tooSlow","advice":"none"}
+  ]},
+  {"name":"a source change breaks the evidence chain","timeline":[
+    {"burst":true,"seconds":2,"expect":"good"},
+    {"pause":true,"rx":6,"expect":"good"},
+    {"burst":true,"seconds":2,"expect":"good"},
+    {"burst":true,"lane":"udp","seconds":2,"expect":"good"}
+  ]},
+  {"name":"one stall cannot warn","timed":true,"timeline":[
+    {"pictures":60,"stall":300,"expect":"good"},
+    {"pictures":60,"seconds":5,"expect":"good"}
+  ]},
+  {"name":"plain TCP gap without catch-up","timed":false,"timeline":[
+    {"pictures":4,"stall":120,"seconds":6,"expect":"good"}
+  ]},
+  {"name":"steady timed TCP stalls","timed":true,"timeline":[
+    {"pictures":60,"stall":300,"seconds":2,"rate":10,"expect":"good"},
+    {"pictures":60,"stall":300,"seconds":58,"rate":10,"expect":"tooSlow","advice":"lowerBitrate"}
+  ]},
+  {"name":"changing TCP stalls","timed":true,"timeline":[
+    {"pictures":60,"stall":300,"expect":"good"},
+    {"pictures":60,"stall":400,"expect":"good"},
+    {"pictures":60,"stall":250,"expect":"tooSlow"},
+    {"pictures":60,"stall":350,"expect":"tooSlow"}
+  ]},
+  {"name":"late without a burst","timed":true,"timeline":[
+    {"pictures":4,"stall":120,"seconds":2,"expect":"good"},
+    {"pictures":4,"stall":120,"expect":"tooSlow"}
+  ]},
+  {"name":"plain TCP catches up","timed":false,"timeline":[
+    {"pictures":60,"stall":300,"seconds":2,"expect":"good"},
+    {"pictures":60,"stall":300,"seconds":6,"expect":"tooSlow"}
+  ]},
+  {"name":"still desktop with rare pictures","timed":false,"timeline":[
+    {"pictures":1,"seconds":600,"expect":"good"}
+  ]},
+  {"name":"slow PC on time","timed":true,"timeline":[
+    {"pictures":4,"seconds":10,"expect":"good"},
+    {"pictures":2,"seconds":10,"expect":"good"}
+  ]},
+  {"name":"Auto steps during bad network","timed":true,"auto":true,"timeline":[
+    {"pictures":60,"rate":10,"stall":300,"seconds":2,"expect":"good"},
+    {"pictures":60,"rate":10,"stall":300,"seconds":3,"expect":"tooSlow"},
+    {"pictures":60,"rate":11,"stall":300,"seconds":5,"expect":"tooSlow","advice":"none"},
+    {"pictures":60,"rate":6,"stall":300,"seconds":5,"expect":"tooSlow"},
+    {"pictures":60,"rate":7,"stall":300,"seconds":5,"expect":"tooSlow"}
+  ]},
+  {"name":"user bitrate change","timed":true,"timeline":[
+    {"pictures":30,"rate":20,"seconds":3,"expect":"good"},
+    {"pictures":30,"rate":10,"seconds":5,"expect":"good"}
+  ]},
+  {"name":"100 ppm drift","timed":true,"timeline":[
+    {"pictures":60,"ppm":-100,"seconds":600,"expect":"good"},
+    {"pictures":60,"ppm":-100,"stall":300,"seconds":2,"expect":"good"},
+    {"pictures":60,"ppm":-100,"stall":300,"expect":"tooSlow"}
+  ]},
+  {"name":"capture clock jumps","timed":true,"timeline":[
+    {"pictures":30,"seconds":2,"expect":"good"},
+    {"pictures":30,"offset":-5,"seconds":5,"expect":"good"},
+    {"pictures":30,"offset":10,"seconds":5,"expect":"good"},
+    {"pictures":30,"offset":10,"stall":300,"seconds":2,"expect":"good"},
+    {"pictures":30,"offset":10,"stall":300,"expect":"tooSlow"}
+  ]},
+  {"name":"Auto with high RTT","timed":true,"auto":true,"timeline":[
+    {"pictures":10,"rate":10,"seconds":2,"expect":"good"},
+    {"pictures":10,"rate":10,"rtt":160,"seconds":2,"expect":"good"},
+    {"pictures":10,"rate":10,"rtt":160,"seconds":1,"expect":"longDelay","advice":"none"},
+    {"pictures":10,"rate":11,"rtt":160,"seconds":5,"expect":"longDelay","advice":"none"},
+    {"pictures":10,"rate":6,"rtt":160,"seconds":5,"expect":"longDelay","advice":"none"}
+  ]},
+  {"name":"one high RTT cannot sustain a warning","timeline":[
+    {"rtt":200,"expect":"good"},
+    {"seconds":3,"expect":"good"}
+  ]},
+  {"name":"loss history during transition","timeline":[
+    {"lost":2,"expect":"good","total":2},
+    {"pause":true,"rtt":200,"expect":"good","total":2},
+    {"rtt":200,"seconds":4,"expect":"good","total":2},
+    {"rtt":200,"seconds":4,"expect":"longDelay","total":2},
+    {"rtt":200,"expect":"longDelay","total":0}
+  ]},
+  {"name":"local pressure during bursts","timeline":[
+    {"burst":true,"decode":40,"fps":60,"rtt":5,"seconds":2,"expect":"good"},
+    {"burst":true,"queue":60,"fps":60,"rtt":5,"expect":"deviceSlow","advice":"closePrograms"}
+  ]},
+  {"name":"TCP advice order","timeline":[
+    {"burst":true,"seconds":2,"expect":"good"},
+    {"burst":true,"rate":10,"lower":true,"udp":true,"expect":"tooSlow","advice":"tryUdp"}
+  ]},
+  {"name":"USB","timeline":[
+    {"usb":true,"burst":true,"seconds":2,"expect":"good"},
+    {"usb":true,"burst":true,"rate":10,"lower":true,"expect":"tooSlow","advice":"lowerBitrate"},
+    {"usb":true,"burst":true,"wifi":true,"path":"relay","expect":"tooSlow","advice":"none"}
+  ]},
+  {"name":"single resend","timeline":[
+    {"seconds":2,"expect":"good"},
+    {"resend":true,"expect":"good"}
+  ]},
+  {"name":"network burst overflows a fast device","timeline":[
+    {"drop":true,"burst":true,"decode":1,"fps":60,"seconds":2,"expect":"good"},
+    {"drop":true,"burst":true,"decode":1,"fps":60,"expect":"tooSlow"}
+  ]},
+  {"name":"device drops alone","timeline":[
+    {"drop":true,"decode":1,"fps":60,"seconds":2,"expect":"good"},
+    {"drop":true,"decode":1,"fps":60,"expect":"deviceSlow"}
+  ]},
+  {"name":"repeated transitions","timeline":[
+    {"lost":1,"seconds":2,"expect":"good"},
+    {"lost":1,"seconds":2,"expect":"losingData"},
+    {"pause":true,"lost":1,"expect":"good"},
+    {"lost":1,"seconds":4,"expect":"good"},
+    {"pause":true,"lost":1,"expect":"good"},
+    {"lost":1,"seconds":2,"expect":"good"},
+    {"lost":1,"seconds":2,"expect":"losingData"}
+  ]},
+  {"name":"Wi-Fi audit","traces":{"one":0,"two":0,"scheduler":0,"uniform":0,"normal":0,"key":0,"slowDrain":598,"short":598,"severe":598},
+   "seeds":[452,7,1301,8971],"timeline":[{"pictures":30,"seconds":600,"expect":"good"},{"pictures":60,"seconds":600,"expect":"good"}]}
+]

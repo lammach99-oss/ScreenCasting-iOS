@@ -222,6 +222,7 @@ struct RemoteTimedVideoAssembler {
 
     private var pending: Partial?
     var hasPartial: Bool { pending != nil }
+    var partialFrame: UInt32? { pending?.frame }
 
     mutating func reset() { pending = nil }
 

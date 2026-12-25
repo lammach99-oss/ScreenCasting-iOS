@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -202,7 +203,7 @@ struct SessionConnectionPresentation {
     let performance: SessionPerformanceReadout?
     let onPillHeightChange: (CGFloat) -> Void
     let onFiles: () -> Void
-    let onSettings: () -> Void
+    let onSettings: (HealthControlAction?) -> Void
     let onGestures: () -> Void
 
     var pairFocus: FocusCoordinator? = nil
@@ -771,7 +772,7 @@ struct SessionConnectionPresentation {
                 if ScreenPickerSnapshot.shouldShowPicker(remote: owner.networkManager.isRemoteControlSession,
                     mirror: !owner.networkManager.isRemoteControlSession, acceptedFeatures: owner.networkManager.remoteMonitorState.enabled ? 7 : 0,
                     typedSources: owner.networkManager.captureTargetState.enabled) { owner.screens }
-                if !owner.networkManager.isRemoteControlSession { owner.connectionPicker }
+                owner.connectionPicker
                 if let focus = owner.pairFocus {
                     PairSwitcherRow(focus: focus, scene: owner.pairScene)
                 } else if owner.networkManager.isRemoteControlSession {
@@ -1037,7 +1038,7 @@ struct SessionConnectionPresentation {
                         }
                     }
                     owner.actionButton("Files", icon: "arrow.left.arrow.right", compact: true) { owner.close(); owner.onFiles() }
-                    owner.actionButton("Settings", icon: "gearshape", compact: true) { owner.close(); owner.onSettings() }
+                    owner.actionButton("Settings", icon: "gearshape", compact: true) { owner.close(); owner.onSettings(nil) }
                 }
             }
         }
@@ -1103,19 +1104,130 @@ struct SessionConnectionPresentation {
 
         var body: some View {
             let presentation = owner.connectionPresentation
-            if presentation.activeRoute != nil || presentation.outcome != nil || presentation.action != nil {
-                VStack(alignment: .leading, spacing: 8) {
-                    owner.sectionTitle("Connection")
-                    if let route = presentation.activeRoute { activeRow(route) }
-                    if let outcome = presentation.outcome {
-                        Text(outcome).font(.footnote).fixedSize(horizontal: false, vertical: true)
-                            .foregroundStyle(Color(ink: SessionInk.secondary))
+            let showsRouteControls = !owner.networkManager.isRemoteControlSession
+            VStack(alignment: .leading, spacing: 8) {
+                owner.sectionTitle("Connection")
+                if let route = presentation.activeRoute { activeRow(route) }
+                HealthBlock(networkManager: owner.networkManager, isOpen: owner.isOpen, typeSize: owner.typeSize) { action in
+                    owner.lastInteraction = Date()
+                    owner.close()
+                    owner.onSettings(action)
+                }
+                if showsRouteControls, let outcome = presentation.outcome {
+                    Text(outcome).font(.footnote).fixedSize(horizontal: false, vertical: true)
+                        .foregroundStyle(Color(ink: SessionInk.secondary))
+                }
+                if showsRouteControls, let action = presentation.action {
+                    owner.separator()
+                    nextAction(action)
+                }
+            }
+        }
+
+        @MainActor private struct HealthBlock: View {
+            @ObservedObject var networkManager: NetworkManager
+            let isOpen: Bool
+            let typeSize: DynamicTypeSize
+            let onOpenSettings: (HealthControlAction) -> Void
+            @State private var appeared = false
+            @Environment(\.scenePhase) private var scenePhase
+
+            private func toneColor(for tone: HealthTone) -> Color {
+                switch tone {
+                case .waiting: Color(ink: SessionInk.secondary)
+                case .good: Color(ink: SessionInk.positive)
+                case .warning: Color(ink: SessionInk.warning)
+                }
+            }
+
+            private func canOpen(_ action: HealthControlAction) -> Bool {
+                switch action {
+                case .quality:
+                    let supportsAuto = ClientStreamSettingsPreference.supportsAudioAndAuto(remote: networkManager.isRemoteControlSession)
+                    let automaticBitrate = networkManager.desiredAdaptiveBitrateEnabled && supportsAuto && !networkManager.legacyAutomaticBitrateUnavailable
+                    return !networkManager.fixedRemoteBitrate &&
+                        SettingsCopy.showsBitrateSlider(autoQuality: networkManager.autoQualityEnabled, automaticBitrate: automaticBitrate)
+                case .transport:
+                    return networkManager.isRemoteControlSession && networkManager.remoteVideo != nil
+                }
+            }
+
+            var body: some View {
+                let health = ConnectionHealthCopy.present(networkManager.connectionHealth, device: .iPad)
+                let advice = health.adviceText
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: health.symbol)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(toneColor(for: health.tone))
+                            .accessibilityHidden(true)
+                        Text(health.verdictText)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color(ink: SessionInk.text))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    if let action = presentation.action {
-                        if presentation.activeRoute != nil { owner.separator() }
-                        nextAction(action)
+                    Text(advice ?? " ")
+                        .font(.footnote)
+                        .foregroundStyle(Color(ink: SessionInk.secondary))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .opacity(advice == nil ? 0 : 1)
+                        .accessibilityHidden(advice == nil)
+                    if let action = health.action, let label = health.actionLabel, canOpen(action) {
+                        Button {
+                            guard canOpen(action) else { return }
+                            onOpenSettings(action)
+                        } label: {
+                            Text(label).font(.footnote)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(minWidth: 44, minHeight: 44)
+                        }
+                        .buttonStyle(.bordered)
+                        .accessibilityHint(action == .quality ? "Opens stream quality settings" : "Opens video transport settings")
+                    }
+                    HealthFiguresGrid(health: health, accessibility: typeSize.isAccessibilitySize)
+                }
+                .onAppear { appeared = true }
+                .onDisappear { appeared = false }
+                .onChange(of: health.verdict) { _, newVerdict in
+                    guard isOpen, appeared, scenePhase == .active else { return }
+                    UIAccessibility.post(notification: .announcement,
+                                        argument: ConnectionHealthCopy.status(for: newVerdict, device: .iPad).verdictText)
+                }
+            }
+        }
+
+        private struct HealthFiguresGrid: View {
+            let health: ConnectionHealthPresentation
+            let accessibility: Bool
+
+            private var columns: [GridItem] {
+                accessibility
+                    ? [GridItem(.flexible(), alignment: .leading)]
+                    : [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)]
+            }
+
+            var body: some View {
+                LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
+                    ForEach(HealthFigureSlot.allCases) { slot in
+                        let figure = health.figure(for: slot)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(figure?.label ?? slot.label)
+                                .font(.caption)
+                                .foregroundStyle(Color(ink: SessionInk.secondary))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text(figure?.value ?? " ")
+                                .font(.footnote)
+                                .monospacedDigit()
+                                .foregroundStyle(Color(ink: SessionInk.text))
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .opacity(figure == nil ? 0 : 1)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(figure?.accessibleText ?? "")
+                        .accessibilityHidden(figure == nil)
                     }
                 }
+                .padding(.top, 2)
             }
         }
 
@@ -2323,16 +2435,7 @@ enum PhonePanelSection: String, CaseIterable {
             let stack = landscape ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
             ScrollView(landscape ? .vertical : .horizontal) {
                 stack {
-                    if landscape {
-                        Button { setCollapsed(true) } label: {
-                            VStack(spacing: 0) {
-                                connectionStatus
-                                Image(systemName: "chevron.right").font(.caption2)
-                            }.frame(minWidth: 44, minHeight: 44)
-                        }
-                        .accessibilityLabel("Collapse session controls")
-                        .accessibilityValue(connectionWord)
-                    } else { connectionStatus }
+                    PhoneRailHealthControl(network: network, landscape: landscape) { setCollapsed(true) }
                     Button {
                         if keyboard.requested {
                             keyboard.dismiss()
@@ -2382,25 +2485,40 @@ enum PhonePanelSection: String, CaseIterable {
         PhonePCPreferences.setRailCollapsed(value, for: pcIdentity)
     }
 
-    private var connectionWord: String {
-        switch SettingsCopy.connection(rttMs: network.hudTelemetry.rttMs) {
-        case .none: "Waiting"
-        case .good: "Good"
-        case .fair, .slow: "Weak"
-        }
-    }
+    @MainActor private struct PhoneRailHealthControl: View {
+        @ObservedObject var network: NetworkManager
+        let landscape: Bool
+        let onCollapse: () -> Void
 
-    private var connectionStatus: some View {
-        let level = SettingsCopy.connection(rttMs: network.hudTelemetry.rttMs)
-        let color: Color = level == .none ? .secondary : level == .good ? .green : .orange
-        return VStack(spacing: 2) {
-            Circle().fill(color).frame(width: 7, height: 7)
-            Text(connectionWord).font(.caption2)
+        var body: some View {
+            let status = ConnectionHealthCopy.phoneStatus(for: network.connectionHealth.verdict)
+            let color: Color = status.tone == .waiting ? .secondary : status.tone == .good ? .green : .orange
+            let badge = VStack(spacing: 2) {
+                Image(systemName: status.symbol)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(color)
+                    .accessibilityHidden(true)
+                Text(status.word).font(.caption2)
+            }
+            .frame(minWidth: 44, minHeight: 36)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Connection quality")
+            .accessibilityValue(status.word)
+            Group {
+                if landscape {
+                    Button(action: onCollapse) {
+                        VStack(spacing: 0) {
+                            badge
+                            Image(systemName: "chevron.right").font(.caption2)
+                        }.frame(minWidth: 44, minHeight: 44)
+                    }
+                    .accessibilityLabel("Collapse session controls")
+                    .accessibilityValue(status.word)
+                } else {
+                    badge
+                }
+            }
         }
-        .frame(minWidth: 44, minHeight: 36)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Connection quality")
-        .accessibilityValue(connectionWord)
     }
 
     private var screenMenu: some View {
@@ -2571,10 +2689,12 @@ enum PhonePanelSection: String, CaseIterable {
             List {
                 Section {
                     Label(host.isEmpty ? "Connected PC" : host, systemImage: "desktopcomputer")
-                    PhoneConnectionQuality(network: network)
                     if paused && !network.remoteSecureDesktopCovered {
                         Text("Control paused by the PC").accessibilityValue("View only")
                     }
+                }
+                Section("Connection") {
+                    ConnectionHealthRows(network: network, isVisible: panel && foreground && !showingFiles && command == nil)
                 }
                 ForEach(PhonePanelSection.allCases, id: \.self) { section in
                     panelSection(section)
@@ -2608,17 +2728,101 @@ enum PhonePanelSection: String, CaseIterable {
                 }
         }
     }
+
+    @MainActor private struct ConnectionHealthRows: View {
+        @ObservedObject var network: NetworkManager
+        let isVisible: Bool
+        @State private var appeared = false
+        @Environment(\.scenePhase) private var scenePhase
+
+        private func toneColor(for tone: HealthTone) -> Color {
+            switch tone {
+            case .waiting: .secondary
+            case .good: .green
+            case .warning: .orange
+            }
+        }
+
+        var body: some View {
+            let health = ConnectionHealthCopy.present(network.connectionHealth, device: .iPhone)
+            let advice = health.adviceText
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: health.symbol)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(toneColor(for: health.tone))
+                    .accessibilityHidden(true)
+                Text(health.verdictText)
+                    .font(.subheadline.weight(.semibold))
+            }
+            .onAppear { appeared = true }
+            .onDisappear { appeared = false }
+            .onChange(of: health.verdict) { _, newVerdict in
+                guard isVisible, appeared, scenePhase == .active else { return }
+                UIAccessibility.post(notification: .announcement,
+                                    argument: ConnectionHealthCopy.status(for: newVerdict, device: .iPhone).verdictText)
+            }
+            Text(advice ?? " ")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .opacity(advice == nil ? 0 : 1)
+                .accessibilityHidden(advice == nil)
+            if let action = health.action, let label = health.actionLabel {
+                switch action {
+                case .quality:
+                    NavigationLink(label) { PhoneQualityDetail(network: network) }
+                case .transport:
+                    NavigationLink(label) { PhoneTransportDetail() }
+                }
+            }
+            ForEach(HealthFigureSlot.allCases) { slot in
+                let figure = health.figure(for: slot)
+                LabeledContent(figure?.label ?? slot.label) {
+                    Text(figure?.value ?? " ").monospacedDigit()
+                }
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .opacity(figure == nil ? 0 : 1)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(figure?.accessibleText ?? "")
+                .accessibilityHidden(figure == nil)
+            }
+        }
+    }
+
+    @MainActor private struct PhoneQualityDetail: View {
+        @ObservedObject var network: NetworkManager
+
+        var body: some View {
+            Form {
+                Section("Quality") { PhoneRailQuality.Controls(network: network) }
+            }
+            .navigationTitle("Quality")
+        }
+    }
+
+    @MainActor private struct PhoneTransportDetail: View {
+        @AppStorage(RemoteUdpLane.preferenceKey) private var phoneVideoUDP = true
+
+        var body: some View {
+            Form {
+                Section("Video transport") {
+                    Toggle("Video over UDP", isOn: $phoneVideoUDP)
+                        .accessibilityHint("Applies at the next Remote connection.")
+                }
+            }
+            .navigationTitle("Video transport")
+        }
+    }
 }
 
 @MainActor private struct PhoneRailQuality: View {
-    @ObservedObject var network: NetworkManager
-    @ObservedObject var stream: StreamManager
-    @State private var bitrate: Double = 20
+    /// Shared by the rail popover and the connection panel.
+    @MainActor struct Controls: View {
+        @ObservedObject var network: NetworkManager
+        @State private var bitrate: Double = 20
 
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Quality").font(.headline)
+        var body: some View {
+            Group {
                 Toggle("Automatic quality", isOn: Binding(get: { network.autoQualityEnabled },
                                                           set: { network.setAutoQualityEnabled($0) }))
                     .frame(minHeight: 44)
@@ -2638,16 +2842,29 @@ enum PhonePanelSection: String, CaseIterable {
                     .frame(minHeight: 44)
                     .accessibilityValue(String(format: "%.0f megabits per second", bitrate))
                 }
+            }
+            .onReceive(network.$desiredBitrateMbps) { bitrate = $0 }
+        }
+    }
+
+    @ObservedObject var network: NetworkManager
+    @ObservedObject var stream: StreamManager
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Quality").font(.headline)
+                Controls(network: network)
                 Divider()
                 LabeledContent("Rendered", value: String(format: "%.0f FPS", stream.currentFPS))
                 if !network.fixedRemoteBitrate {
-                    LabeledContent("Bitrate in use", value: String(format: "%.1f Mbps", network.effectiveBitrateMbps))
+                    LabeledContent("Bitrate in use", value: network.remoteBitrateUnconfirmed ? "Not confirmed" :
+                        String(format: "%.1f Mbps", network.effectiveBitrateMbps))
                 }
             }.padding()
         }
         .frame(width: 280)
         .frame(idealHeight: 240, maxHeight: 320)
-        .onReceive(network.$desiredBitrateMbps) { bitrate = $0 }
     }
 }
 

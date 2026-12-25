@@ -680,7 +680,7 @@ final class SessionPanelTests: XCTestCase {
                 for voiceOver in [false, true] {
                     let panel = SessionPanelOverlay(networkManager: network, hostLabel: "PC", isOpen: .constant(true),
                         remoteInput: RemoteSessionInputState(), tailnetTarget: false, performance: nil,
-                        onPillHeightChange: { _ in }, onFiles: {}, onSettings: {}, onGestures: {})
+                        onPillHeightChange: { _ in }, onFiles: {}, onSettings: { _ in }, onGestures: {})
                         .expandedInputForTesting(voiceOver: voiceOver)
                         .environmentObject(input)
                         .environment(\.dynamicTypeSize, size)

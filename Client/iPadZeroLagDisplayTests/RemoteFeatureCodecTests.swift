@@ -2124,12 +2124,104 @@ extension RemoteFeatureCodecTests {
     }
     #endif
 
+    func testAVCSettingsReadRetiresPendingAndConfirmedIDsOnDesktopFence() {
+        var read = RemoteSettingsRead()
+        read.requestID = 10
+        XCTAssertFalse(read.reject(11))
+        XCTAssertEqual(read.requestID, 10)
+        XCTAssertTrue(read.reject(10))
+        XCTAssertNil(read.requestID)
+        XCTAssertFalse(read.reject(10))
+        read.requestID = 12
+        read.retire()
+        XCTAssertFalse(read.confirm(12))
+        read.requestID = 13
+        XCTAssertTrue(read.confirm(13))
+        XCTAssertTrue(read.ready)
+        read.retire()
+        XCTAssertFalse(read.ready)
+        for id in UInt32(14)...16 {
+            read.requestID = id
+            XCTAssertTrue(read.reject(id))
+            XCTAssertFalse(read.exhausted)
+        }
+        read.requestID = 17
+        XCTAssertTrue(read.reject(17))
+        XCTAssertTrue(read.exhausted)
+        read.retire()
+        XCTAssertFalse(read.exhausted)
+    }
+
+    func testAVCSettingsRetryBelongsToOneFailedRead() {
+        var read = RemoteSettingsRead()
+        for (index, delay) in [1.0, 2.0, 4.0].enumerated() {
+            let id = UInt32(index + 1)
+            read.requestID = id
+            XCTAssertTrue(read.reject(id))
+            XCTAssertEqual(read.retryDelay, delay)
+            XCTAssertFalse(read.restartIfExhausted(edited: true))
+            XCTAssertFalse(read.takeRetry(id + 1))
+            XCTAssertTrue(read.takeRetry(id))
+            XCTAssertFalse(read.takeRetry(id))
+        }
+        read.requestID = 4
+        XCTAssertTrue(read.reject(4))
+        XCTAssertNil(read.retryDelay)
+        XCTAssertFalse(read.takeRetry(4))
+        XCTAssertTrue(read.restartIfExhausted(edited: false))
+        XCTAssertFalse(read.restartIfExhausted(edited: false))
+        read.requestID = 5
+        XCTAssertTrue(read.reject(5))
+        XCTAssertEqual(read.retryDelay, 1)
+        read.retire()
+        read.requestID = 6
+        XCTAssertTrue(read.reject(6))
+        XCTAssertFalse(read.takeRetry(5))
+        XCTAssertTrue(read.takeRetry(6))
+        read.requestID = 7
+        XCTAssertTrue(read.confirm(7))
+        XCTAssertFalse(read.restartIfExhausted(edited: true))
+        XCTAssertNil(read.retryDelay)
+    }
+
+    func testPicturesCannotKeepAskingAPCThatAlwaysRejects() {
+        var read = RemoteSettingsRead(), reads: UInt32 = 0
+        func round() {
+            repeat { reads += 1; read.requestID = reads; XCTAssertTrue(read.reject(reads)) } while read.takeRetry(reads)
+        }
+        round()
+        for _ in 0..<5 where read.restartIfExhausted(edited: false) { round() }
+        XCTAssertEqual(reads, 8)
+        XCTAssertTrue(read.restartIfExhausted(edited: true))
+        round()
+        XCTAssertTrue(read.restartIfExhausted(edited: false))
+        read.requestID = 90
+        XCTAssertTrue(read.confirm(90))
+        XCTAssertTrue(read.ready)
+    }
+
+    func testAVCManualRateRequiresSelectionAndTimelyGrant() throws {
+        for grant: UInt64 in [0x80000000, 0x04000000, 0x84000000] {
+            var f = RemoteFeatureNegotiation.trackpadSession()
+            XCTAssertTrue(f.begin(now: 0, offerAVC: true))
+            let bytes = try XCTUnwrap(f.pong(flags: 0x4000, now: 1))
+            XCTAssertEqual(RemoteFeaturesMessage.decode(bytes)?.features, 0x84000013)
+            let result = RemoteFeaturesMessage(features: grant).encode()
+            var late = f
+            XCTAssertFalse(late.result(flags: 0, payload: result, now: 7))
+            XCTAssertFalse(late.selectedAVCBitrate)
+            XCTAssertEqual(f.result(flags: 0, payload: result, now: 2), grant != 0x80000000)
+            XCTAssertEqual(f.selectedAVCBitrate, grant == 0x84000000)
+            if f.selectedAVC { XCTAssertTrue(f.blocksLegacyControls) }
+        }
+    }
+
     func testClassicAVCOldHostEarlyVideoAndLateResultStayHEVC() throws {
         for path in ["old", "early", "late", "selected"] {
             var features = RemoteFeatureNegotiation.trackpadSession()
             XCTAssertTrue(features.begin(now: 0, offerAVC: true))
             let bytes = try XCTUnwrap(features.pong(flags: 0x4000, now: 1, requestRemoteFiles: true))
-            XCTAssertEqual(RemoteFeaturesMessage.decode(bytes)?.features, 0x04080113)
+            XCTAssertEqual(RemoteFeaturesMessage.decode(bytes)?.features, 0x84080113)
             if path == "early" { features.lockLegacyVideo() }
             let result = RemoteFeaturesMessage(features: path == "old" ? 3 : 0x04000003)
             XCTAssertEqual(features.result(flags: 0, payload: result.encode(), now: path == "late" ? 6 : 2), path != "late")

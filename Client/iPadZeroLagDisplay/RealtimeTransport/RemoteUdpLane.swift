@@ -320,6 +320,9 @@ final class RemoteUdpLane {
     private enum RetryGrant { case none, scheduled, queued, written }
     private var grant: RetryGrant = .none
     var retryAccepted: Bool { grant == .queued || grant == .written }
+    private var retiredDiscards = 0
+    var discardedPictures: Int { retiredDiscards + (receiver?.discardedPictures ?? 0) }
+    var canResumePreference: Bool { !prefersUDP && recovered && !preferenceFailed && !endedByPeer }
     private var prefersUDP = true
     private enum PreferenceWrite { case initial, offPending, offQueued, offSending, offWritten, onQueued, onWritten, onFailed }
     private var preferenceWrite: PreferenceWrite = .initial
@@ -783,6 +786,7 @@ final class RemoteUdpLane {
         pendingOffer?.eraseSecrets()
         pendingOffer = nil
         crypto = nil
+        retiredDiscards = discardedPictures
         receiver = nil
         transport?.close()
     }

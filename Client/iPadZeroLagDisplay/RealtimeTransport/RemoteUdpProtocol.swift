@@ -299,6 +299,7 @@ final class RemoteUdpHevcReceiver {
     private var highest: Int64
     private var retrySpacing: TimeInterval = 0, repairWait: TimeInterval = 0
     private var nack: ((UInt16, UInt32, UInt16) -> Void)?
+    private(set) var discardedPictures = 0
     private(set) var repaired = 0
 
     func enableRepair(rttMs: Int, send: @escaping (UInt16, UInt32, UInt16) -> Void) {
@@ -462,6 +463,8 @@ final class RemoteUdpHevcReceiver {
     }
 
     private func drop(_ reason: Loss, at now: TimeInterval, events: inout [Event]) {
+        // Several missing fragments can invalidate the same access unit.
+        if active && !discard && reason != .needsIrap && reason != .leadingRasl { discardedPictures += 1 }
         if active && !discard && independent && waiting { requested = false }
         discard = true
         waiting = true

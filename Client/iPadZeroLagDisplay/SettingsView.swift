@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 // MARK: - SettingsView
@@ -23,6 +24,7 @@ import SwiftUI
     var pairFocus: FocusCoordinator? = nil
     var pairScene: String = ""
     var showsDoneButton: Bool = true
+    var initialFocus: HealthControlAction? = nil
     @State private var diagnosticsURL: URL?
     @State private var exportIssue: String?
 
@@ -214,11 +216,20 @@ import SwiftUI
 
     public var body: some View {
         NavigationStack {
-            Form {
-                if phone {
-                    phoneSections
-                } else {
-                    padSections
+            ScrollViewReader { scrollProxy in
+                Form {
+                    if phone {
+                        phoneSections
+                    } else {
+                        padSections
+                    }
+                }
+                .onAppear {
+                    if let target = initialFocus {
+                        DispatchQueue.main.async {
+                            scrollProxy.scrollTo(target, anchor: .center)
+                        }
+                    }
                 }
             }
             .modifier(PhonePCRenameAlert(pin: $phoneRenamePin, draft: $phoneRenameDraft, canChooseHost: { canChooseHost }) {
@@ -484,6 +495,7 @@ import SwiftUI
                         .frame(minHeight: 44)
                         .accessibilityValue(String(format: "%.0f megabits per second", owner.draftBitrate))
                     }
+                    .id(HealthControlAction.quality)
                 }
                 if owner.phone || owner.networkManager.isRemoteControlSession {
                     if let status = owner.networkManager.remoteAudioStatus {
@@ -651,7 +663,8 @@ import SwiftUI
         @ViewBuilder private var rows: some View {
                     if !owner.networkManager.fixedRemoteBitrate,
                        !owner.networkManager.isRemoteControlSession || owner.networkManager.effectiveQualitySummary == nil {
-                        LabeledContent("PC is using", value: SettingsCopy.pcSettingsValue(
+                        LabeledContent("PC is using", value: owner.networkManager.remoteBitrateUnconfirmed
+                            ? "Not confirmed" : SettingsCopy.pcSettingsValue(
                             adaptive: owner.networkManager.isAdaptiveBitrate,
                             mbps: owner.networkManager.effectiveBitrateMbps,
                             audio: owner.networkManager.effectiveAudioEnabled))
@@ -663,7 +676,8 @@ import SwiftUI
                     owner.latencyRow("Decoding a frame", owner.networkManager.lastDecodeLatencyMs)
                     if !owner.networkManager.fixedRemoteBitrate {
                         LabeledContent("Bitrate in use",
-                                       value: String(format: "%.0f Mbps", owner.networkManager.effectiveBitrateMbps))
+                                       value: owner.networkManager.remoteBitrateUnconfirmed ? "Not confirmed" :
+                                           String(format: "%.0f Mbps", owner.networkManager.effectiveBitrateMbps))
                     }
                     LabeledContent("Video received",
                                    value: String(format: "%.1f Mbps", owner.networkManager.hudTelemetry.videoRxMbps))
@@ -746,15 +760,187 @@ enum SettingsCopy {
         default: ("Slow", .slow)
         }
     }
+}
 
-    /// Phone connection word from protocol round trip p50 (frame receive time rounds to 0 on fast links).
-    static func connection(rttMs: Double) -> Level {
-        switch rttMs {
-        case ...0: .none
-        case ..<50: .good
-        case ..<150: .fair
-        default: .slow
+enum HealthDevice: Equatable { case unknown, pc, iPad, iPhone }
+enum HealthTone: Equatable { case waiting, good, warning }
+enum HealthControlAction: Equatable, Hashable { case quality, transport }
+
+enum HealthFigureSlot: String, CaseIterable, Identifiable {
+    case fps, received, bitrate, delay, lost, decode, video
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .fps: "Frame rate"
+        case .received: "Received"
+        case .bitrate: "Bitrate in use"
+        case .delay: "Delay"
+        case .lost: "Lost pictures in 10 s"
+        case .decode: "Decode time"
+        case .video: "Video"
         }
+    }
+}
+
+struct HealthFigure: Equatable, Identifiable {
+    let id: String
+    let label: String
+    let value: String
+    let accessibleText: String
+}
+
+struct HealthStatusSummary: Equatable {
+    let verdict: HealthVerdict
+    let tone: HealthTone
+    let symbol: String
+    let verdictText: String
+    var isWarning: Bool { tone == .warning }
+}
+
+struct PhoneHealthStatus: Equatable {
+    let word: String
+    let tone: HealthTone
+    let symbol: String
+}
+
+struct ConnectionHealthPresentation: Equatable {
+    let verdict: HealthVerdict
+    let tone: HealthTone
+    let symbol: String
+    let verdictText: String
+    let adviceText: String?
+    let action: HealthControlAction?
+    let actionLabel: String?
+    let figures: [HealthFigure]
+    var isWarning: Bool { tone == .warning }
+
+    func figure(for slot: HealthFigureSlot) -> HealthFigure? {
+        figures.first { $0.id == slot.rawValue }
+    }
+}
+
+enum ConnectionHealthCopy {
+    private static let locale = Locale(identifier: "en_US_POSIX")
+
+    static func status(for verdict: HealthVerdict,
+                       device: HealthDevice = .unknown) -> HealthStatusSummary {
+        let tone: HealthTone = switch verdict {
+        case .waiting: .waiting
+        case .good: .good
+        default: .warning
+        }
+        let symbol: String = switch tone {
+        case .waiting: "clock"
+        case .good: "checkmark.circle"
+        case .warning: "exclamationmark.triangle"
+        }
+        return HealthStatusSummary(
+            verdict: verdict,
+            tone: tone,
+            symbol: symbol,
+            verdictText: verdictText(for: verdict, device: device)
+        )
+    }
+
+    static func present(_ snapshot: ConnectionHealthSnapshot,
+                        device: HealthDevice = .unknown) -> ConnectionHealthPresentation {
+        let summary = status(for: snapshot.verdict, device: device)
+        let advice = adviceDetails(for: snapshot.advice)
+        return ConnectionHealthPresentation(
+            verdict: summary.verdict,
+            tone: summary.tone,
+            symbol: summary.symbol,
+            verdictText: summary.verdictText,
+            adviceText: advice.text,
+            action: advice.action,
+            actionLabel: advice.label,
+            figures: buildFigures(snapshot)
+        )
+    }
+
+    static func phoneStatus(for verdict: HealthVerdict) -> PhoneHealthStatus {
+        switch verdict {
+        case .waiting:
+            PhoneHealthStatus(word: "Waiting", tone: .waiting, symbol: "clock")
+        case .good:
+            PhoneHealthStatus(word: "Good", tone: .good, symbol: "checkmark.circle.fill")
+        case .losingData, .tooSlow, .longDelay, .deviceSlow, .pcSlow:
+            PhoneHealthStatus(word: "Weak", tone: .warning, symbol: "exclamationmark.triangle.fill")
+        }
+    }
+
+    private static func verdictText(for verdict: HealthVerdict, device: HealthDevice) -> String {
+        switch verdict {
+        case .waiting: "Waiting for picture"
+        case .good: "Connection is good"
+        case .losingData: "Network is losing data"
+        case .tooSlow: "Pictures arrive late"
+        case .longDelay: "Long network delay"
+        case .deviceSlow:
+            switch device {
+            case .pc: "This PC can't keep up"
+            case .iPad: "This iPad can't keep up"
+            case .iPhone: "This iPhone can't keep up"
+            case .unknown: "This device can't keep up"
+            }
+        case .pcSlow: "Remote PC sends few pictures"
+        }
+    }
+
+    private static func adviceDetails(for advice: HealthAdvice) -> (text: String?, action: HealthControlAction?, label: String?) {
+        switch advice {
+        case .none: (nil, nil, nil)
+        case .lowerBitrate: ("Lower the bitrate.", .quality, "Open quality")
+        case .tryUdp: ("Switch video to UDP.", .transport, "Video transport")
+        case .tryTcp: ("Switch video to TCP.", .transport, "Video transport")
+        case .closerOrCable: ("Move closer to the router or use a cable.", nil, nil)
+        case .closePrograms: ("Close other programs on this device.", nil, nil)
+        case .checkPc: ("Check whether the remote PC is busy.", nil, nil)
+        case .directConnection: ("The connection goes through a relay. Use the same Wi-Fi or a direct connection.", nil, nil)
+        }
+    }
+
+    private static func buildFigures(_ snapshot: ConnectionHealthSnapshot) -> [HealthFigure] {
+        var figures: [HealthFigure] = []
+        if let fps = snapshot.shownFps, fps.isFinite, fps >= 0 {
+            let n = formatOneDecimal(fps)
+            figures.append(HealthFigure(id: "fps", label: "Frame rate", value: "\(n) fps",
+                                        accessibleText: "Frame rate, \(n) frames per second"))
+        }
+        if let received = snapshot.receivedMbps, received.isFinite, received >= 0 {
+            let n = formatOneDecimal(received)
+            figures.append(HealthFigure(id: "received", label: "Received", value: "\(n) Mbps",
+                                        accessibleText: "Received, \(n) megabits per second"))
+        }
+        if let bitrate = snapshot.bitrateMbps, bitrate.isFinite, bitrate > 0 {
+            let n = formatOneDecimal(bitrate)
+            figures.append(HealthFigure(id: "bitrate", label: "Bitrate in use", value: "\(n) Mbps",
+                                        accessibleText: "Bitrate in use, \(n) megabits per second"))
+        }
+        if let delay = snapshot.rttMs, delay.isFinite, delay > 0 {
+            let n = formatOneDecimal(delay)
+            figures.append(HealthFigure(id: "delay", label: "Delay", value: "\(n) ms",
+                                        accessibleText: "Delay, \(n) milliseconds"))
+        }
+        if let lost = snapshot.lostPictures, lost >= 0 {
+            figures.append(HealthFigure(id: "lost", label: "Lost pictures in 10 s", value: "\(lost)",
+                                        accessibleText: "Lost pictures in 10 seconds, \(lost)"))
+        }
+        if let decode = snapshot.decodeMs, decode.isFinite, decode >= 0 {
+            let n = formatOneDecimal(decode)
+            figures.append(HealthFigure(id: "decode", label: "Decode time", value: "\(n) ms",
+                                        accessibleText: "Decode time, \(n) milliseconds"))
+        }
+        if let lane = snapshot.lane {
+            let text = lane == .udp ? "UDP" : "TCP"
+            figures.append(HealthFigure(id: "video", label: "Video", value: text,
+                                        accessibleText: "Video, \(text)"))
+        }
+        return figures
+    }
+
+    private static func formatOneDecimal(_ value: Double) -> String {
+        String(format: "%.1f", locale: locale, value)
     }
 }
 
@@ -762,24 +948,20 @@ enum SettingsCopy {
     @ObservedObject var network: NetworkManager
 
     var body: some View {
-        let level = SettingsCopy.connection(rttMs: network.hudTelemetry.rttMs)
         let connected = network.connectionState == .streaming
-        let word: String = switch level {
-        case .good: "Good"
-        case .fair: "Fair"
-        case .slow: "Poor"
-        case .none: "Measuring"
-        }
-        let color: Color = switch level {
+        let status = ConnectionHealthCopy.phoneStatus(for: network.connectionHealth.verdict)
+        let color: Color = switch status.tone {
         case .good: .green
-        case .fair: .orange
-        case .slow: .red
-        case .none: .secondary
+        case .warning: .orange
+        case .waiting: .secondary
         }
         LabeledContent("Connection") {
-            HStack {
-                Circle().fill(connected ? color : .secondary).frame(width: 8, height: 8)
-                Text(connected ? word : "Disconnected")
+            HStack(spacing: 6) {
+                Image(systemName: connected ? status.symbol : "minus.circle")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(connected ? color : .secondary)
+                    .accessibilityHidden(true)
+                Text(connected ? status.word : "Disconnected")
             }
         }
     }
@@ -1024,6 +1206,7 @@ extension View {
         } label: {
             label("Video transport", value: transport)
         }
+        .id(HealthControlAction.transport)
         .accessibilityLabel("Video transport")
         .accessibilityValue(Text(transport))
         .accessibilityHint(Text(transportHint ?? nextConnection))

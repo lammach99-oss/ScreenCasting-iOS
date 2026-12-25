@@ -320,7 +320,7 @@ final class RemoteWakeTests: XCTestCase {
         var avc = RemoteFeatureNegotiation()
         XCTAssertTrue(avc.begin(now: 0, offerAVC: true))
         let bytes = try XCTUnwrap(avc.pong(flags: 0x4000, now: 0.1, requestWake: true, requestShutdown: true))
-        XCTAssertEqual(RemoteFeaturesMessage.decode(bytes)?.features, 0x06004003)
+        XCTAssertEqual(RemoteFeaturesMessage.decode(bytes)?.features, 0x86004003)
         var target = RemoteFeatureNegotiation.targetSession()
         XCTAssertTrue(target.begin(now: 0))
         let staged = try XCTUnwrap(target.pong(flags: 0x4000, now: 0.1, requestWake: true, requestShutdown: true))

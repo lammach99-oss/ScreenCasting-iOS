@@ -633,6 +633,17 @@ enum ClientStreamSettingsStore {
         defaults.set(defaults.object(forKey: bitrateKey) != nil, forKey: migratedCastingBitrateKey + ".explicit")
         defaults.set(load(defaults: defaults).bitrateMbps, forKey: migratedCastingBitrateKey)
     }
+    static func hasExplicitRemoteBitrate(hostID: Data, phone: Bool, defaults: UserDefaults) -> Bool {
+        let key = hostSettingKey("manualBitrateMbps", hostID: hostID, remote: true)
+        guard let saved = (defaults.object(forKey: key) as? NSNumber)?.doubleValue else { return false }
+        let marker = hostSettingKey("manualBitrateExplicit", hostID: hostID, remote: true)
+        if let explicit = defaults.object(forKey: marker) as? Bool { return explicit }
+        // Older pairings stored the seed and user edits in the same field.
+        if phone { return saved != phoneRemoteDefaultMbps }
+        let seed = (defaults.object(forKey: migratedRemoteBitrateKey) as? NSNumber)?.doubleValue
+        return saved != ClientStreamSettingsPreference.defaultBitrateMbps && saved != seed
+    }
+
     static func migrateRemoteBitrate(defaults: UserDefaults) {
         guard defaults.object(forKey: migratedRemoteBitrateKey) == nil else { return }
         defaults.set(load(defaults: defaults).bitrateMbps, forKey: migratedRemoteBitrateKey)
@@ -645,7 +656,9 @@ enum ClientStreamSettingsStore {
         guard defaults.object(forKey: key) == nil else { return }
         let target = phone && remote ? phoneRemoteDefaultMbps : load(defaults: defaults).bitrateMbps
         defaults.set(target, forKey: key)
-        if !remote {
+        if remote {
+            defaults.set(false, forKey: hostSettingKey("manualBitrateExplicit", hostID: hostID, remote: true))
+        } else {
             defaults.set(defaults.object(forKey: bitrateKey) != nil, forKey: hostSettingKey("manualBitrateExplicit", hostID: hostID))
         }
     }
@@ -691,6 +704,9 @@ enum ClientStreamSettingsStore {
         if remote {
             guard let hostID else { return }
             defaults.set(normalized.bitrateMbps, forKey: hostSettingKey("manualBitrateMbps", hostID: hostID, remote: true))
+            if bitrateEdited {
+                defaults.set(true, forKey: hostSettingKey("manualBitrateExplicit", hostID: hostID, remote: true))
+            }
             return
         }
         if bitrateEdited {

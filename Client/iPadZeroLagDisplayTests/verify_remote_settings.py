@@ -109,9 +109,10 @@ class RemoteSettingsChecks(unittest.TestCase):
                 self.assertRegex(after, r'if !(?:owner\.networkManager|network)\.fixedRemoteBitrate \{\s*'
                                         r'LabeledContent\("Bitrate in use"')
         self.assertIn('if !owner.networkManager.fixedRemoteBitrate,', view)
-        # Only negotiated Remote AVC is fixed. A saved preference can still fall back to HEVC.
+        # A saved codec preference alone grants no AVC controls.
         network = read('NetworkManager.swift')
-        self.assertIn('if capabilities.family == .pad { return remoteVideo?.selectedAVC == true }', network)
+        self.assertIn('!remoteFeatures.selectedAVCBitrate', network)
+        self.assertIn('remoteFeatures.selectedAVCBitrate && remoteAVC.streaming', network)
         self.assertIn('remoteFeatures.selectedAVC || activeVideoCodec == .h264', network)
         self.assertIn('remoteInputConnection && targetOnQueue == nil &&', network)
 

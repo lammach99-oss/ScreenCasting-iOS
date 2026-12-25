@@ -1,5 +1,52 @@
 import Foundation
 
+// A read belongs to one desktop. Only its own reply can unlock manual updates.
+struct RemoteSettingsRead {
+    var requestID: UInt32?
+    private(set) var ready = false
+    private var failures = 0
+    private var retryID: UInt32?
+    private var pictureRestarted = false
+    var exhausted: Bool { failures >= 4 }
+    var retryDelay: TimeInterval? {
+        guard retryID != nil else { return nil }
+        return TimeInterval(1 << (failures - 1))
+    }
+
+    mutating func reject(_ id: UInt32) -> Bool {
+        guard id == requestID else { return false }
+        requestID = nil
+        ready = false
+        failures += 1
+        retryID = exhausted ? nil : id
+        return true
+    }
+
+    mutating func takeRetry(_ id: UInt32) -> Bool {
+        guard retryID == id, requestID == nil, !ready else { return false }
+        retryID = nil
+        return true
+    }
+
+    /// An edit always starts again. Pictures get one more round, so a PC that keeps refusing is left alone.
+    mutating func restartIfExhausted(edited: Bool) -> Bool {
+        guard exhausted, edited || !pictureRestarted else { return false }
+        retire()
+        pictureRestarted = !edited
+        return true
+    }
+
+    mutating func confirm(_ id: UInt32) -> Bool {
+        guard id == requestID else { return false }
+        requestID = nil
+        retire()
+        ready = true
+        return true
+    }
+
+    mutating func retire() { self = Self() }
+}
+
 public struct RemoteFeaturesMessage: Equatable {
     public let features: UInt64
     public init(features: UInt64) { self.features = features }
@@ -132,6 +179,8 @@ struct RemoteFeatureNegotiation {
     static let remoteSasAvailabilityFeature: UInt64 = 0x800
     static let phaseAFeatures = fileFeatures | remoteAudioFeature | remoteSecureDesktopFeature | remoteSasAvailabilityFeature
     static let videoSelection: UInt64 = 1 << 26
+    static let avcBitrate: UInt64 = 1 << 31
+    var selectedAVCBitrate: Bool { selectedAVC && accepted & Self.avcBitrate != 0 }
     static let avcUdp: UInt64 = 1 << 28
     static let avcUdpProbe: UInt16 = 0x2000
     private static let avcLane = avcUdp | realtimeVideo
@@ -140,7 +189,7 @@ struct RemoteFeatureNegotiation {
 
     static func supportsShutdown(_ features: UInt64) -> Bool { features & shutdownFeature != 0 }
 
-    static let knownFeatures: UInt64 = avcUdp | videoSelection | shutdownFeature | 0x1f | realtimeFeatures | remoteVideoStandby | RemoteWakeInfo.feature | phaseAFeatures | RemoteClipboardProtocol.features
+    static let knownFeatures: UInt64 = avcBitrate | avcUdp | videoSelection | shutdownFeature | 0x1f | realtimeFeatures | remoteVideoStandby | RemoteWakeInfo.feature | phaseAFeatures | RemoteClipboardProtocol.features
     private var requestedFeatures: UInt64
     private(set) var reconnectFeatures: UInt64 = 0
     static let enhancedInput: UInt64 = 3
@@ -190,7 +239,7 @@ struct RemoteFeatureNegotiation {
 
     // Keep explicit masks available to the compatibility codec.
     init(requestedFeatures: UInt64 = 3) {
-        let deferred = RemoteClipboardProtocol.features | Self.realtimeFeatures | Self.videoSelection | Self.avcUdp
+        let deferred = RemoteClipboardProtocol.features | Self.realtimeFeatures | Self.videoSelection | Self.avcUdp | Self.avcBitrate
         self.requestedFeatures = requestedFeatures & ~(Self.phaseAFeaturesEnabled ? deferred : deferred | Self.phaseAFeatures)
     }
     private enum Phase { case initial, pong, result, timedOut, legacy, complete }
@@ -305,7 +354,7 @@ struct RemoteFeatureNegotiation {
         if offeringAVC {
             // Keep negotiated power commands alongside ordered AVC.
             requestedFeatures &= 0x1b | Self.fileFeatures | RemoteClipboardProtocol.features | RemoteWakeInfo.feature | Self.shutdownFeature
-            requestedFeatures |= Self.videoSelection
+            requestedFeatures |= Self.videoSelection | Self.avcBitrate
             if requestRealtimeVideo, avcUdpProbed, flags & Self.avcUdpProbe != 0 {
                 requestedFeatures |= Self.avcLane
             }
@@ -320,6 +369,7 @@ struct RemoteFeatureNegotiation {
         guard flags == 0, let message = RemoteFeaturesMessage.decode(payload),
               staged ? RemoteTargetProtocol.validFeatures(message.features) : message.features & ~Self.knownFeatures == 0,
               message.features & ~requestedFeatures == 0,
+              message.features & Self.avcBitrate == 0 || message.features & Self.videoSelection != 0,
               !offeredAVC || message.features & Self.avcLane == 0 ||
                 message.features & (Self.videoSelection | Self.avcLane) == (Self.videoSelection | Self.avcLane),
               message.features & Self.realtimeTimedVideo == 0 || message.features & Self.realtimeVideo != 0,
@@ -337,7 +387,7 @@ struct RemoteFeatureNegotiation {
             controlResumeAt = (now ?? resultDeadline) + Self.controlHold
         }
         accepted = message.features
-        if offeredAVC && !offeringAVC { accepted &= ~(Self.videoSelection | Self.avcLane) }
+        if offeredAVC && !offeringAVC { accepted &= ~(Self.videoSelection | Self.avcLane | Self.avcBitrate) }
         offeringAVC = false
         if accepted & (RemoteClipboardProtocol.features | 3) != (RemoteClipboardProtocol.features | 3) {
             accepted &= ~RemoteClipboardProtocol.features

@@ -1398,6 +1398,11 @@ final class SecureDesktopRecoveryTests: XCTestCase {
         let second = FocusBinding(ticket: .init(ordinal: .one, generation: 2, epoch: 2), transport: peer.generation)
         network.installFocus(second, resume: true) {}
         await drain(network)
+        let decoder = network.decoderForTesting.currentSessionGeneration
+        XCTAssertNotEqual(decoder, peer.generation)
+        network.telemetryForFocusTesting.beginHealth(generation: peer.generation)
+        network.recordRenderCompletion(sequence: 1, generation: decoder)
+        XCTAssertEqual(network.telemetryForFocusTesting.healthSample(seconds: 1).shownFps, 1)
         XCTAssertEqual(requests, [.controlOn, .controlOn])
         XCTAssertTrue(network.remoteSecureDesktopControl)
         XCTAssertNil(network.focusInputTicket)

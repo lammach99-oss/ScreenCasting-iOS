@@ -725,6 +725,47 @@ final class TransportTelemetry {
     private var receive = RollingHistogram()
     private var freshRateWindow = FreshFrameRateWindow()
 
+    private var healthGeneration: UInt64?
+    private var healthWindow = HealthWindow()
+    private var healthRtt: Double?
+    private var healthLastPresented: UInt32?
+
+    func beginHealth(generation: UInt64) {
+        lock.lock()
+        healthLastPresented = nil
+        healthGeneration = generation
+        healthWindow = HealthWindow()
+        healthRtt = nil
+        lock.unlock()
+    }
+
+    func recordTimedLoss(frame: UInt32?, generation: UInt64) {
+        lock.lock()
+        if generation == healthGeneration { healthWindow.timedLoss(frame: frame) }
+        lock.unlock()
+    }
+
+    func recordRecoveryNeeded(generation: UInt64) {
+        lock.lock()
+        if generation == healthGeneration { healthWindow.needsRepair = true }
+        lock.unlock()
+    }
+
+    func resetHealthSource() {
+        lock.lock()
+        healthWindow.resetSource()
+        lock.unlock()
+    }
+
+    func healthSample(seconds: Double, resetTiming: Bool = false) -> HealthSample {
+        lock.lock()
+        defer { lock.unlock() }
+        var sample = healthWindow.drain(seconds: seconds, resetTiming: resetTiming)
+        sample.rttMs = healthRtt
+        healthRtt = nil
+        return sample
+    }
+
     func beginFreshFrameRate(generation: UInt64, at now: TimeInterval = CACurrentMediaTime()) {
         lock.lock()
         freshRateWindow.begin(generation: generation, at: now)
@@ -871,6 +912,7 @@ final class TransportTelemetry {
         receivedAt: TimeInterval = ProcessInfo.processInfo.systemUptime,
         payloadBytes: Int = 0,
         isIDR: Bool = false,
+        timedCaptureUs: UInt64? = nil,
         generation: UInt64? = nil,
         transportKind: String? = nil
     ) {
@@ -887,6 +929,10 @@ final class TransportTelemetry {
         let key = TelemetryFrameKey(
             generation: resolvedGeneration,
             sequence: sequence)
+        if resolvedGeneration == healthGeneration {
+            healthWindow.arrived(at: receivedAt, bytes: payloadBytes, key: isIDR,
+                                 capture: timedCaptureUs.map { Double($0) / 1e6 })
+        }
         receiveTicks[key] = receivedAt
         let resolvedTransportKind =
             transportKind ?? sessionContext.transportKind.rawValue
@@ -985,6 +1031,12 @@ final class TransportTelemetry {
             sequence: sequence)
         lock.lock()
         let state = packetStages.removeValue(forKey: key)
+        if generation == healthGeneration {
+            if case .completed(let unit, _, let captureTime90k) = outcome {
+                healthWindow.arrived(at: observedAt, bytes: unit.count, key: state?.isIDR == true,
+                                     capture: Double(captureTime90k) / 90000)
+            } else if case .expired = outcome { healthWindow.timedLoss(frame: sequence) }
+        }
         if stage == .reassemblyCompleted, let state {
             let receiveDurationMs = max(
                 0,
@@ -1060,6 +1112,7 @@ final class TransportTelemetry {
     ) {
         let dimensions: FrameTelemetryDimensions?
         lock.lock()
+        if (generation ?? sessionContext.connectionGeneration) == healthGeneration { healthWindow.dropped(sequence) }
         freshRateWindow.recordDrop(generation: generation ?? sessionContext.connectionGeneration)
         droppedSinceFeedback = droppedSinceFeedback == .max
             ? .max
@@ -1096,6 +1149,7 @@ final class TransportTelemetry {
             generation: generation,
             sequence: sequence)
         lock.lock()
+        if generation == healthGeneration { healthWindow.decoded(durationMs) }
         decode.add(durationMs)
         freshRateWindow.recordDecode(sequence: sequence, generation: generation)
         exportDecode.add(durationMs)
@@ -1134,8 +1188,13 @@ final class TransportTelemetry {
             generation: generation,
             sequence: sequence)
         lock.lock()
+        if generation == healthGeneration && sequence != healthLastPresented {
+            healthLastPresented = sequence
+            healthWindow.shown += 1
+        }
         if let decodedAt = decodeCompleteTicks.removeValue(forKey: key) {
             let durationMs = max(0, (completedAt - decodedAt) * 1_000.0)
+            if generation == healthGeneration { healthWindow.presented(after: durationMs) }
             presentation.add(durationMs)
             exportPresentation.add(durationMs)
             sessionPresentation.add(durationMs)
@@ -1173,6 +1232,7 @@ final class TransportTelemetry {
 
     func recordRtt(durationMs: Double) {
         lock.lock()
+        healthRtt = durationMs
         recordRttLocked(durationMs: durationMs)
         lock.unlock()
     }
@@ -1192,6 +1252,7 @@ final class TransportTelemetry {
         observedAt: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) {
         lock.lock()
+        if healthGeneration == connectionGeneration { healthRtt = durationMs }
         recordRttLocked(durationMs: durationMs)
         if transportKind == .usbTypeC,
            qualificationTransportKind == .usbTypeC,

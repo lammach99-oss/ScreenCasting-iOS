@@ -968,7 +968,7 @@ final class RemoteUdpLaneTests: XCTestCase {
         var holdPing = false
         var requests = 0
 
-        init(phone: Bool = false, secure: Bool = false) throws {
+        init(phone: Bool = false, secure: Bool = false, startLegacy: Bool = true) throws {
             let name = UUID().uuidString
             suite = name
             let store = try XCTUnwrap(UserDefaults(suiteName: name))
@@ -1004,6 +1004,7 @@ final class RemoteUdpLaneTests: XCTestCase {
             network.setPairedHostForTesting(endpoint: peer, credential: TrustedHostCredential(
                 fingerprint: "fixture", hostID: Data(count: 16), deviceID: Data(), secret: Data(), sessionID: Data()))
             network.beginTransferWriterForTesting()
+            guard startLegacy else { return }
             var features = 3 | RemoteFeatureNegotiation.realtimeVideo | RemoteFeatureNegotiation.remoteVideoStandby
             if secure { features |= RemoteFeatureNegotiation.remoteSecureDesktopFeature }
             network.beginRemoteMonitorForTesting(acceptedFeatures: features, requestUDP: true, requestSecureDesktop: secure)
@@ -1064,6 +1065,202 @@ final class RemoteUdpLaneTests: XCTestCase {
             8,1,1,1,13,1,4,2, 1,0,0,0,13,0,4,0, 0,0,0,0,0,0,0,0,
             103,66,192,30,218,5,6,105,184,8,104,8,16,104,206,60,128])
 
+    func testAVCBitrateRestartMatchesPinnedMainLevel52() throws {
+        // Config and first slice header from the moving NV12 test at 5, 15 and 30 Mbps.
+        let payload = Data([2,0,87,0,2,1,77,52,1,0,0,0,0,0,0,0,
+            0,5,208,2,0,5,208,2,60,0,1,0,0,32,118,0,8,1,1,1,13,1,4,2,
+            1,0,0,0,27,0,4,0,0,0,0,0,0,0,0,0,
+            103,77,64,52,149,160,20,1,110,155,128,134,128,160,0,0,3,0,32,0,0,15,1,180,17,8,212,
+            104,206,60,128])
+        let config = try XCTUnwrap(RemoteAVCConfiguration(payload))
+        var restart = Data([0,0,0,27]) + config.sps + Data([0,0,0,4]) + config.pps
+        restart.append(contentsOf: [0,0,0,5,0x65,0x88,0x80,0x4b,0xfb])
+        XCTAssertTrue(config.accepts(restart, restart: true))
+        restart[7] = 41
+        XCTAssertFalse(config.accepts(restart, restart: true))
+    }
+
+    @MainActor func testAVCBitrateAfterACKRestoresOnlyExplicitPCChoice() throws {
+        for phone in [false, true] {
+            for chosen in [false, true] {
+                let session = try Session(phone: phone, startLegacy: false)
+                defer { session.stop() }
+                let network = session.network
+                let id = Data(count: 16)
+                let store = session.defaults
+                ClientStreamSettingsStore.initializeCastingBitrateForNewPairing(hostID: id, remote: true,
+                    phone: phone, defaults: store)
+                let desired = ClientStreamSettingsPreference.normalized(bitrateMbps: phone ? 12 : 20, audioEnabled: true)
+                if chosen { ClientStreamSettingsStore.save(desired, hostID: id, remote: true, defaults: store) }
+                network.setAdaptiveHostForTesting(id)
+                network.decoderForTesting.replaceAVCFormatForTesting = { _, _ in true }
+                var writes = [Data]()
+                network.controlSendForAudioTesting = { data, done in writes.append(data); done(nil) }
+                network.beginRemoteMonitorForTesting(acceptedFeatures: 0x84000003, offerAVC: true)
+                session.drain()
+                func packets(_ type: WireMessageType) -> [Data] {
+                    network.networkQueueForTesting.sync { writes.filter { $0.count >= 16 && $0[5] == type.rawValue } }
+                }
+                XCTAssertTrue(packets(.settingsGet).isEmpty)
+                network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: 1,
+                    desktopEpoch: 1, left: 0, top: 0, width: 320, height: 192), keyframe: false)
+                network.receiveIdentityWireForTesting(type: .videoConfigV2, payload: avcConfigBytes)
+                session.drain()
+                let get = try XCTUnwrap(packets(.settingsGet).first)
+                XCTAssertEqual(packets(.videoConfigAckV2).count, 1)
+                var state = Data(get.dropFirst(16))
+                state.storeLittleEndian(UInt32(3_000_000), at: 16)
+                network.receiveIdentityWireForTesting(type: .settingsState, payload: state)
+                session.drain()
+                XCTAssertEqual(packets(.settingsUpdate).count, chosen ? 1 : 0)
+                if let update = packets(.settingsUpdate).first {
+                    XCTAssertEqual(update[17] | update[19], 0)
+                    XCTAssertEqual(update.loadLittleEndian(UInt32.self, at: 32), phone ? 12_000_000 : 20_000_000)
+                }
+                XCTAssertTrue(packets(.qualityPolicySet).isEmpty)
+            }
+        }
+    }
+
+    @MainActor func testAVCRejectedGetRetriesOnlyItsOwnIDAndReleasesManualEdit() async throws {
+        try await rejectedGet(restart: false)
+    }
+
+    @MainActor func testAVCRestartAfterExhaustionSendsOnlyLastPendingEdit() async throws {
+        try await rejectedGet(restart: true)
+    }
+
+    @MainActor private func rejectedGet(restart: Bool) async throws {
+        for phone in [false, true] {
+            let session = try Session(phone: phone, startLegacy: false)
+            defer { session.stop() }
+            let network = session.network
+            network.setAdaptiveHostForTesting(Data(count: 16))
+            network.decoderForTesting.replaceAVCFormatForTesting = { _, _ in true }
+            var writes = [Data]()
+            network.controlSendForAudioTesting = { data, done in writes.append(data); done(nil) }
+            func packets(_ type: WireMessageType) -> [Data] {
+                session.drain()
+                return network.networkQueueForTesting.sync {
+                    writes.filter { $0.count >= 16 && $0[5] == type.rawValue }.map { Data($0.dropFirst(16)) }
+                }
+            }
+            network.beginRemoteMonitorForTesting(acceptedFeatures: 0x84000003, offerAVC: true)
+            session.drain()
+            network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: 1,
+                desktopEpoch: 1, left: 0, top: 0, width: 320, height: 192), keyframe: false)
+            network.receiveIdentityWireForTesting(type: .videoConfigV2, payload: avcConfigBytes)
+            var scheduled = [(TimeInterval, DispatchWorkItem)]()
+            network.scheduleConnectionWorkForTesting = { scheduled.append(($0, $1)) }
+            var rejected = try XCTUnwrap(packets(.settingsGet).first)
+            rejected[2] = TrustedSettingsRejectReason.runtimeApplyFailed.rawValue
+            rejected.storeLittleEndian(UInt32(3_000_000), at: 16)
+            var unknown = rejected
+            unknown.storeLittleEndian(UInt32.max, at: 4)
+            network.receiveIdentityWireForTesting(type: .settingsRejected, payload: unknown)
+            XCTAssertEqual(packets(.settingsGet).count, 1)
+            XCTAssertTrue(scheduled.isEmpty)
+            for count in 1...4 {
+                network.receiveIdentityWireForTesting(type: .settingsRejected, payload: rejected)
+                network.receiveIdentityWireForTesting(type: .settingsRejected, payload: rejected)
+                if restart && count == 1 {
+                    network.setDesiredStreamSettings(bitrateMbps: 6, audioEnabled: false, adaptiveBitrateEnabled: false)
+                    network.setDesiredStreamSettings(bitrateMbps: 7, audioEnabled: false, adaptiveBitrateEnabled: false)
+                }
+                XCTAssertEqual(packets(.settingsGet).count, count)
+                XCTAssertTrue(packets(.settingsUpdate).isEmpty)
+                if count == 4 { break }
+                XCTAssertEqual(scheduled.count, 1)
+                let (delay, work) = try XCTUnwrap(scheduled.first)
+                scheduled.removeFirst()
+                XCTAssertEqual(delay, [1.0, 2.0, 4.0][count - 1])
+                network.networkQueueForTesting.sync { work.perform() }
+                XCTAssertEqual(packets(.settingsGet).count, count + 1)
+                let retry = try XCTUnwrap(packets(.settingsGet).last)
+                XCTAssertNotEqual(retry.loadLittleEndian(UInt32.self, at: 4), rejected.loadLittleEndian(UInt32.self, at: 4))
+                // A retired epoch can reject without any effective bitrate.
+                rejected = retry
+                rejected[2] = TrustedSettingsRejectReason.runtimeApplyFailed.rawValue
+            }
+            XCTAssertTrue(scheduled.isEmpty)
+            _ = await publishedStatus(session)
+            XCTAssertTrue(network.remoteBitrateUnconfirmed)
+            if restart {
+                let config = try XCTUnwrap(RemoteAVCConfiguration(avcConfigBytes))
+                let sets = Data([0,0,0,13]) + config.sps + Data([0,0,0,4]) + config.pps
+                let idr = sets + Data([0,0,0,244,101,184,74]) + Data(repeating: 39, count: 240) + Data([128])
+                network.captureTargetDecodeForTesting = { _, _, _ in }
+                for sequence in UInt32(40)...41 {
+                    network.receiveIdentityWireForTesting(type: .video, payload: idr, flags: 3, sequence: sequence)
+                }
+            } else {
+                network.setDesiredStreamSettings(bitrateMbps: 7, audioEnabled: false, adaptiveBitrateEnabled: false)
+            }
+            XCTAssertTrue(packets(.settingsUpdate).isEmpty)
+            XCTAssertEqual(packets(.settingsGet).count, 5)
+            var state = try XCTUnwrap(packets(.settingsGet).last)
+            state.storeLittleEndian(UInt32(3_000_000), at: 16)
+            network.receiveIdentityWireForTesting(type: .settingsState, payload: state)
+            network.receiveIdentityWireForTesting(type: .settingsState, payload: state)
+            let updates = packets(.settingsUpdate)
+            _ = await publishedStatus(session)
+            XCTAssertFalse(network.remoteBitrateUnconfirmed)
+            XCTAssertEqual(updates.count, 1)
+            XCTAssertEqual(try XCTUnwrap(updates.first).loadLittleEndian(UInt32.self, at: 16), 7_000_000)
+            var applied = try XCTUnwrap(updates.first)
+            applied.storeLittleEndian(UInt64(1), at: 8)
+            applied.storeLittleEndian(UInt32(9_000_000), at: 16)
+            network.receiveIdentityWireForTesting(type: .settingsApplied, payload: applied)
+            _ = await publishedStatus(session)
+            XCTAssertEqual(network.effectiveBitrateMbps, 9)
+            XCTAssertEqual(network.settingsApplyStatus, "9 Mbps is the lowest for H.264 at this screen size.")
+            XCTAssertEqual(network.healthForTesting(at: 1).bitrateMbps, 9)
+            XCTAssertEqual(packets(.settingsUpdate).count, 1)
+            XCTAssertTrue(packets(.qualityPolicySet).isEmpty)
+        }
+    }
+
+    @MainActor func testAVCRetryCannotCrossSecureDesktopDisconnectAndNewSession() throws {
+        let session = try Session(startLegacy: false)
+        defer { session.stop() }
+        let network = session.network
+        var gets = [Data]()
+        var retry: DispatchWorkItem?
+        network.controlSendForAudioTesting = { bytes, done in
+            if bytes[5] == WireMessageType.settingsGet.rawValue { gets.append(Data(bytes.dropFirst(16))) }
+            done(nil)
+        }
+        network.scheduleConnectionWorkForTesting = { interval, work in
+            if interval == 1 && retry == nil { retry = work }
+        }
+        for expected in 1...2 {
+            network.setAdaptiveHostForTesting(Data(count: 16))
+            network.decoderForTesting.replaceAVCFormatForTesting = { _, _ in true }
+            network.beginRemoteMonitorForTesting(acceptedFeatures: 0x84000003, offerAVC: true)
+            session.drain()
+            network.receiveIdentityWireForTesting(type: .videoConfigV2, payload: avcConfigBytes)
+            session.drain()
+            XCTAssertEqual(gets.count, expected)
+            if expected == 1 {
+                var rejected = try XCTUnwrap(gets.first)
+                rejected[2] = TrustedSettingsRejectReason.runtimeApplyFailed.rawValue
+                network.receiveIdentityWireForTesting(type: .settingsRejected, payload: rejected)
+                session.drain()
+                XCTAssertEqual(gets.count, 1)
+                XCTAssertNotNil(retry)
+                network.receiveRemoteMonitorContextForTesting(.init(state: 0, desktop: 2, token: 0,
+                    desktopEpoch: 2, left: 0, top: 0, width: 0, height: 0), keyframe: false)
+                XCTAssertNil(network.wifiSessionSnapshotForTesting().committedGeneration)
+                _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+                network.beginTransferWriterForTesting()
+            } else {
+                network.networkQueueForTesting.sync { retry?.perform() }
+                session.drain()
+                XCTAssertEqual(gets.count, 2)
+            }
+        }
+    }
+
     @MainActor private func beginAVC(_ session: Session, token: UInt64) throws -> Data {
         let config = try XCTUnwrap(RemoteAVCConfiguration(avcConfigBytes))
         let network = session.network
@@ -1075,6 +1272,7 @@ final class RemoteUdpLaneTests: XCTestCase {
             desktopEpoch: 1, left: 0, top: 0, width: 320, height: 192), keyframe: false)
         network.receiveIdentityWireForTesting(type: .videoConfigV2, payload: avcConfigBytes)
         session.drain()
+        XCTAssertEqual(network.healthForTesting(at: 1).bitrateMbps, 3)
         XCTAssertEqual(network.remoteKeyboardGeneration, session.generation)
         let sets = Data([0,0,0,13]) + config.sps + Data([0,0,0,4]) + config.pps
         return sets + Data([0,0,0,244,101,184,74]) + Data(repeating: 39, count: 240) + Data([128])
@@ -1646,6 +1844,19 @@ final class RemoteUdpLaneTests: XCTestCase {
         XCTAssertEqual(session.writes.last, try XCTUnwrap(RemoteUdpProtocol.Control(.retryAccepted)).encode(for: offer))
     }
 
+    func testHealthIncludesDiscardBeforeUdpRetirement() throws {
+        let session = try Session()
+        defer { session.stop() }
+        let network = session.network
+        try session.commit(freshOffer(0))
+        for index in [1, 2, 4, 5, 6] { try session.datagram("idr\(index)") }
+        network.tickRemoteUDPForTesting(at: 0.061)
+        session.prefer(false)
+        network.telemetryForFocusTesting.recordRenderCompletion(sequence: 1, generation: session.generation)
+        XCTAssertEqual(network.healthForTesting(at: 1).lostPictures, 1)
+        XCTAssertEqual(network.healthForTesting(at: 2).lostPictures, 1)
+    }
+
     func testQueuedUDPRequestChecksForReplacementAtWriterAdmission() throws {
         for replaced in [false, true] {
             let session = try Session()
@@ -2113,7 +2324,7 @@ extension RemoteUdpLaneTests {
             XCTAssertEqual(f.consumeProbeReply(probe), true)
             let bytes = try XCTUnwrap(f.pong(flags: echo ? 0x6000 : 0x4000, now: 1,
                 requestSecureDesktop: true, requestRemoteAudio: true, requestRealtimeVideo: true))
-            XCTAssertEqual(RemoteFeaturesMessage.decode(bytes)?.features, echo ? 0x14040013 : 0x04000013)
+            XCTAssertEqual(RemoteFeaturesMessage.decode(bytes)?.features, echo ? 0x94040013 : 0x84000013)
             let result = RemoteFeaturesMessage(features: mask).encode()
             var late = f
             _ = late.result(flags: 0, payload: result, now: 3)
@@ -2128,7 +2339,7 @@ extension RemoteUdpLaneTests {
         XCTAssertTrue(f.begin(now: 0, offerAVC: true))
         let bytes = try XCTUnwrap(f.pong(flags: 0x4000, now: 1, requestSecureDesktop: true,
                                        requestRemoteAudio: true, requestRealtimeVideo: true))
-        XCTAssertEqual(RemoteFeaturesMessage.decode(bytes)?.features, 0x04000013)
+        XCTAssertEqual(RemoteFeaturesMessage.decode(bytes)?.features, 0x84000013)
         XCTAssertFalse(f.result(flags: 0, payload: RemoteFeaturesMessage(features: 0x04040013).encode(), now: 1))
         var next = RemoteFeatureNegotiation.trackpadSession()
         XCTAssertTrue(next.begin(now: 0))

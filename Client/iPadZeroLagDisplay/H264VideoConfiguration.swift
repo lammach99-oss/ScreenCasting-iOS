@@ -273,7 +273,7 @@ struct RemoteAVCStream {
     var deadline: TimeInterval?
     var preferencesSent = false
     private var pendingACK: Data?
-    private var streaming = false
+    private(set) var streaming = false
     // Session permission for lane controls survives a context change.
     private(set) var hasStartedTLSVideo = false
     private(set) var verifiedTLSRestart = false
