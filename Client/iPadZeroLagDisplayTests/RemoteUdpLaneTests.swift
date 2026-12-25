@@ -1233,20 +1233,25 @@ final class RemoteUdpLaneTests: XCTestCase {
         network.scheduleConnectionWorkForTesting = { interval, work in
             if interval == 1 && retry == nil { retry = work }
         }
+        func sentGets() -> [Data] {
+            // The acknowledgement completes first, then its callback queues the read.
+            session.drain()
+            network.networkQueueForTesting.sync {}
+            session.drain()
+            return network.networkQueueForTesting.sync { gets }
+        }
         for expected in 1...2 {
             network.setAdaptiveHostForTesting(Data(count: 16))
             network.decoderForTesting.replaceAVCFormatForTesting = { _, _ in true }
             network.beginRemoteMonitorForTesting(acceptedFeatures: 0x84000003, offerAVC: true)
             session.drain()
             network.receiveIdentityWireForTesting(type: .videoConfigV2, payload: avcConfigBytes)
-            session.drain()
-            XCTAssertEqual(gets.count, expected)
+            XCTAssertEqual(sentGets().count, expected)
             if expected == 1 {
-                var rejected = try XCTUnwrap(gets.first)
+                var rejected = try XCTUnwrap(sentGets().first)
                 rejected[2] = TrustedSettingsRejectReason.runtimeApplyFailed.rawValue
                 network.receiveIdentityWireForTesting(type: .settingsRejected, payload: rejected)
-                session.drain()
-                XCTAssertEqual(gets.count, 1)
+                XCTAssertEqual(sentGets().count, 1)
                 XCTAssertNotNil(retry)
                 network.receiveRemoteMonitorContextForTesting(.init(state: 0, desktop: 2, token: 0,
                     desktopEpoch: 2, left: 0, top: 0, width: 0, height: 0), keyframe: false)
@@ -1255,8 +1260,7 @@ final class RemoteUdpLaneTests: XCTestCase {
                 network.beginTransferWriterForTesting()
             } else {
                 network.networkQueueForTesting.sync { retry?.perform() }
-                session.drain()
-                XCTAssertEqual(gets.count, 2)
+                XCTAssertEqual(sentGets().count, 2)
             }
         }
     }

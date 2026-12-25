@@ -216,20 +216,11 @@ import SwiftUI
 
     public var body: some View {
         NavigationStack {
-            ScrollViewReader { scrollProxy in
-                Form {
-                    if phone {
-                        phoneSections
-                    } else {
-                        padSections
-                    }
-                }
-                .onAppear {
-                    if let target = initialFocus {
-                        DispatchQueue.main.async {
-                            scrollProxy.scrollTo(target, anchor: .center)
-                        }
-                    }
+            FocusedForm(target: initialFocus) {
+                if phone {
+                    phoneSections
+                } else {
+                    padSections
                 }
             }
             .modifier(PhonePCRenameAlert(pin: $phoneRenamePin, draft: $phoneRenameDraft, canChooseHost: { canChooseHost }) {
@@ -387,6 +378,24 @@ import SwiftUI
     }
 
     // Nominal view types bound metadata expansion across independently rendered sections.
+    /// Opens at the setting that the connection panel points to.
+    @MainActor private struct FocusedForm<Content: View>: View {
+        let target: HealthControlAction?
+        @ViewBuilder let content: Content
+
+        var body: some View {
+            ScrollViewReader { scrollProxy in
+                Form { content }
+                    .onAppear {
+                        guard let target else { return }
+                        DispatchQueue.main.async {
+                            scrollProxy.scrollTo(target, anchor: .center)
+                        }
+                    }
+            }
+        }
+    }
+
     @MainActor private struct DisplaySection: View {
         let owner: SettingsView
 

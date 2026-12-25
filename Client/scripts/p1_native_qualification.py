@@ -54,12 +54,13 @@ else:
   out=out/'iPhone'
  out.mkdir(parents=True,exist_ok=True)
  udid=subprocess.check_output([sys.executable,'Client/scripts/select_ios_simulator.py',family,runtime],text=True).strip()
- subprocess.run(['xcrun','simctl','boot',udid],capture_output=True)
- run(['xcrun','simctl','bootstatus',udid,'-b'],'boot.log')
  base=['xcodebuild','-project','Client/iPadZeroLagDisplay/iPadCasting.xcodeproj','-scheme','iPadCasting',
   '-destination','platform=iOS Simulator,id='+udid+',arch='+arch,'-derivedDataPath',str(out/'derived'),
   '-parallel-testing-enabled','NO','ARCHS='+arch,'ONLY_ACTIVE_ARCH=YES','CODE_SIGNING_ALLOWED=NO','CODE_SIGNING_REQUIRED=NO']
  run(base+['build-for-testing'],'build.log')
+ # Boot after the build: a starting simulator takes the CPU that the compiler needs.
+ subprocess.run(['xcrun','simctl','boot',udid],capture_output=True)
+ run(['xcrun','simctl','bootstatus',udid,'-b'],'boot.log')
  selectors=[x for x in os.environ.get('P1_SELECTORS','').split(',') if x]
  if phone:
   selectors=[

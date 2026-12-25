@@ -294,7 +294,7 @@ jobs:
         family: [iPad, iPhone]
     needs: [prepare-native-deps, prepare-iphone-direct]
     runs-on: macos-15-intel
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: Select Xcode

@@ -2505,6 +2505,7 @@ public class NetworkManager: ObservableObject {
         targetResetToken = nil
         deferredAVCOffer = nil
         targetOnQueue = RemoteTargetSession(generation: connectionGeneration)
+        publishRemoteVideoPreference()
         publishTarget()
         armTargetTimeout(30)
     }
