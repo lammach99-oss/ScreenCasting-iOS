@@ -404,7 +404,8 @@ final class RemoteUdpHevcReceiver {
             if seq - next >= 128 { skip(to: seq, at: now, events: &events) }
         }
         if nack != nil {
-            if let hole = holes.removeValue(forKey: seq), hole.attempts > 0 { repaired += 1 }
+            if let hole = holes.removeValue(forKey: seq), hole.attempts > 0,
+               now - hole.observed < repairWait { repaired += 1 }
             let begin = max(highest + 1, next)
             if begin < seq {
                 for missing in begin..<seq where holes[missing] == nil { holes[missing] = Hole(observed: now) }

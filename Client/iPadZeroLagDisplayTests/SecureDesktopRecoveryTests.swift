@@ -2033,9 +2033,9 @@ final class SecureDesktopRecoveryTests: XCTestCase {
             for _ in 0..<2 {
                 network.commitAudioTransportForTesting(mode: RealtimeTransportMode.legacyTLS, audioAvailable: false)
             }
-            XCTAssertEqual(scheduled.count, 1)
+            // The receive summary, then the timeout of the settings read.
+            XCTAssertEqual(scheduled.map { $0.delay }, [5, 5])
             let summary = try XCTUnwrap(scheduled.first)
-            XCTAssertEqual(summary.delay, 5)
             XCTAssertFalse(summary.item.isCancelled)
             return (peer, network.remoteKeyboardGeneration, summary.item)
         }

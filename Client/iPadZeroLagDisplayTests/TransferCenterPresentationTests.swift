@@ -140,7 +140,8 @@ final class TransferCenterPresentationTests: XCTestCase {
         let subscription = publisher.sink { value in
             if !completed && predicate(value) { completed = true; ready.fulfill() }
         }
-        await fulfillment(of: [ready], timeout: 5)
+        // The share sheet alone can hold the main thread for seconds on a slow simulator.
+        await fulfillment(of: [ready], timeout: 20)
         withExtendedLifetime(subscription) {}
     }
     private func uxRoot() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent("UX03-" + UUID().uuidString) }

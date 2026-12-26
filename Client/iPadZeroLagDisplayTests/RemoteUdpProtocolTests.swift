@@ -624,6 +624,20 @@ final class RemoteUdpProtocolTests: XCTestCase {
         XCTAssertEqual(r.late, 0)
     }
 
+    func testRepairIsCountedOnlyInsideItsWindow() {
+        for (arrival, repaired) in [(0.010, 1), (0.100, 0)] {
+            var now: TimeInterval = 0
+            let r = RemoteUdpHevcReceiver(ssrc: 0x12345678, clock: { now })
+            r.enableRepair(rttMs: 10) { _, _, _ in }
+            _ = r.receive(packet(1, flags: 0xa0, payload: Data([64, 1, 42])))
+            _ = r.receive(packet(3, flags: 0x20, payload: Data([68, 1, 42])))
+            now = arrival
+            let events = r.receive(packet(2, flags: 0x20, payload: Data([66, 1, 42])))
+            XCTAssertEqual(events.contains(.loss(.expired)), repaired == 0)
+            XCTAssertEqual(r.repaired, repaired)
+        }
+    }
+
     func testCancelledTailClosesRepairWindowAtRollover() {
         var now: TimeInterval = 0
         let r = RemoteUdpHevcReceiver(ssrc: 0x12345678, initialSequence: 65535, clock: { now })

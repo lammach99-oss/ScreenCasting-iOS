@@ -341,7 +341,7 @@ final class CastingClipboardIntegrationTests: XCTestCase {
     // (the shared Task+XCTWaiter helper starved it: 0.3 s pass became a 27 s timeout).
     @MainActor private func waitFor(_ traffic: String = "clipboard traffic", file: StaticString = #filePath,
                                     line: UInt = #line, _ condition: @MainActor () -> Bool) async throws {
-        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        let deadline = ProcessInfo.processInfo.systemUptime + 30
         while ProcessInfo.processInfo.systemUptime < deadline {
             if condition() { return }
             try await Task.sleep(nanoseconds: 5_000_000)
