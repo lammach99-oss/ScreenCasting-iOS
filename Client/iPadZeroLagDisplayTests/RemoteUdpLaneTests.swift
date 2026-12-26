@@ -963,6 +963,8 @@ final class RemoteUdpLaneTests: XCTestCase {
         let suite: String
         let defaults: UserDefaults
         var writes = [Data]()
+        var inputWrites = [WireMessageType]()
+        var inputPayloads = [Data]()
         var failNextPreference = false
         var heldPing: ((NWError?) -> Void)?
         var holdPing = false
@@ -991,6 +993,11 @@ final class RemoteUdpLaneTests: XCTestCase {
                 }
                 if bytes[5] == WireMessageType.videoFeedback.rawValue, payload.count == 16,
                    payload.loadLittleEndian(UInt16.self, at: 14) != 0 { self.requests += 1 }
+                if let type = WireMessageType(rawValue: bytes[5]),
+                   [WireMessageType.remoteScanKey, .remotePointer, .remoteDirectTouch, .remoteInputReset, .remoteCommittedText].contains(type) {
+                    self.inputWrites.append(type)
+                    self.inputPayloads.append(payload)
+                }
                 if bytes[5] == WireMessageType.remoteUdpLane.rawValue, payload.count == 48 {
                     self.writes.append(payload)
                     if payload[1] == 16, self.failNextPreference {
@@ -1436,16 +1443,26 @@ final class RemoteUdpLaneTests: XCTestCase {
         let delta = Data([0,0,0,5,65,226,40,7,140])
         let bytes = try freshOffer(0)
         let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(bytes))
-        for scenario in ["early", "renewed", "retiring", "changed", "desktop", "badTCP", "switch"] {
+        for scenario in ["early", "renewed", "retiring", "changed", "desktop", "badTCP", "focus", "switch", "button", "up", "cancel"] {
             let session = try Session()
             defer { session.stop() }
             let network = session.network
             ClientStreamSettingsStore.saveRemoteVideo(.compatibility, hostID: Data(count: 16), defaults: session.defaults)
             network.decoderForTesting.replaceAVCFormatForTesting = { $0 == config.sps && $1 == config.pps }
-            network.beginRemoteMonitorForTesting(acceptedFeatures: 0x14040003, requestUDP: true, offerAVC: true)
+            let exerciseInput = scenario == "switch" || scenario == "focus"
+            let owner = ["button", "up", "cancel"].contains(scenario)
+                ? IPadInputSession(defaults: session.defaults, clock: { 0 }, automaticallyTicks: false) : nil
+            if owner != nil { network.enterFocusMode() }
+            network.beginRemoteMonitorForTesting(acceptedFeatures: exerciseInput || owner != nil ? 0x1404000b : 0x14040003,
+                                                 requestUDP: true, offerAVC: true)
             session.drain()
             network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: offer.contextToken,
                 desktopEpoch: 1, left: 0, top: 0, width: 320, height: 192), keyframe: false)
+            if owner != nil {
+                let ticket = SlotTicket(ordinal: .one, generation: 1, epoch: 1)
+                network.installFocus(.init(ticket: ticket, transport: session.generation)) {}
+                network.setFocusOutput(ticket)
+            }
             network.receiveIdentityWireForTesting(type: .videoConfigV2, payload: configBytes)
             session.drain()
             XCTAssertFalse(network.decoderForTesting.usingHEVCForTesting)
@@ -1522,6 +1539,54 @@ final class RemoteUdpLaneTests: XCTestCase {
                 _ = try sender.protectRtp(&packet, plaintextLength: length)
                 network.networkQueueForTesting.sync { session.socket.receive?(.datagram(packet, peer)) }
             }
+            let input = RemoteSessionInputState()
+            let size = CGSize(width: 320, height: 192)
+            func configureInput() {
+                input.bind(network)
+                input.configure(.init(remote: true, connected: true, active: true, generation: session.generation,
+                    features: network.remoteInputFeatures, context: network.remoteInputContext,
+                    ready: network.remoteInputReady, revision: network.remoteInputRevision))
+            }
+            let point = CGPoint(x: 0.5, y: 0.5)
+            if exerciseInput || owner != nil {
+                network.recordCapturePresentation(sequence: 40, generation: generations[0], sourceSize: size,
+                                                  focus: network.focusBinding)
+                _ = await publishedStatus(session)
+            }
+            if let owner {
+                owner.setRemoteMode(true)
+                owner.bind(network, active: true)
+                if scenario != "button" { owner.selectTouchMode(.direct) }
+                owner.engine.hardware(usage: 4, down: true)
+                if scenario == "button" {
+                    owner.engine.external(point: point, normalized: point, buttons: 0)
+                    owner.engine.external(point: point, normalized: point, buttons: 1)
+                } else {
+                    owner.engine.begin(id: 1, pencil: false, point: point, normalized: point)
+                }
+                network.networkQueueForTesting.sync {}
+                session.drain()
+                XCTAssertEqual(session.inputWrites, [.remoteScanKey, scenario == "button" ? .remotePointer : .remoteDirectTouch])
+                session.inputWrites.removeAll()
+                session.inputPayloads.removeAll()
+            }
+            if exerciseInput {
+                configureInput()
+                input.setVideoRect(CGRect(origin: .zero, size: size))
+                XCTAssertTrue(input.hardware(usage: 4, phase: .began))
+                input.pointer(token: offer.contextToken, generation: session.generation) {
+                    $0.hover(point: CGPoint(x: 10, y: 10), buttons: .left, token: offer.contextToken, generation: session.generation)
+                }
+                let direct = IPadInputSession(defaults: session.defaults, clock: { 0 }, automaticallyTicks: false)
+                direct.bind(network, active: true)
+                direct.selectTouchMode(.direct)
+                direct.engine.begin(id: 1, pencil: false, point: point, normalized: point)
+                network.networkQueueForTesting.sync {}
+                session.drain()
+                XCTAssertEqual(session.inputWrites, [.remoteScanKey, .remotePointer, .remoteDirectTouch])
+                session.inputWrites.removeAll()
+                network.captureTargetRetireInput = { direct.releaseAll() }
+            }
             try send(1, 0xa0, sps)
             try send(2, 0x20, config.pps)
             XCTAssertEqual(frames, [restart])
@@ -1536,13 +1601,83 @@ final class RemoteUdpLaneTests: XCTestCase {
             try send(4, 0xc0, Data(delta.dropFirst(4)))
             XCTAssertEqual(frames, [restart, restart, delta])
             guard generations.count == 3 else { continue }
-            let size = CGSize(width: 320, height: 192)
+            if let owner {
+                // Still on main. Parking has completed on the network queue, but
+                // the queued main-thread retirement cannot have run yet.
+                XCTAssertFalse(network.remoteInputReadyForTesting)
+                XCTAssertTrue(network.remoteInputReady)
+                owner.engine.hardware(usage: 4, down: false)
+                if scenario == "button" {
+                    owner.engine.external(point: point, normalized: point, buttons: 0)
+                } else {
+                    owner.engine.end(id: 1, point: point, normalized: point, cancelled: scenario == "cancel")
+                }
+                XCTAssertFalse(network.acceptsFocusInput(SlotTicket(ordinal: .one, generation: 1, epoch: 2)))
+                network.sendRemoteScanKey(.init(action: 1, flags: 0, scan: 30, token: offer.contextToken &+ 1),
+                                          expectedGeneration: session.generation)
+                network.sendRemoteScanKey(.init(action: 1, flags: 0, scan: 30, token: offer.contextToken),
+                                          expectedGeneration: session.generation &+ 1)
+                if scenario == "up" {
+                    // Presentation can beat the queued main-thread retirement.
+                    network.recordCapturePresentation(sequence: 42, generation: generations[2], sourceSize: size,
+                                                      focus: network.focusBinding)
+                    XCTAssertTrue(network.remoteInputReadyForTesting)
+                }
+                owner.engine.hardware(usage: 5, down: true)
+                owner.engine.nudge(CGPoint(x: 10, y: 10))
+                owner.engine.begin(id: 2, pencil: false, point: point, normalized: point)
+                network.sendTextCommit("x")
+                network.networkQueueForTesting.sync {}
+                session.drain()
+                XCTAssertEqual(session.inputWrites, [.remoteScanKey, scenario == "button" ? .remotePointer : .remoteDirectTouch])
+                let first = try XCTUnwrap(session.inputPayloads.first)
+                let key = try XCTUnwrap(RemoteScanKeyCommand.decode(first))
+                XCTAssertEqual(key.action, 1)
+                XCTAssertEqual(key.scan, 30)
+                XCTAssertEqual(key.token, offer.contextToken)
+                let payload = try XCTUnwrap(session.inputPayloads.last)
+                if scenario == "button" {
+                    let button = try XCTUnwrap(RemotePointerCommand.decode(payload))
+                    XCTAssertEqual(button.kind, 2)
+                    XCTAssertEqual(button.a, 1)
+                    XCTAssertEqual(button.token, offer.contextToken)
+                } else {
+                    let touch = try XCTUnwrap(RemoteDirectTouchCommand.decode(payload))
+                    XCTAssertEqual(touch.phase, scenario == "cancel" ? .cancel : .up)
+                    XCTAssertEqual(touch.token, offer.contextToken)
+                }
+                continue
+            }
+            if exerciseInput {
+                _ = await publishedStatus(session)
+                configureInput()
+                XCTAssertFalse(input.keyboardEnabled || input.pointerEnabled || input.waitingForContext)
+                network.sendRemoteScanKey(.init(action: 0, flags: 0, scan: 30, token: offer.contextToken),
+                                          expectedGeneration: session.generation)
+                network.networkQueueForTesting.sync {}
+                session.drain()
+                XCTAssertEqual(session.inputWrites, [.remoteDirectTouch, .remoteScanKey, .remotePointer])
+                if scenario == "focus" {
+                    input.suspend(reason: 0)
+                    network.networkQueueForTesting.sync {}
+                    session.drain()
+                    XCTAssertTrue(input.waitingForContext)
+                    XCTAssertEqual(session.inputWrites.last, .remoteInputReset)
+                    continue
+                }
+            }
             network.recordCapturePresentation(sequence: 40, generation: generations[0], sourceSize: size)
             XCTAssertFalse(network.remoteInputReadyForTesting)
             network.recordCapturePresentation(sequence: 42, generation: generations[2], sourceSize: size)
             XCTAssertTrue(network.remoteInputReadyForTesting)
             let active = await publishedStatus(session)
             XCTAssertEqual(active, "H.264 over UDP")
+            if scenario == "switch" {
+                configureInput()
+                XCTAssertTrue(input.keyboardEnabled && input.pointerEnabled)
+                XCTAssertEqual(input.token, offer.contextToken)
+                XCTAssertTrue(input.hardware(usage: 4, phase: .ended))
+            }
             if scenario == "desktop" {
                 network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 2, token: 2,
                     desktopEpoch: 2, left: 0, top: 0, width: 320, height: 192), keyframe: false)
@@ -1559,6 +1694,11 @@ final class RemoteUdpLaneTests: XCTestCase {
             }
             network.receiveIdentityWireForTesting(type: .video, payload: delta, flags: 2, sequence: 50)
             XCTAssertFalse(network.remoteInputReadyForTesting)
+            if scenario == "switch" {
+                _ = await publishedStatus(session)
+                configureInput()
+                XCTAssertFalse(input.keyboardEnabled || input.waitingForContext)
+            }
             if scenario == "badTCP" {
                 var bad = restart
                 bad[5] ^= 1
@@ -1573,6 +1713,14 @@ final class RemoteUdpLaneTests: XCTestCase {
             XCTAssertFalse(network.decoderForTesting.usingHEVCForTesting)
             let restored = await publishedStatus(session)
             XCTAssertEqual(restored, "H.264 over TCP")
+            if scenario == "switch" {
+                network.recordCapturePresentation(sequence: 51, generation: generations[3], sourceSize: size)
+                _ = await publishedStatus(session)
+                configureInput()
+                XCTAssertTrue(input.keyboardEnabled && input.pointerEnabled)
+                XCTAssertEqual(input.token, offer.contextToken)
+                XCTAssertFalse(session.inputWrites.contains(.remoteInputReset))
+            }
             session.prefer(true)
             XCTAssertEqual(session.writes.last, try XCTUnwrap(RemoteUdpProtocol.Control(.preference, value: 1)).encode(for: offer))
             let pending = await publishedStatus(session)

@@ -549,13 +549,15 @@ final class RemoteUdpProtocolTests: XCTestCase {
         _ = r.receive(packet(3, flags: 0x20, payload: nal))
         now = 0.033
         XCTAssertTrue(r.tick().isEmpty) // Same IDR can still receive the missing fragment.
-        now = 0.079
+        now = 0.040
+        XCTAssertTrue(r.receive(packet(4, flags: 0x20, payload: nal)).isEmpty)
+        now = 0.055
         XCTAssertTrue(r.tick().isEmpty)
-        now = 0.081
-        XCTAssertTrue(r.tick().contains(.loss(.expired)))
+        now = 0.057
+        XCTAssertTrue(r.tick().contains(.loss(.gap)))
         XCTAssertEqual(r.lost, 1)
 
-        for (flags, limit): (UInt8, Int) in [(0, 150), (0x20, 1000)] {
+        for (flags, limit): (UInt8, Int) in [(0, 300), (0x20, 1000)] {
             now = 0
             let receiver = RemoteUdpHevcReceiver(ssrc: 0x12345678, clock: { now })
             let first = packet(1, flags: flags | 128, payload: nal)
@@ -567,6 +569,73 @@ final class RemoteUdpProtocolTests: XCTestCase {
             now = Double(limit) / 1000
             XCTAssertTrue(receiver.tick().contains(.loss(.expired)))
         }
+    }
+
+    func testProgressingDeltaAndContiguousRestart() {
+        var now: TimeInterval = 0
+        let r = RemoteUdpHevcReceiver(ssrc: 0x12345678, clock: { now })
+        func restart(_ first: Int, _ stamp: UInt32) {
+            let types: [UInt8] = [64, 66, 68, 38]
+            for i in 0..<4 {
+                let flags: UInt8 = i == 0 ? 0xa0 : (i == 3 ? 0x60 : 0x20)
+                let events = r.receive(packet(UInt16(first + i), stamp: stamp, flags: flags,
+                                              payload: Data([types[i], 1, 42])))
+                XCTAssertFalse(events.contains(.requestKeyFrame))
+                if i == 3 {
+                    guard case .completed(let unit)? = events.last else { return XCTFail("Missing restart") }
+                    XCTAssertTrue(unit.isIDR)
+                }
+            }
+        }
+        restart(1, 100)
+        for i in 0...25 {
+            now = Double(i) / 100
+            let flags: UInt8 = i == 0 ? 0x80 : (i == 25 ? 0x40 : 0)
+            let events = r.receive(packet(UInt16(5 + i), stamp: 200, flags: flags, payload: Data([2, 1, 1])))
+            if i == 25 {
+                guard case .completed(let unit)? = events.first else { return XCTFail("Expired progressing delta") }
+                XCTAssertFalse(unit.isIDR)
+            } else { XCTAssertTrue(events.isEmpty) }
+        }
+        _ = r.receive(packet(31, stamp: 300, flags: 0x80, payload: Data([2, 1, 1])))
+        restart(32, 400)
+        XCTAssertEqual(r.lost, 0)
+        XCTAssertEqual(r.discardedPictures, 1)
+
+        // Later fragments of this delta must not keep an unresolved gap alive.
+        _ = r.receive(packet(36, stamp: 500, flags: 0x80, payload: Data([2, 1, 1])))
+        _ = r.receive(packet(38, stamp: 500, flags: 0, payload: Data([2, 1, 1])))
+        now += 0.020
+        _ = r.receive(packet(39, stamp: 500, flags: 0, payload: Data([2, 1, 1])))
+        now += 0.017
+        XCTAssertTrue(r.tick().contains(.loss(.gap)))
+        XCTAssertEqual(r.lost, 1)
+    }
+
+    func testStalledPictureExpiresWithoutLosingArrivingFragment() {
+        var now: TimeInterval = 0
+        let r = RemoteUdpHevcReceiver(ssrc: 0x12345678, clock: { now })
+        r.enableRepair(rttMs: 10) { _, _, _ in XCTFail("NACK for present fragment") }
+        _ = r.receive(packet(1, flags: 0x80, payload: Data([98, 1, 0x81, 1])))
+        now = 0.040
+        let events = r.receive(packet(2, flags: 0x40, payload: Data([98, 1, 0x41, 1])))
+        XCTAssertTrue(events.contains(.loss(.expired)))
+        XCTAssertEqual(r.lost, 0)
+        XCTAssertEqual(r.late, 0)
+    }
+
+    func testCancelledTailClosesRepairWindowAtRollover() {
+        var now: TimeInterval = 0
+        let r = RemoteUdpHevcReceiver(ssrc: 0x12345678, initialSequence: 65535, clock: { now })
+        r.enableRepair(rttMs: 10) { _, _, _ in XCTFail("NACK for unsent tail") }
+        _ = r.receive(packet(65535, flags: 0x80, payload: Data([98, 1, 0x81, 1])))
+        let cancel = r.receive(packet(0, flags: 0x40, payload: Data()))
+        XCTAssertEqual(cancel, [.loss(.hostCancelled), .requestKeyFrame])
+        now = 0.090
+        XCTAssertTrue(r.tick().isEmpty)
+        XCTAssertEqual(r.lost, 0)
+        XCTAssertEqual(r.discardedPictures, 1)
+        XCTAssertEqual(r.lastDrop, .hostCancelled)
     }
 
     func testReorderCapacityDuplicatesRolloverAndLatePackets() {

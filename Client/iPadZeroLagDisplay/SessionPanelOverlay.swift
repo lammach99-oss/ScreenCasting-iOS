@@ -1143,10 +1143,7 @@ struct SessionConnectionPresentation {
             private func canOpen(_ action: HealthControlAction) -> Bool {
                 switch action {
                 case .quality:
-                    let supportsAuto = ClientStreamSettingsPreference.supportsAudioAndAuto(remote: networkManager.isRemoteControlSession)
-                    let automaticBitrate = networkManager.desiredAdaptiveBitrateEnabled && supportsAuto && !networkManager.legacyAutomaticBitrateUnavailable
-                    return !networkManager.fixedRemoteBitrate &&
-                        SettingsCopy.showsBitrateSlider(autoQuality: networkManager.autoQualityEnabled, automaticBitrate: automaticBitrate)
+                    return !networkManager.fixedRemoteBitrate
                 case .transport:
                     return networkManager.isRemoteControlSession && networkManager.remoteVideo != nil
                 }
@@ -2819,7 +2816,6 @@ enum PhonePanelSection: String, CaseIterable {
     /// Shared by the rail popover and the connection panel.
     @MainActor struct Controls: View {
         @ObservedObject var network: NetworkManager
-        @State private var bitrate: Double = 20
 
         var body: some View {
             Group {
@@ -2830,20 +2826,8 @@ enum PhonePanelSection: String, CaseIterable {
                 if !network.adaptiveQualityAvailable {
                     Text(network.adaptiveQualityUnavailableReason).font(.footnote)
                 }
-                if network.fixedRemoteBitrate {
-                    Text("H.264 uses a fixed bitrate.").font(.footnote)
-                } else if !network.autoQualityEnabled {
-                    LabeledContent("Bitrate", value: String(format: "%.0f Mbps", bitrate))
-                    Slider(value: $bitrate, in: 3...100, step: 1) {
-                        Text("Bitrate")
-                    } onEditingChanged: { editing in
-                        if !editing { PhoneRailQualityChoice.setManual(bitrate, on: network) }
-                    }
-                    .frame(minHeight: 44)
-                    .accessibilityValue(String(format: "%.0f megabits per second", bitrate))
-                }
+                BitrateControl(network: network)
             }
-            .onReceive(network.$desiredBitrateMbps) { bitrate = $0 }
         }
     }
 
@@ -2868,10 +2852,86 @@ enum PhonePanelSection: String, CaseIterable {
     }
 }
 
+@MainActor struct BitrateControl: View {
+    @ObservedObject var network: NetworkManager
+    var audioEnabled: Bool? = nil
+    var secondary: Color = .secondary
+    var showsLimits = false
+    @State private var drag = BitrateDrag()
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some View {
+        let slider = PhoneRailQualityChoice.slider(on: network)
+        let generation = network.remoteKeyboardGeneration
+        let bitrate = drag.value ?? network.desiredBitrateMbps
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Bitrate")
+                Spacer()
+                Text(String(format: "%.0f Mbps", bitrate)).monospacedDigit().foregroundStyle(secondary)
+            }
+            .opacity(slider.enabled ? 1 : 0.5)
+            .accessibilityHidden(true) // The slider below reads the same label and value.
+            Slider(value: Binding(get: { drag.value ?? network.desiredBitrateMbps },
+                                  set: { drag.update($0) }), in: 3...100, step: 1) {
+                Text("Bitrate")
+            } minimumValueLabel: {
+                if showsLimits { Text("3").font(.caption).foregroundStyle(secondary).accessibilityHidden(true) }
+            } maximumValueLabel: {
+                if showsLimits { Text("100").font(.caption).foregroundStyle(secondary).accessibilityHidden(true) }
+            } onEditingChanged: { editing in
+                if editing { drag.begin(generation: generation) }
+                else { release() }
+            }
+            .frame(minHeight: 44)
+            .accessibilityValue(String(format: "%.0f megabits per second", bitrate))
+            .accessibilityAdjustableAction { direction in
+                if drag.step(by: direction == .increment ? 1 : -1,
+                             published: network.desiredBitrateMbps, generation: generation) {
+                    release()
+                }
+            }
+            .disabled(!slider.enabled)
+            .id(generation)
+            if let note = slider.note {
+                Text(note).font(.footnote).foregroundStyle(secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .onDisappear { drag.cancel() }
+        .onChange(of: slider.enabled) { _, _ in drag.cancel() }
+        .onChange(of: enabled) { _, _ in drag.cancel() }
+        .onChange(of: generation) { _, _ in drag.cancel() }
+        .onChange(of: scenePhase) { _, phase in if phase != .active { drag.cancel() } }
+    }
+
+    private func release() {
+        PhoneRailQualityChoice.release(&drag, on: network, audioEnabled: audioEnabled) { drag.complete($0) }
+    }
+}
+
 @MainActor enum PhoneRailQualityChoice {
-    static func setManual(_ bitrate: Double, on network: NetworkManager) {
-        network.setDesiredStreamSettings(bitrateMbps: bitrate, audioEnabled: network.desiredAudioEnabled,
-                                         adaptiveBitrateEnabled: network.desiredAdaptiveBitrateEnabled)
+    static func slider(on network: NetworkManager) -> BitrateSliderState {
+        BitrateSliderState(fixedRemoteBitrate: network.fixedRemoteBitrate, autoQuality: network.autoQualityEnabled,
+                           automaticBitrate: network.desiredAdaptiveBitrateEnabled && !network.isRemoteControlSession &&
+                               !network.legacyAutomaticBitrateUnavailable)
+    }
+
+    static func release(_ drag: inout BitrateDrag, on network: NetworkManager, audioEnabled: Bool? = nil,
+                        settled: @escaping (UUID) -> Void) {
+        let generation = network.remoteKeyboardGeneration
+        guard let bitrate = drag.finish(generation: generation), let id = drag.releaseID else { return }
+        setManual(bitrate, on: network, audioEnabled: audioEnabled, generation: generation)
+        network.afterRequestedChanges { settled(id) }
+    }
+
+    static func setManual(_ bitrate: Double, on network: NetworkManager, audioEnabled: Bool? = nil,
+                          generation: UInt64? = nil) {
+        let slider = Self.slider(on: network)
+        guard let edit = slider.move(to: bitrate, audioEnabled: audioEnabled ?? network.desiredAudioEnabled) else { return }
+        network.setDesiredStreamSettings(bitrateMbps: edit.settings.bitrateMbps, audioEnabled: edit.settings.audioEnabled,
+                                         adaptiveBitrateEnabled: edit.settings.adaptiveBitrateEnabled,
+                                         disableAutoQuality: edit.disableAutoQuality, expectedGeneration: generation)
     }
 }
 

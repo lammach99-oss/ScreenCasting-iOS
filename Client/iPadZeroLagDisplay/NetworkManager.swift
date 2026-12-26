@@ -396,11 +396,17 @@ public class NetworkManager: ObservableObject {
         }
     }
 
-    @MainActor func acceptsFocusInput(_ ticket: SlotTicket?) -> Bool {
+    @MainActor func acceptsFocusInput(_ ticket: SlotTicket?, terminal: Bool? = nil) -> Bool {
         guard focusManaged else { return true }
+        // The shared input owner checks its ticket before encoding the event. Until
+        // main retires it, let the typed network gate distinguish releases from starts.
+        let routing = terminal ?? (remoteInputReady || releasingDecoderInput)
+        let token = remoteInputContext?.token
         return ticket != nil && ticket == focusInputTicket &&
             focusBinding?.transport == remoteKeyboardGeneration &&
-            networkQueue.sync { focusRevision == remoteFeatures.revision && remoteFeatures.inputReady }
+            networkQueue.sync { focusRevision == remoteFeatures.revision &&
+                (remoteFeatures.inputReady || (routing && remoteFeatures.replacingAVCDecoder &&
+                    token != nil && token == remoteFeatures.context?.token)) }
     }
 
     @MainActor func setFocusOutput(_ ticket: SlotTicket?) {
@@ -911,6 +917,8 @@ public class NetworkManager: ObservableObject {
     }
     @Published public private(set) var remoteInputFeatures: UInt64 = 0
     @Published public private(set) var remoteInputReady = false
+    @MainActor fileprivate weak var decoderInput: RemoteSessionInputState?
+    @MainActor private var releasingDecoderInput = false
     @Published public private(set) var remoteInputContext: RemoteInputContextCommand?
     @Published public private(set) var remoteInputRevision: UInt64 = 0
 
@@ -1235,6 +1243,8 @@ public class NetworkManager: ObservableObject {
     private var qualityHostID: Data?
     private var qualityAutoOptIn = false
     private var qualityPolicyDirty = false
+    private var castingPolicyRequest: (id: UInt32, revision: UInt32, expired: Bool)?
+    private var retriedStalePolicy = false
     private var qualityOwnsPolicy = false
     private var remoteManualRestorePending = false
     private var remoteManualOverride = false
@@ -2772,6 +2782,9 @@ public class NetworkManager: ObservableObject {
         if context == nil { remoteDirectLifetime = InputLifetime() }
         let features = targetOnQueue == nil ? remoteFeatures.accepted : remoteFeatures.accepted & 0x1b
         let ready = remoteFeatures.inputReady
+        let replacingDecoder = remoteFeatures.replacingAVCDecoder
+        let retiring = replacingDecoder ? decoder.currentSessionGeneration : nil
+        if let retiring { remoteFeatures.retiringDecoder = retiring }
         // Remote video already includes the Windows cursor. Only Cast sends ownership messages.
         if remoteInputConnection { cursorOwnerOnQueue = features & 2 != 0 ? .hostActive : nil }
         let remote = remoteInputConnection, owner = cursorOwnerOnQueue
@@ -2784,6 +2797,23 @@ public class NetworkManager: ObservableObject {
             if remote { self.cursorOwnershipState = owner }
             self.remoteInputContext = context; self.remoteInputFeatures = features; self.remoteInputReady = ready
             if contextChanged { self.remoteInputRevision &+= 1 }
+            // SwiftUI can coalesce the two readiness publications. Deliver both
+            // edges to the existing owners before the new picture can rearm them.
+            if replacingDecoder {
+                self.releasingDecoderInput = true
+                self.captureTargetRetireInput?()
+                self.decoderInput?.decoderReady(false, network: self)
+                self.releasingDecoderInput = false
+                if let retiring {
+                    self.networkQueue.async {
+                        guard self.connectionGeneration == generation, self.remoteFeatures.revision == revision,
+                              self.remoteFeatures.retiringDecoder == retiring else { return }
+                        self.remoteFeatures.retiringDecoder = nil
+                    }
+                }
+            } else if ready {
+                self.decoderInput?.decoderReady(true, network: self)
+            }
             if self.focusManaged {
                 let changed = self.lastFocusRevision != revision
                 self.lastFocusRevision = revision
@@ -3003,13 +3033,16 @@ public class NetworkManager: ObservableObject {
     private func publishRemoteSecureDesktopOnQueue() {
         refreshRemoteUdpOnQueue()
         let secure = remoteSecureDesktop, generation = connectionGeneration
-        if remoteFeatures.selectedAVCBitrate {
+        // A covered desktop can outlast either the read deadline or its retry.
+        let needsHEVCRead = secure.supported && classicRemote && activeVideoCodec == .hevc &&
+            !remoteFeatures.blocksLegacyControls && !remoteRead.ready && !remoteRead.exhausted
+        if remoteFeatures.selectedAVCBitrate || needsHEVCRead {
             if secure.restrictsFeatures {
                 remoteRead.retire()
                 remoteManualRequestID = nil
                 settingsSyncPolicy.reset()
                 publishRemoteVideoPreference()
-            } else if avcSettingsReady {
+            } else if avcSettingsReady || hevcSettingsReady {
                 requestCurrentSettingsIfNeeded(generation: generation)
             }
         }
@@ -3322,10 +3355,15 @@ public class NetworkManager: ObservableObject {
         return ClientStreamSettingsStore.remoteVideoSettings(hostID: hostID, defaults: streamSettingsDefaults).usesUDP
     }
 
+    private var fixedRemoteBitrateOnQueue: Bool {
+        BitrateSliderState.requiresUpdate(remote: classicRemote,
+            h264: remoteFeatures.selectedAVC || activeVideoCodec == .h264,
+            supportsChange: remoteFeatures.selectedAVCBitrate)
+    }
+
     private func publishRemoteVideoPreference() {
         let generation = connectionGeneration
-        let fixed = remoteInputConnection && targetOnQueue == nil && !remoteFeatures.selectedAVCBitrate &&
-            (remoteFeatures.selectedAVC || activeVideoCodec == .h264)
+        let fixed = fixedRemoteBitrateOnQueue
         let unconfirmed = remoteFeatures.selectedAVCBitrate && !remoteRead.ready
         DispatchQueue.main.async { [weak self] in
             guard let self, self.connectionGenerationClock.current == generation else { return }
@@ -4563,7 +4601,7 @@ public class NetworkManager: ObservableObject {
             case .remoteVideoStandby, .remoteSecureDesktopRequest, .remoteMonitorCatalogueRequest,
                  .remoteMonitorSelectRequest, .keyboardInput, .pointerInput, .textCommit,
                  .directTouchContact, .iPadPointerV2: return false
-            case .remoteCommand where !remoteFeatures.inputReady: return false
+            case .remoteCommand where !remoteFeatures.inputReady || remoteFeatures.retiringDecoder != nil: return false
             default: break
             }
         }
@@ -4678,19 +4716,20 @@ public class NetworkManager: ObservableObject {
             return true
         case .remoteScanKey:
             guard let key = RemoteScanKeyCommand.decode(payload) else { return false }
-            return remoteFeatures.maySend(feature: 1, token: key.token)
+            return remoteFeatures.maySend(feature: 1, token: key.token, terminal: key.action == 1)
         case .remotePointer:
             guard let pointer = RemotePointerCommand.decode(payload) else { return false }
             if pointer.kind == 0 {
                 guard capabilities.family == .pad, remoteFeatures.context?.desktop == 1,
                       targetOnQueue == nil || remoteFeatures.accepted & 8 != 0 else { return false }
             }
-            return remoteFeatures.maySend(feature: pointer.kind == 4 ? 0x12 : 2, token: pointer.token)
+            return remoteFeatures.maySend(feature: pointer.kind == 4 ? 0x12 : 2, token: pointer.token,
+                                          terminal: pointer.kind == 2 && pointer.a == 1)
         case .remoteDirectTouch:
             guard capabilities.family == .pad, let command = RemoteDirectTouchCommand.decode(payload),
                   remoteFeatures.context?.desktop == 1,
                   command.terminal || !displayRequestGate.isInputSuppressed else { return false }
-            return remoteFeatures.maySend(feature: 8, token: command.token)
+            return remoteFeatures.maySend(feature: 8, token: command.token, terminal: command.terminal)
         case .remoteCommittedText:
             guard let text = RemoteCommittedTextCommand.decode(payload) else { return false }
             return remoteFeatures.maySend(feature: 1, token: text.token)
@@ -4719,7 +4758,8 @@ public class NetworkManager: ObservableObject {
             guard let self, self.remoteInputConnection, self.connectionGeneration == expectedGeneration,
                   self.transportState == .streaming, self.committedTransportGeneration == expectedGeneration,
                   (command.action == 1 || !self.displayRequestGate.isInputSuppressed),
-                  self.remoteFeatures.maySend(feature: 1, token: command.token), let payload = command.encode() else { return }
+                  self.remoteFeatures.maySend(feature: 1, token: command.token, terminal: command.action == 1),
+                  let payload = command.encode() else { return }
             if let secureContext {
                 guard self.remoteSecureDesktop.softwareRoute == .scan,
                       self.remoteFeatures.context == secureContext else { return }
@@ -4733,7 +4773,9 @@ public class NetworkManager: ObservableObject {
             guard let self, self.remoteInputConnection, self.connectionGeneration == expectedGeneration,
                   self.transportState == .streaming, self.committedTransportGeneration == expectedGeneration,
                   (command.kind == 2 && command.a == 1 || !self.displayRequestGate.isInputSuppressed),
-                  self.remoteFeatures.maySend(feature: command.kind == 4 ? 0x12 : 2, token: command.token), let payload = command.encode() else { return }
+                  self.remoteFeatures.maySend(feature: command.kind == 4 ? 0x12 : 2, token: command.token,
+                                              terminal: command.kind == 2 && command.a == 1),
+                  let payload = command.encode() else { return }
             // Preserve relative deltas, wheels and move-before-button ordering.
             self.sendWireMessage(type: .remotePointer, payload: payload, sequence: 0)
         }
@@ -4805,7 +4847,8 @@ public class NetworkManager: ObservableObject {
         networkQueue.async { [weak self] in
             guard let self, self.remoteInputConnection, self.connectionGeneration == expectedGeneration,
                   self.transportState == .streaming, self.committedTransportGeneration == expectedGeneration,
-                  self.remoteFeatures.maySend(feature: 8, token: command.token), self.remoteFeatures.context?.desktop == 1,
+                  self.remoteFeatures.maySend(feature: 8, token: command.token, terminal: command.terminal),
+                  self.remoteFeatures.context?.desktop == 1,
                   command.terminal || (!self.displayRequestGate.isInputSuppressed && !self.captureAvailability.inputBlocked),
                   let payload = command.encode() else { return }
             let identity = DirectTouchContactCommand(phase: command.phase, pressure: 255, contactID: command.contactID, x: command.x,y: command.y)
@@ -4936,16 +4979,29 @@ public class NetworkManager: ObservableObject {
         bitrateMbps: Double,
         audioEnabled: Bool,
         adaptiveBitrateEnabled: Bool,
-        bitrateEdited: Bool = true
+        bitrateEdited: Bool = true,
+        disableAutoQuality: Bool = false,
+        expectedGeneration: UInt64? = nil
     ) {
         let desired = ClientStreamSettingsPreference.normalized(
             bitrateMbps: bitrateMbps,
             audioEnabled: audioEnabled,
             adaptiveBitrateEnabled: adaptiveBitrateEnabled)
-        let generation = connectionGenerationClock.current
+        let generation = expectedGeneration ?? connectionGenerationClock.current
         networkQueue.async { [weak self] in
             guard let self, self.connectionGeneration == generation,
                   !self.awaitingCastingSettingsIdentity else { return }
+            if disableAutoQuality {
+                guard !self.fixedRemoteBitrateOnQueue else { return }
+                if self.qualityAutoOptIn, let hostID = self.qualityHostID {
+                    ClientStreamSettingsStore.saveAutoQuality(false, hostID: hostID, remote: self.remoteInputConnection,
+                                                              defaults: self.streamSettingsDefaults)
+                    self.qualityAutoOptIn = false
+                    self.qualityPolicyDirty = false
+                    if self.remoteInputConnection { self.qualitySession?.permitRemoteAutoRequestAgain() }
+                    self.publishAdaptiveStateOnQueue()
+                }
+            }
             if self.remoteInputConnection {
                 let manual = desired.forSession(remote: true)
                 if let hostID = self.qualityHostID {
@@ -4964,8 +5020,8 @@ public class NetworkManager: ObservableObject {
                 self.restoreRemoteManualIfReady()
                 return
             }
-            let audioChanged = desired.audioEnabled != self.clientSettingsState.desired.audioEnabled
-            let legacyAutoChanged = desired.adaptiveBitrateEnabled != self.clientSettingsState.desired.adaptiveBitrateEnabled
+            let policyOnly = desired.canUseQualityPolicy(replacing: self.clientSettingsState.desired,
+                                                        disableAutoQuality: disableAutoQuality)
             ClientStreamSettingsStore.save(desired, hostID: self.qualityHostID, bitrateEdited: bitrateEdited,
                                            defaults: self.streamSettingsDefaults)
             self.clientSettingsState.setDesired(desired)
@@ -4975,7 +5031,7 @@ public class NetworkManager: ObservableObject {
                 self.desiredAudioEnabled = desired.audioEnabled
                 self.desiredAdaptiveBitrateEnabled = desired.adaptiveBitrateEnabled
             }
-            if !self.remoteInputConnection, self.qualitySession?.current != nil, !audioChanged, !legacyAutoChanged {
+            if self.qualitySession?.current != nil, policyOnly {
                 self.qualityPolicyDirty = true
                 self.sendAdaptivePolicyOnQueue(auto:self.qualityAutoOptIn)
                 return
@@ -5049,15 +5105,33 @@ public class NetworkManager: ObservableObject {
         return result
     }
 
+    private var hevcSettingsReady: Bool {
+        classicRemote && activeVideoCodec == .hevc && !remoteFeatures.blocksLegacyControls &&
+            !remoteSecureDesktop.restrictsFeatures
+    }
+
+    private func retryRemoteRead(_ id: UInt32) {
+        guard remoteRead.reject(id), let delay = remoteRead.retryDelay else { return }
+        let generation = connectionGeneration
+        scheduleConnectionWork(after: delay, execute: DispatchWorkItem { [weak self] in
+            guard let self, self.connectionGeneration == generation,
+                  self.avcSettingsReady || self.hevcSettingsReady, self.remoteRead.takeRetry(id) else { return }
+            self.settingsSyncPolicy.reset()
+            self.requestCurrentSettingsIfNeeded(generation: generation)
+        })
+    }
+
     private func restartAVCSettingsIfExhausted(edited: Bool) {
-        guard avcSettingsReady, remoteRead.restartIfExhausted(edited: edited) else { return }
+        guard avcSettingsReady || (edited && hevcSettingsReady),
+              remoteRead.restartIfExhausted(edited: edited) else { return }
         settingsSyncPolicy.reset()
         requestCurrentSettingsIfNeeded(generation: connectionGeneration)
     }
 
     private func requestCurrentSettingsIfNeeded(generation: UInt64) {
         dispatchPrecondition(condition: .onQueue(networkQueue))
-        guard !remoteFeatures.blocksLegacyControls || (avcSettingsReady && !remoteRead.exhausted && remoteRead.retryDelay == nil),
+        guard !remoteFeatures.blocksLegacyControls || avcSettingsReady,
+              !remoteInputConnection || (!remoteSecureDesktop.restrictsFeatures && !remoteRead.exhausted && remoteRead.retryDelay == nil),
               generation == connectionGeneration,
               wireAuthenticatedGeneration == generation,
               committedTransportGeneration == generation,
@@ -5069,6 +5143,12 @@ public class NetworkManager: ObservableObject {
             "[IPAD][SETTINGS_SYNC_REQUEST] " +
             "generation=\(generation) request=\(requestID)")
         if remoteInputConnection { remoteRead.requestID = requestID }
+        if hevcSettingsReady {
+            scheduleConnectionWork(after: 5, execute: DispatchWorkItem { [weak self] in
+                guard let self, self.connectionGeneration == generation, self.hevcSettingsReady else { return }
+                self.retryRemoteRead(requestID)
+            })
+        }
         sendWireMessage(
             type: .settingsGet,
             payload: ClientSettingsWireCodec.get(requestID: requestID),
@@ -6577,9 +6657,10 @@ public class NetworkManager: ObservableObject {
         _ payload: Data,
         outcome: ClientSettingsApplyOutcome
     ) {
-        let decoded = TrustedSettingsState.decode(payload)
-        if remoteFeatures.selectedAVC {
-            guard avcSettingsReady, payload.count == 24 else { return }
+        let decoded = TrustedSettingsState.decode(payload,
+            remoteReadID: hevcSettingsReady && outcome == .state ? remoteRead.requestID : nil)
+        if remoteFeatures.selectedAVC || hevcSettingsReady {
+            guard !remoteFeatures.selectedAVC || avcSettingsReady, payload.count == 24 else { return }
             let id = payload.loadLittleEndian(UInt32.self, at: 4)
             if case .rejected = outcome, id == remoteRead.requestID {
                 // Between encoders there may be no rate or generation to report.
@@ -6588,18 +6669,14 @@ public class NetworkManager: ObservableObject {
                 guard payload == unavailable || (decoded.map {
                     !$0.audioEnabled && !$0.adaptiveBitrateEnabled && $0.rejectionReason != .none &&
                         $0.generation >= clientSettingsState.generation
-                } ?? false), remoteRead.reject(id), let delay = remoteRead.retryDelay else { return }
-                let generation = connectionGeneration
-                scheduleConnectionWork(after: delay, execute: DispatchWorkItem { [weak self] in
-                    guard let self, self.connectionGeneration == generation,
-                          self.avcSettingsReady, self.remoteRead.takeRetry(id) else { return }
-                    self.settingsSyncPolicy.reset()
-                    self.requestCurrentSettingsIfNeeded(generation: generation)
-                })
+                } ?? false) else { return }
+                retryRemoteRead(id)
                 return
             }
-            guard let state = decoded, !state.audioEnabled, !state.adaptiveBitrateEnabled,
-                  id == (outcome == .state ? remoteRead.requestID : remoteManualRequestID) else { return }
+            if remoteFeatures.selectedAVC {
+                guard let state = decoded, !state.audioEnabled, !state.adaptiveBitrateEnabled,
+                      id == (outcome == .state ? remoteRead.requestID : remoteManualRequestID) else { return }
+            }
         }
         guard let state = decoded, state.generation >= clientSettingsState.generation else { return }
         let previousAudioEnabled = clientSettingsState.effective.audioEnabled
@@ -9681,7 +9758,7 @@ public class NetworkManager: ObservableObject {
                 if reason != .disconnect { self.publishRemoteVideoPreference() }
                 if state == .active || (state == .fallback && reason != .disconnect) {
                     self.healthPause = true
-                    self.resetRemoteUdpDecoderOnQueue()
+                    self.resetRemoteUdpDecoderOnQueue(reason: reason)
                 }
             })
         retireHealthLane()
@@ -9790,7 +9867,7 @@ public class NetworkManager: ObservableObject {
         return accepted
     }
 
-    private func resetRemoteUdpDecoderOnQueue() {
+    private func resetRemoteUdpDecoderOnQueue(reason: RemoteUdpLane.Reason) {
         // TCP fragments and queued presentation times belong to the previous video epoch.
         resetRemoteTimedVideoOnQueue()
         // A queued Metal completion from the previous epoch must not acknowledge a new frame.
@@ -9814,7 +9891,11 @@ public class NetworkManager: ObservableObject {
         // invalidate resets VT to HEVC. Keep the acknowledged AVC sets on both
         // cutover and fallback, and require presentation in the successor epoch.
         if remoteFeatures.selectedAVC {
-            remoteFeatures.parkAVC()
+            let laneChange = reason != .background && reason != .standby && reason != .desktop && reason != .context
+            remoteFeatures.parkAVC(laneChange: laneChange)
+            if remoteFeatures.replacingAVCDecoder {
+                controlChannelWriter.discardPending { self.isNewRemoteV2InputPacket($0) }
+            }
             publishRemoteInputOnQueue(contextChanged: false)
             guard let config = remoteAVC.configuration,
                   decoder.configureH264(sps: config.sps, pps: config.pps) else {
@@ -13799,20 +13880,16 @@ public class NetworkManager: ObservableObject {
         if send, case .sent(let requestID) = sendDesiredSettingsIfPossible(reason: "remote_manual_target") {
             remoteManualRequestID = requestID
             let generation = connectionGeneration
-            networkQueue.asyncAfter(deadline: .now() + 5) { [weak self] in
+            scheduleConnectionWork(after: 5, execute: DispatchWorkItem { [weak self] in
                 guard let self, self.connectionGeneration == generation,
                       self.remoteManualRequestID == requestID else { return }
                 self.remoteManualRequestID = nil
-                // The service may have applied the write. Check readback and
-                // leave a new change to the user rather than resending it.
-                self.remoteManualRestorePending = false
-                self.remoteManualOverride = false
+                // The sent edit was consumed above. Only a newer edit can still be pending.
                 self.remoteRead.retire()
                 if self.remoteFeatures.selectedAVCBitrate { self.publishRemoteVideoPreference() }
-                self.qualityPolicyDirty = false
                 self.settingsSyncPolicy.reset()
                 self.requestCurrentSettingsIfNeeded(generation: generation)
-            }
+            })
         }
     }
     private var usesManualQualityFallback: Bool {
@@ -13873,6 +13950,8 @@ public class NetworkManager: ObservableObject {
         qualityBaselinePresented = false; qualityBaselineDecoder = nil
         qualityBaselineIDRs.removeAll(keepingCapacity: true)
         qualitySession = nil; qualityConnectionID = nil; sourceRollback = nil
+        castingPolicyRequest = nil
+        retriedStalePolicy = false
         controlChannelWriter.discardPending(where: Self.isAdaptiveControlPacket)
         qualityFeedbackIdentity = nil
         manualReconnectPresentation = nil
@@ -14069,6 +14148,14 @@ public class NetworkManager: ObservableObject {
             let previous=qualitySession?.current
             let pending = qualitySession?.pending
             guard qualitySession?.receiveState(value) == true else { return }
+            if let castingPolicyRequest, value.request == castingPolicyRequest.id, value.status <= 1 {
+                self.castingPolicyRequest = nil
+                if value.status == 1 { qualitySession?.permitRemoteAutoRequestAgain() }
+                // StalePolicy after a lost answer supplies the revision for one retry.
+                retriedStalePolicy = value.status == 1 && value.reason == 8 && value.policy > castingPolicyRequest.revision &&
+                    !qualityPolicyDirty && !retriedStalePolicy
+                if retriedStalePolicy { qualityPolicyDirty = true }
+            }
             // receiveState admits a matching pending epoch only after Presented.
             // Reason 7 is rollback (ApplyRejected), which cannot clear retries.
             if value.status == 0, let pending, pending.reason != 7, pending.identity == value.identity {
@@ -14076,11 +14163,15 @@ public class NetworkManager: ObservableObject {
             }
             updateAdaptiveFeedbackEpochOnQueue()
             if value.status == 0, previous?.identity != value.identity, previous == nil || previous?.identity.source != value.identity.source {
+                let unconfirmed = previous != nil && !remoteInputConnection &&
+                    (qualityPolicyDirty || castingPolicyRequest != nil)
+                castingPolicyRequest = nil
+                retriedStalePolicy = false
                 // A baseline after reconnect/new source may already be scaled.
                 // It has no ACK barrier; install its source/crop mapping too.
                 if previous == nil { decoder.updateAdaptiveMedia(value) }
                 else { _ = decoder.prepareAdaptiveMedia(value) }
-                qualityPolicyDirty = qualityAutoOptIn
+                qualityPolicyDirty = qualityAutoOptIn || unconfirmed
             } else if value.status == 0 || remoteInputConnection && pending?.identity == value.identity {
                 decoder.updateAdaptiveMedia(value)
             }
@@ -14109,6 +14200,7 @@ public class NetworkManager: ObservableObject {
         networkQueue.async { [weak self] in
             guard let self, self.connectionGeneration == generation, self.adaptiveQualityTransport,
                   self.qualitySession?.supportsAuto == true, let hostID = self.qualityHostID else { return }
+            if self.remoteInputConnection { self.restartAVCSettingsIfExhausted(edited: true) }
             guard enabled != self.qualityAutoOptIn else { return }
             ClientStreamSettingsStore.saveAutoQuality(enabled, hostID: hostID, remote: self.remoteInputConnection,
                                                       defaults: self.streamSettingsDefaults)
@@ -14124,11 +14216,34 @@ public class NetworkManager: ObservableObject {
         }
     }
     private func sendAdaptivePolicyOnQueue(auto: Bool) {
+        // Release the policy latch only after any media cutover or rollback is complete.
+        if qualityPolicyDirty, castingPolicyRequest?.expired == true, qualitySession?.mediaRecoveryActive == false {
+            castingPolicyRequest = nil
+            retriedStalePolicy = false
+            qualitySession?.retirePendingConfiguration()
+            qualitySession?.permitRemoteAutoRequestAgain()
+        }
         guard adaptiveQualityTransport, qualityPolicyDirty, !captureAvailability.inputBlocked,
-              !remoteInputConnection || (auto && remoteRead.ready && remoteManualRequestID == nil),
-              let packet=qualitySession?.makePolicy(auto:auto,
-                manualBps:UInt32(clientSettingsState.desired.bitrateMbps*1_000_000),game:desiredPipelineMode == .game) else { return }
+              !remoteInputConnection || (auto && remoteRead.ready && remoteManualRequestID == nil) else { return }
+        guard let packet=qualitySession?.makePolicy(auto:auto,
+                manualBps:UInt32(clientSettingsState.desired.bitrateMbps*1_000_000),game:desiredPipelineMode == .game) else {
+            // With no policy or media barrier, a repeated manual signature is already settled.
+            if !remoteInputConnection, !auto, castingPolicyRequest == nil,
+               qualitySession?.current != nil, qualitySession?.mediaRecoveryActive == false {
+                qualityPolicyDirty = false
+            }
+            return
+        }
         qualityPolicyDirty=false; qualityOwnsPolicy=true; sendAdaptiveOnQueue(packet)
+        guard !remoteInputConnection else { return }
+        let request = packet.u32(32), owner = packet.identity.owner
+        castingPolicyRequest = (request, packet.u32(36), false)
+        // Allow the PC's eight-second deadline. Only a newer dirty choice may proceed.
+        scheduleConnectionWork(after: 10, execute: DispatchWorkItem { [weak self] in
+            guard let self, self.qualitySession?.owner == owner, self.castingPolicyRequest?.id == request else { return }
+            self.castingPolicyRequest?.expired = true
+            self.sendAdaptivePolicyOnQueue(auto: self.qualityAutoOptIn)
+        })
     }
     private func adaptiveFrameOnQueue(_ sequence: UInt32, requireReceived: Bool = true) -> UInt64? {
         guard qualitySession?.pending != nil || qualitySession?.current != nil,
@@ -14448,7 +14563,7 @@ struct RemoteSessionInputConfiguration: Equatable {
     let generation: UInt64
     let features: UInt64
     let context: RemoteInputContextCommand?
-    let ready: Bool
+    var ready: Bool
     let revision: UInt64
     var monitorSelectionWhilePaused = false
     // Closing local UI restores admission. Its controls may have armed a new drag.
@@ -14504,22 +14619,34 @@ struct RemoteSessionInputConfiguration: Equatable {
     func bind(_ network: NetworkManager) {
         let ticket = network.focusInputTicket
         boundNetwork = network
+        network.decoderInput = self
         publishMonitorControl()
         sendKey = { [weak network] key, generation in
-            guard let network, network.acceptsFocusInput(ticket) else { return }
+            guard let network, network.acceptsFocusInput(ticket, terminal: key.action == 1) else { return }
             network.sendRemoteScanKey(key, expectedGeneration: generation)
         }
         sendPointer = { [weak network] pointer, generation in
-            guard let network, network.acceptsFocusInput(ticket) else { return }
+            guard let network, network.acceptsFocusInput(ticket, terminal: pointer.kind == 2 && pointer.a == 1) else { return }
             network.sendRemotePointer(pointer, expectedGeneration: generation)
         }
         sendReset = { [weak network] reset, generation in
-            guard let network, network.acceptsFocusInput(ticket) else { return }
+            guard let network, network.acceptsFocusInput(ticket, terminal: true) else { return }
             network.sendRemoteInputReset(reset, expectedGeneration: generation)
         }
     }
 
-    func configure(_ value: RemoteSessionInputConfiguration) {
+    private var waitingForDecoder = false
+
+    fileprivate func decoderReady(_ ready: Bool, network: NetworkManager) {
+        guard boundNetwork === network, var value = configuration, value.connected, value.remote,
+              value.generation == network.remoteKeyboardGeneration, value.context == network.remoteInputContext,
+              value.features == network.remoteInputFeatures, value.revision == network.remoteInputRevision,
+              (ready ? waitingForDecoder : value.ready) else { return }
+        value.ready = ready
+        configure(value, decoderChange: true)
+    }
+
+    func configure(_ value: RemoteSessionInputConfiguration, decoderChange: Bool = false) {
         guard configuration != value else { return }
         defer { publishMonitorControl() }
         let old = configuration
@@ -14530,8 +14657,9 @@ struct RemoteSessionInputConfiguration: Equatable {
         // the old token/context still owns the keys and every pointer device.
         if !changedConnection && old?.context == value.context && old?.features == value.features
             && value.connected && (!value.active || !value.ready) {
-            suspend(reason: 0, preserveMonitorContext: value.monitorSelectionWhilePaused && value.ready)
+            suspend(reason: 0, preserveMonitorContext: decoderChange || (value.monitorSelectionWhilePaused && value.ready))
         }
+        waitingForDecoder = decoderChange && !value.ready && !waitingForContext && (enabled || monitorSelectionEnabled)
         if retired {
             suppressedUsages.formUnion(hardwareUsages)
             hardwareUsages.removeAll()
@@ -14635,7 +14763,8 @@ struct RemoteSessionInputConfiguration: Equatable {
         if reason == 1 || reason == 2 {
             boundNetwork?.endRemoteFileControl(generation: generation, background: reason == 2)
         }
-        guard enabled || monitorSelectionEnabled, usesScanKeyboard || usesEnhancedPointer else { return }
+        guard enabled || monitorSelectionEnabled || waitingForDecoder, usesScanKeyboard || usesEnhancedPointer else { return }
+        waitingForDecoder = false
         defer { publishMonitorControl() }
         let t = token, g = generation
         let keys = keyboard.reset()

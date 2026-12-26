@@ -97,24 +97,121 @@ class RemoteSettingsChecks(unittest.TestCase):
         self.assertIn('remote: remoteInputConnection', receive)
         self.assertIn('if remoteInputConnection {', receive)
 
-    def test_fixed_remote_bitrate_replaces_both_sliders_and_stale_readouts(self):
+    def test_bitrate_controls_stay_visible_in_both_stream_sections(self):
         view = read('SettingsView.swift')
-        rail = read('SessionPanelOverlay.swift').split('struct PhoneRailQuality: View', 1)[1].split('enum PhoneRailQualityChoice', 1)[0]
-        for source, slider, manual in [(view, 'owner.$draftBitrate', 'SettingsCopy.showsBitrateSlider'),
-                                       (rail, '$bitrate', '!network.autoQualityEnabled')]:
-            with self.subTest(slider=slider):
-                before, after = source.split('Slider(value: ' + slider, 1)
-                self.assertRegex(before, r'if (?:owner\.networkManager|network)\.fixedRemoteBitrate \{\s*'
-                                         r'Text\("H\.264 uses a fixed bitrate\."\)[^\n]*\s*\} else if ' + re.escape(manual))
-                self.assertRegex(after, r'if !(?:owner\.networkManager|network)\.fixedRemoteBitrate \{\s*'
-                                        r'LabeledContent\("Bitrate in use"')
+        rail = read('SessionPanelOverlay.swift').split('struct PhoneRailQuality: View', 1)[1]
+        for name, source in [('settings', view.split('struct StreamSection: View', 1)[1]), ('panel', rail)]:
+            with self.subTest(section=name):
+                self.assertIn('BitrateControl(network:', source)
+                before = source.split('BitrateControl(network:', 1)[0]
+                self.assertNotRegex(before, r'if .*fixedRemoteBitrate|if !network.autoQualityEnabled|showsBitrateSlider')
+                self.assertRegex(source, r'if !(?:owner\.networkManager|network)\.fixedRemoteBitrate \{\s*'
+                                         r'LabeledContent\("Bitrate in use"')
         self.assertIn('if !owner.networkManager.fixedRemoteBitrate,', view)
+        control = read('SessionPanelOverlay.swift')
+        self.assertIn('struct BitrateControl: View', control)
+        control = control.split('struct BitrateControl: View', 1)[1].split('\n}', 1)[0]
+        for token in ['%.0f Mbps', '.opacity(slider.enabled ? 1 : 0.5)', 'Slider(value:',
+                      'in: 3...100, step: 1', 'Text("Bitrate")', '.frame(minHeight: 44)',
+                      '.disabled(!slider.enabled)', '%.0f megabits per second', 'slider.note']:
+            self.assertIn(token, control)
         # A saved codec preference alone grants no AVC controls.
         network = read('NetworkManager.swift')
-        self.assertIn('!remoteFeatures.selectedAVCBitrate', network)
+        self.assertIn('supportsChange: remoteFeatures.selectedAVCBitrate', network)
         self.assertIn('remoteFeatures.selectedAVCBitrate && remoteAVC.streaming', network)
         self.assertIn('remoteFeatures.selectedAVC || activeVideoCodec == .h264', network)
-        self.assertIn('remoteInputConnection && targetOnQueue == nil &&', network)
+        self.assertIn('remote: classicRemote', network)
+
+    def test_both_slider_releases_choose_fixed_bitrate_in_one_writer_call(self):
+        panel = read('SessionPanelOverlay.swift')
+        self.assertIn('PhoneRailQualityChoice.release(', panel)
+        self.assertIn('.accessibilityAdjustableAction', panel)
+        choice = panel.split('enum PhoneRailQualityChoice', 1)[1].split('\n}', 1)[0]
+        self.assertEqual(choice.count('setDesiredStreamSettings('), 1)
+        self.assertNotIn('setAutoQualityEnabled(', choice)
+        self.assertIn('slider.move(', choice)
+        self.assertIn('adaptiveBitrateEnabled: edit.settings.adaptiveBitrateEnabled', choice)
+        self.assertIn('disableAutoQuality: edit.disableAutoQuality', choice)
+        writer = read('NetworkManager.swift').split('public func setDesiredStreamSettings(', 1)[1].split('public func sendSettingsUpdate', 1)[0]
+        self.assertIn('ClientStreamSettingsStore.saveAutoQuality(false', writer)
+        self.assertLess(writer.index('!self.awaitingCastingSettingsIdentity'), writer.index('self.qualityAutoOptIn = false'))
+        self.assertLess(writer.index('self.qualityAutoOptIn = false'), writer.index('self.restoreRemoteManualIfReady()'))
+        self.assertEqual(writer.count('networkQueue.async'), 1)
+
+    def test_interrupted_drag_cannot_leak_into_another_connection(self):
+        panel = read('SessionPanelOverlay.swift')
+        for token in ['drag.begin(generation:', 'drag.finish(generation:', '.onDisappear',
+                      '.onChange(of: slider.enabled)', '.onChange(of: generation)', 'drag.cancel()',
+                      'expectedGeneration: generation']:
+            self.assertIn(token, panel)
+        writer = read('NetworkManager.swift').split('public func setDesiredStreamSettings(', 1)[1].split('public func sendSettingsUpdate', 1)[0]
+        self.assertIn('expectedGeneration ?? connectionGenerationClock.current', writer)
+        self.assertIn('self.connectionGeneration == generation', writer)
+
+    def test_release_and_voiceover_hold_until_the_writer_finishes(self):
+        panel = read('SessionPanelOverlay.swift')
+        control = panel.split('struct BitrateControl:', 1)[1].split('extension PhonePCPreferences', 1)[0]
+        drag = read('TrustedHostSettings.swift').split('struct BitrateDrag {', 1)[1].split('enum BitrateSliderState', 1)[0]
+        self.assertNotIn('defer { cancel() }', drag)
+        self.assertIn('guard let value else { cancel(); return nil }', drag)
+        self.assertIn('drag.step(', control)
+        self.assertIn('drag.complete(', control)
+        self.assertLess(control.index('setManual(bitrate,'), control.index('network.afterRequestedChanges'))
+        self.assertIn('drag.value ?? network.desiredBitrateMbps', control)
+
+    def test_casting_slider_uses_one_revisioned_writer_and_releases_missing_answers(self):
+        network = read('NetworkManager.swift')
+        writer = network.split('public func setDesiredStreamSettings(', 1)[1].split('public func sendSettingsUpdate', 1)[0]
+        self.assertIn('desired.canUseQualityPolicy(', writer)
+        policy = network.split('private func sendAdaptivePolicyOnQueue(', 1)[1].split('private func adaptiveFrameOnQueue', 1)[0]
+        for token in ['scheduleConnectionWork(', 'castingPolicyRequest', 'retirePendingConfiguration()', 'mediaRecoveryActive']:
+            self.assertIn(token, policy)
+        self.assertIn('value.request == castingPolicyRequest.id', network)
+        self.assertIn('value.policy > castingPolicyRequest.revision', network)
+
+    def test_source_change_keeps_only_unconfirmed_casting_edits(self):
+        network = read('NetworkManager.swift')
+        change = network.split('previous?.identity.source != value.identity.source {', 1)[1].split('} else if value.status', 1)[0]
+        before_clear = change.split('castingPolicyRequest = nil', 1)[0]
+        self.assertIn('qualityPolicyDirty || castingPolicyRequest != nil', before_clear)
+        self.assertIn('previous != nil && !remoteInputConnection', before_clear)
+        self.assertIn('qualityPolicyDirty = qualityAutoOptIn ||', change)
+        self.assertIn('if qualityPolicyDirty, castingPolicyRequest?.expired == true', network)
+
+    def test_hevc_rejected_and_lost_reads_share_the_bounded_retry(self):
+        network = read('NetworkManager.swift')
+        receive = network.split('func receiveSettingsState(', 1)[1].split('let previousAudioEnabled', 1)[0]
+        self.assertIn('retryRemoteRead(', receive)
+        get = network.split('private func requestCurrentSettingsIfNeeded(', 1)[1].split('public func forgetTrustedHost', 1)[0]
+        self.assertIn('retryRemoteRead(', get)
+        self.assertIn('remoteRead.takeRetry(', network)
+        auto = network.split('public func setAutoQualityEnabled(', 1)[1].split('private func sendAdaptivePolicyOnQueue', 1)[0]
+        self.assertIn('restartAVCSettingsIfExhausted(edited: true)', auto)
+
+    def test_interrupted_hevc_read_resumes_at_desktop_publication(self):
+        network = read('NetworkManager.swift')
+        desktop = network.split('private func publishRemoteSecureDesktopOnQueue()', 1)[1].split('let publication', 1)[0]
+        self.assertIn('hevcSettingsReady', desktop)
+        self.assertIn('!remoteRead.ready', desktop)
+        self.assertLess(desktop.index('secure.restrictsFeatures'), desktop.index('remoteRead.retire()'))
+        self.assertLess(desktop.index('settingsSyncPolicy.reset()'), desktop.index('requestCurrentSettingsIfNeeded('))
+        self.assertNotIn('sendDesiredSettingsIfPossible', desktop)
+
+    def test_only_hevc_readback_can_report_a_sub_slider_rate(self):
+        receive = read('NetworkManager.swift').split('func receiveSettingsState(', 1)[1].split('let previousAudioEnabled', 1)[0]
+        self.assertIn('hevcSettingsReady && outcome == .state ? remoteRead.requestID : nil', receive)
+        decode = read('TrustedHostSettings.swift').split('struct TrustedSettingsState:', 1)[1]
+        self.assertIn('300_000', decode)
+        self.assertIn('3_000_000', decode)
+        self.assertIn('100_000_000', decode)
+        self.assertIn('remoteReadID', decode)
+
+    def test_remote_timeout_keeps_a_newer_edit_for_readback(self):
+        network = read('NetworkManager.swift')
+        timeout = network.split('self.remoteManualRequestID == requestID else { return }', 1)[1].split('self.remoteRead.retire()', 1)[0]
+        self.assertNotIn('remoteManualRestorePending = false', timeout)
+        self.assertNotIn('remoteManualOverride = false', timeout)
+        self.assertNotIn('sendDesiredSettingsIfPossible', timeout)
 
     def test_remote_controls_cannot_send_unsupported_options(self):
         view = read('SettingsView.swift')
@@ -122,16 +219,6 @@ class RemoteSettingsChecks(unittest.TestCase):
         self.assertIn('let manualFallback = owner.networkManager.legacyAutomaticBitrateUnavailable', view)
         self.assertIn('.disabled(!owner.supportsAudioAndAuto || manualFallback)', view)
         self.assertIn('let automaticBitrate = owner.draftAdaptiveBitrateEnabled && owner.supportsAudioAndAuto && !manualFallback', view)
-        visibility = view.split('func showsBitrateSlider(autoQuality: Bool, automaticBitrate: Bool) -> Bool {', 1)[1]
-        self.assertEqual(visibility.split('}', 1)[0].strip(), '!autoQuality && !automaticBitrate')
-        lines = view.splitlines()
-        start = next(i for i, line in enumerate(lines) if line.lstrip().startswith('} else if SettingsCopy.showsBitrateSlider('))
-        indent = lines[start][:len(lines[start]) - len(lines[start].lstrip())]
-        end = lines.index(indent + '}', start + 1)
-        block = ' '.join(' '.join(lines[start:end]).split())
-        self.assertTrue(block.startswith('} else if SettingsCopy.showsBitrateSlider(autoQuality: owner.networkManager.autoQualityEnabled, '
-                                         'automaticBitrate: automaticBitrate) {'))
-        self.assertIn('Slider(value: owner.$draftBitrate', block)
         self.assertIn('ClientStreamSettingsPreference.remoteUnsupportedReason', view)
         self.assertIn('if !owner.supportsAudioAndAuto { return }', view)
         self.assertIn('guard owner.supportsAudioAndAuto, !manualFallback else { return }', view)

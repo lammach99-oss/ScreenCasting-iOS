@@ -2235,6 +2235,44 @@ extension RemoteFeatureCodecTests {
         XCTAssertEqual(try XCTUnwrap(RemoteFeaturesMessage.decode(bytes)).features & 0x04000000, 0)
     }
 
+    func testAVCLaneChangeAllowsOnlyCurrentReleasesUntilPresentation() throws {
+        var f = RemoteFeatureNegotiation(requestedFeatures: 0x0b)
+        XCTAssertTrue(f.begin(now: 0, offerAVC: true))
+        let probe = Data(count: 16)
+        let flags = f.recordProbe(probe, clipboard: false, requestRealtimeVideo: true)
+        _ = f.consumeProbeReply(probe)
+        XCTAssertNotNil(f.pong(flags: flags, now: 0, requestRealtimeVideo: true))
+        XCTAssertTrue(f.result(flags: 0, payload: RemoteFeaturesMessage(features: 0x1404000b).encode(), now: 1))
+        let context = RemoteInputContextCommand(state: 1, desktop: 1, token: 7, desktopEpoch: 1,
+                                                left: 0, top: 0, width: 320, height: 192)
+        let bytes = try XCTUnwrap(context.encode())
+        XCTAssertTrue(f.receiveContext(flags: 0, payload: bytes))
+        let revision = f.revision
+        f.parkAVC(laneChange: true)
+        XCTAssertFalse(f.maySend(feature: 1, token: 7, terminal: true))
+        f.noteAVCSubmission(sequence: 1, decoder: 1, restart: true)
+        XCTAssertTrue(f.presentAVC(sequence: 1, decoder: 1))
+        for decoder: UInt64 in [2, 3] {
+            f.parkAVC(laneChange: true)
+            for feature: UInt64 in [1, 2, 8] {
+                XCTAssertFalse(f.maySend(feature: feature, token: 7))
+                XCTAssertTrue(f.maySend(feature: feature, token: 7, terminal: true))
+                XCTAssertFalse(f.maySend(feature: feature, token: 6, terminal: true))
+            }
+            f.noteAVCSubmission(sequence: 2, decoder: decoder, restart: true)
+            XCTAssertFalse(f.presentAVC(sequence: 2, decoder: decoder - 1))
+            XCTAssertFalse(f.inputReady)
+            XCTAssertTrue(f.presentAVC(sequence: 2, decoder: decoder))
+            XCTAssertTrue(f.maySend(feature: 1, token: 7))
+            XCTAssertEqual(f.revision, revision)
+        }
+        f.parkAVC(laneChange: true)
+        f.parkAVC()
+        XCTAssertFalse(f.maySend(feature: 1, token: 7, terminal: true))
+        XCTAssertTrue(f.receiveContext(flags: 0, payload: bytes))
+        XCTAssertFalse(f.maySend(feature: 1, token: 7, terminal: true))
+    }
+
     func testClassicAVCInputRequiresCurrentPresentationAndNewContextRestart() throws {
         var f = RemoteFeatureNegotiation.trackpadSession()
         XCTAssertTrue(f.begin(now: 0, offerAVC: true))

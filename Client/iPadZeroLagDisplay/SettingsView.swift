@@ -33,7 +33,6 @@ import SwiftUI
     @Environment(\.dynamicTypeSize) private var typeSize
 
     /// Client-owned desired values. Host reports are displayed separately.
-    @State private var draftBitrate: Double = 20.0
     @State private var draftAudioEnabled = true
     @State private var draftAdaptiveBitrateEnabled = false
     @State private var draftResolution = DisplayPreference.defaultValue.resolution
@@ -254,15 +253,8 @@ import SwiftUI
         .tint(switchTint)
         .transferReconnectAlert(reconnect, network: networkManager, enabled: !isTransferPresented && diagnosticsURL == nil)
         .trustedHostForgetAlert(networkManager, visible: !isTransferPresented && diagnosticsURL == nil && reconnect.prompt == nil)
-        .onReceive(networkManager.$desiredBitrateMbps) { newMbps in
-            draftBitrate = newMbps
-        }
-        .onReceive(networkManager.$desiredAudioEnabled) { enabled in
-            draftAudioEnabled = enabled
-        }
-        .onReceive(networkManager.$desiredAdaptiveBitrateEnabled) { enabled in
-            draftAdaptiveBitrateEnabled = enabled
-        }
+        .onReceive(networkManager.$desiredAudioEnabled) { draftAudioEnabled = $0 }
+        .onReceive(networkManager.$desiredAdaptiveBitrateEnabled) { draftAdaptiveBitrateEnabled = $0 }
         // @Published emits before the property changes, so sync from the emitted value.
         .onReceive(networkManager.$displayCapabilities) { capabilities in
             synchronizeDisplayDraft(preference: networkManager.displayPreference, capabilities: capabilities)
@@ -285,7 +277,6 @@ import SwiftUI
         }
         .onAppear {
             refreshSavedPCs()
-            draftBitrate = networkManager.desiredBitrateMbps
             draftAudioEnabled = networkManager.desiredAudioEnabled
             draftAdaptiveBitrateEnabled = networkManager.desiredAdaptiveBitrateEnabled
             synchronizeDisplayDraft(preference: networkManager.displayPreference,
@@ -351,12 +342,12 @@ import SwiftUI
             orientationMode: draftOrientationMode))
     }
 
-    private func saveDesiredSettings(bitrateEdited: Bool = false) {
+    private func saveDesiredSettings() {
         networkManager.setDesiredStreamSettings(
-            bitrateMbps: draftBitrate,
+            bitrateMbps: networkManager.desiredBitrateMbps,
             audioEnabled: draftAudioEnabled,
             adaptiveBitrateEnabled: draftAdaptiveBitrateEnabled,
-            bitrateEdited: bitrateEdited)
+            bitrateEdited: false)
     }
 
     private func deleteClientLogs() {
@@ -478,34 +469,9 @@ import SwiftUI
                     }))
                     .tint(owner.switchTint)
                     .disabled(!owner.supportsAudioAndAuto || manualFallback)
-                if owner.networkManager.fixedRemoteBitrate {
-                    Text("H.264 uses a fixed bitrate.").font(.footnote).foregroundStyle(owner.secondary)
-                } else if SettingsCopy.showsBitrateSlider(autoQuality: owner.networkManager.autoQualityEnabled,
-                                                         automaticBitrate: automaticBitrate) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("Bitrate")
-                            Spacer()
-                            Text(String(format: "%.0f Mbps", owner.draftBitrate))
-                                .monospacedDigit()
-                                .foregroundStyle(owner.secondary)
-                        }
-                        .accessibilityHidden(true) // The slider below reads the same label and value.
-                        // Client desired bitrate is authoritative; Host reports the effective value.
-                        Slider(value: owner.$draftBitrate, in: 3...100, step: 1) {
-                            Text("Bitrate")
-                        } minimumValueLabel: {
-                            Text("3").font(.caption).foregroundStyle(owner.secondary).accessibilityHidden(true)
-                        } maximumValueLabel: {
-                            Text("100").font(.caption).foregroundStyle(owner.secondary).accessibilityHidden(true)
-                        } onEditingChanged: { editing in
-                            if !editing { owner.saveDesiredSettings(bitrateEdited: true) }
-                        }
-                        .frame(minHeight: 44)
-                        .accessibilityValue(String(format: "%.0f megabits per second", owner.draftBitrate))
-                    }
+                BitrateControl(network: owner.networkManager, audioEnabled: owner.draftAudioEnabled,
+                               secondary: owner.secondary, showsLimits: true)
                     .id(HealthControlAction.quality)
-                }
                 if owner.phone || owner.networkManager.isRemoteControlSession {
                     if let status = owner.networkManager.remoteAudioStatus {
                         RemoteAudioToggle(network: owner.networkManager)
@@ -742,10 +708,6 @@ import SwiftUI
 // MARK: - Plain wording
 
 enum SettingsCopy {
-    static func showsBitrateSlider(autoQuality: Bool, automaticBitrate: Bool) -> Bool {
-        !autoQuality && !automaticBitrate
-    }
-
     enum Level: Equatable { case good, fair, slow, none }
 
     static func nowShowing(width: UInt32, height: UInt32, refreshHz: UInt32, portrait: Bool) -> String {

@@ -47,8 +47,13 @@ class H1InputContracts(unittest.TestCase):
             self.assertIn("legacySend", block)
 
     def test_terminal_remote_pause_retires_before_revision_rebind(self):
-        block = body(source("NetworkManager.swift"), "func configure(_ value: RemoteSessionInputConfiguration)")
-        self.assertTrue("suspend(reason: 0, preserveMonitorContext: value.monitorSelectionWhilePaused && value.ready)" in block.split("if retired", 1)[0])
+        block = body(source("NetworkManager.swift"), "func configure(_ value: RemoteSessionInputConfiguration, decoderChange: Bool = false)")
+        self.assertTrue("suspend(reason: 0, preserveMonitorContext: decoderChange || (value.monitorSelectionWhilePaused && value.ready))" in block.split("if retired", 1)[0])
+
+    def test_every_decoder_replacement_waits_for_the_old_input_owner(self):
+        block = body(source("NetworkManager.swift"), "private func publishRemoteInputOnQueue(contextChanged: Bool = true)")
+        self.assertIn("let retiring = replacingDecoder ? decoder.currentSessionGeneration : nil", block)
+        self.assertLess(block.index("decoderReady(false, network: self)"), block.index("self.remoteFeatures.retiringDecoder = nil"))
 
     def test_geometry_retires_pencil_before_new_contract(self):
         text = source("PencilTouchView.swift")

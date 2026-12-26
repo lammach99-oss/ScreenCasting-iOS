@@ -278,7 +278,7 @@ final class RemoteUdpHevcReceiver {
         let latency: TimeInterval
     }
 
-    enum Loss: Equatable { case gap, expired, invalidPayload, capacity, needsIrap, leadingRasl }
+    enum Loss: Equatable { case gap, expired, invalidPayload, capacity, needsIrap, leadingRasl, hostCancelled }
     enum Event: Equatable { case completed(AccessUnit), loss(Loss), requestKeyFrame }
 
     private struct Pending {
@@ -300,6 +300,7 @@ final class RemoteUdpHevcReceiver {
     private var retrySpacing: TimeInterval = 0, repairWait: TimeInterval = 0
     private var nack: ((UInt16, UInt32, UInt16) -> Void)?
     private(set) var discardedPictures = 0
+    private(set) var lastDrop: Loss?
     private(set) var repaired = 0
 
     func enableRepair(rttMs: Int, send: @escaping (UInt16, UInt32, UInt16) -> Void) {
@@ -360,16 +361,18 @@ final class RemoteUdpHevcReceiver {
         self.clock = clock
     }
 
-    private var hardCap: TimeInterval { independent || irap ? 1 : 0.150 }
+    private var hardCap: TimeInterval { independent || irap ? 1 : (avc ? 0.150 : 0.300) }
     // Tailnet bursts can deliver a packet behind the next 64; wait 36 ms before
     // counting it lost (matches the Windows marked-lane receiver).
     static let gapWait: TimeInterval = 0.036
 
     func receive(_ plaintext: Data, onFrameStart: ((UInt32) -> Void)? = nil) -> [Event] {
         let now = clock()
-        var events = expire(at: now)
+        let packet = RemoteUdpRtpPacket(plaintext)
+        let arriving = packet?.ssrc == ssrc && packet?.sequence == UInt16(truncatingIfNeeded: next)
+        var events = expire(at: now, arriving: arriving)
         received += 1
-        guard let p = RemoteUdpRtpPacket(plaintext) else {
+        guard let p = packet else {
             invalid += 1
             if requiresCaptureTime { request(at: now, events: &events) }
             return events
@@ -421,10 +424,10 @@ final class RemoteUdpHevcReceiver {
 
     func tick() -> [Event] { expire(at: clock()) }
 
-    private func expire(at now: TimeInterval) -> [Event] {
+    private func expire(at now: TimeInterval, arriving: Bool = false) -> [Event] {
         var events: [Event] = []
         let timeout = min(0.060, max(Self.gapWait, 3 * interval))
-        if nack != nil, active, !discard, pending.isEmpty, holes[next] == nil,
+        if !arriving, nack != nil, active, !discard, pending.isEmpty, holes[next] == nil,
            now - lastProgress >= retrySpacing, now - lastProgress < timeout {
             holes[next] = Hole(observed: lastProgress)
         }
@@ -433,23 +436,23 @@ final class RemoteUdpHevcReceiver {
             return hole.attempts > 0 && now - hole.observed < repairWait && (!active || now - first < hardCap)
         }
         if active, !discard, now - first >= hardCap || (now - lastProgress >= timeout && !repairPending()) {
-            if nack != nil && pending.isEmpty && now - lastProgress >= timeout {
+            if !arriving && nack != nil && pending.isEmpty && now - lastProgress >= timeout {
                 holes.removeValue(forKey: next)
                 lost += 1
                 next += 1
             }
             drop(.expired, at: now, events: &events)
         }
-        while !pending.isEmpty,
+        while !arriving, !pending.isEmpty,
               (nack != nil && active && now - first >= hardCap) || pending.values.contains(where: { now - $0.arrival >= Self.gapWait }),
               let seq = pending.keys.min() {
             // While the missing fragment can still complete this AU, wait for progress.
             if repairPending() { break }
-            if nack == nil, active, !discard, let frame,
+            if nack == nil, active, !discard, avc, let frame,
                !pending.values.contains(where: { Int32(bitPattern: $0.packet.timestamp &- frame) > 0 }) { break }
             skip(to: seq, at: now, events: &events)
         }
-        requestMissing(at: now)
+        if !arriving { requestMissing(at: now) }
         if waiting, lastRequest != nil { request(at: now, events: &events) }
         return events
     }
@@ -462,15 +465,19 @@ final class RemoteUdpHevcReceiver {
         events.append(.requestKeyFrame)
     }
 
-    private func drop(_ reason: Loss, at now: TimeInterval, events: inout [Event]) {
+    private func drop(_ reason: Loss, at now: TimeInterval, events: inout [Event], restarting: Bool = false) {
         // Several missing fragments can invalidate the same access unit.
-        if active && !discard && reason != .needsIrap && reason != .leadingRasl { discardedPictures += 1 }
+        if active && !discard && reason != .needsIrap && reason != .leadingRasl {
+            lastDrop = reason
+            discardedPictures += 1
+        }
         if active && !discard && independent && waiting { requested = false }
         discard = true
         waiting = true
         bytes.removeAll(keepingCapacity: true)
         events.append(.loss(reason))
-        request(at: now, events: &events)
+        if restarting { requested = true }
+        else { request(at: now, events: &events) }
     }
 
     private func skip(to seq: Int64, at now: TimeInterval, events: inout [Event]) {
@@ -490,7 +497,10 @@ final class RemoteUdpHevcReceiver {
         recent[Int(next & 127)] = next
         next += 1
         if !active || frame != p.timestamp {
-            if active && !discard { drop(.invalidPayload, at: now, events: &events) }
+            if active && !discard, let frame {
+                let restart = p.start && p.independent && Int32(bitPattern: p.timestamp &- frame) > 0
+                drop(restart ? .hostCancelled : .invalidPayload, at: now, events: &events, restarting: restart)
+            }
             if let frame, Int32(bitPattern: p.timestamp &- frame) <= 0 {
                 invalid += 1
                 drop(.invalidPayload, at: now, events: &events)
@@ -520,6 +530,9 @@ final class RemoteUdpHevcReceiver {
         }
         first = min(first, entry.arrival)
         if !discard && now - first >= hardCap { drop(.expired, at: now, events: &events) }
+        if !discard && p.end && !p.start && p.payload.isEmpty {
+            drop(.hostCancelled, at: now, events: &events)
+        }
         if !discard {
             count += 1
             let failure: Loss? = count > 8192 ? .capacity : append(p)

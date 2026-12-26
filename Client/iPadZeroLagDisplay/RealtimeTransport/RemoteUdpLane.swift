@@ -795,6 +795,7 @@ final class RemoteUdpLane {
         ConnectionJournal.udpCounters(packets: receiver?.received ?? 0, lost: receiver?.lost ?? 0,
             late: receiver?.late ?? 0, reordered: receiver?.reordered ?? 0, idrRequests: idrRequests) +
             " repaired=\(receiver?.repaired ?? 0) nack_sent=\(nacksSent) dup=\(replays + (receiver?.duplicates ?? 0))" +
+            " last_drop=\(receiver?.lastDrop.map { String(describing: $0) } ?? "none")" +
             " rx_drop=\(transport?.rxDropped ?? 0) rx_peak=\(transport?.rxPeak ?? 0)"
     }
 

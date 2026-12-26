@@ -1,5 +1,8 @@
 import XCTest
 import UIKit
+#if targetEnvironment(simulator)
+import MetalKit
+#endif
 @testable import iPadCasting
 
 final class AdaptiveMediaProtocolTests: XCTestCase {
@@ -449,6 +452,34 @@ final class AdaptiveMediaProtocolTests: XCTestCase {
         baseline.storeLittleEndian(UInt64(0), at: 88)
         baseline.storeLittleEndian(UInt32(0), at: 96)
         return baseline
+    }
+
+    func testSliderClearsLegacyAutoThroughTheNegotiatedPolicyAndWaitsForItsRevision() throws {
+        let both = ClientStreamSettingsPreference.normalized(bitrateMbps: 20, audioEnabled: false, adaptiveBitrateEnabled: true)
+        let edit = try XCTUnwrap(BitrateSliderState.automatic.move(to: 38, audioEnabled: false))
+        XCTAssertTrue(edit.settings.canUseQualityPolicy(replacing: both, disableAutoQuality: edit.disableAutoQuality))
+        XCTAssertFalse(edit.settings.canUseQualityPolicy(replacing: both, disableAutoQuality: false))
+        let audio = ClientStreamSettingsPreference.normalized(bitrateMbps: 38, audioEnabled: true)
+        XCTAssertFalse(audio.canUseQualityPolicy(replacing: both, disableAutoQuality: true))
+
+        var session = try castingSession()
+        let state = try effective()
+        XCTAssertTrue(session.receiveState(state))
+        let first = try XCTUnwrap(session.makePolicy(auto: false, manualBps: 38_000_000, game: false))
+        XCTAssertEqual(first.u32(36), state.policy)
+        XCTAssertNil(session.makePolicy(auto: false, manualBps: 47_000_000, game: false))
+        XCTAssertNil(session.makePolicy(auto: true, manualBps: 47_000_000, game: false))
+        var reply = state.packet.encoded
+        reply.storeLittleEndian(first.u32(32), at: 32)
+        reply.storeLittleEndian(state.policy + 1, at: 36)
+        reply.storeLittleEndian(state.revision + 1, at: 40)
+        reply[45] = 0
+        reply.storeLittleEndian(first.u32(44), at: 84)
+        XCTAssertTrue(session.receiveState(try XCTUnwrap(AdaptiveMediaProtocol.decode(type: 96, data: reply)?.effective)))
+        let last = try XCTUnwrap(session.makePolicy(auto: true, manualBps: 47_000_000, game: false))
+        XCTAssertEqual(last.u32(36), state.policy + 1)
+        XCTAssertEqual(last.encoded[40], 2)
+        XCTAssertEqual(last.u32(44), 47_000_000)
     }
 
     func testManualRestoreIsOnePolicyAndDoesNotOverwriteSavedTarget() throws {
@@ -993,6 +1024,8 @@ final class AdaptiveMediaProtocolTests: XCTestCase {
         func frames(_ type: UInt8) -> [Data] {
             network.networkQueueForTesting.sync { writes.filter { $0[5] == type } }
         }
+        var timers = [DispatchWorkItem]()
+        network.scheduleConnectionWorkForTesting = { _, work in timers.append(work) }
         var owners: Set<UInt64> = []
         let replies: [(UInt16, Double)] = [(0, 0), (0x0040, 0), (0x0200, 2), (0x0200, 0), (0x0200, 0)]
         for (flags, elapsed) in replies {
@@ -1053,6 +1086,37 @@ final class AdaptiveMediaProtocolTests: XCTestCase {
             XCTAssertEqual(policy.loadLittleEndian(UInt32.self, at: 64), 300_000)
             XCTAssertEqual(frames(95).count, 1)
             XCTAssertTrue(frames(WireMessageType.settingsUpdate.rawValue).isEmpty)
+            if owners.count == 2 {
+                var accepted = try manualBaselineState(owner: owner)
+                accepted.storeLittleEndian(policy.loadLittleEndian(UInt32.self, at: 48), at: 32)
+                accepted.storeLittleEndian(UInt32(2), at: 36)
+                accepted.storeLittleEndian(UInt32(2), at: 40)
+                accepted[45] = 2
+                receive(.qualityState, accepted)
+                PhoneRailQualityChoice.setManual(12, on: network)
+                await drain()
+                let getType = WireMessageType.settingsGet.rawValue
+                for attempt in 0..<4 {
+                    let work = try XCTUnwrap(network.networkQueueForTesting.sync { timers.last })
+                    network.networkQueueForTesting.sync { work.perform() }
+                    await drain()
+                    XCTAssertEqual(frames(getType).count, attempt + 2)
+                    var rejection = Data(try XCTUnwrap(frames(getType).last).dropFirst(16))
+                    rejection[2] = TrustedSettingsRejectReason.runtimeApplyFailed.rawValue
+                    receive(.settingsRejected, rejection)
+                }
+                network.setAutoQualityEnabled(true)
+                await drain()
+                XCTAssertEqual(frames(getType).count, 6)
+                XCTAssertEqual(frames(95).count, 1)
+                let restarted = try XCTUnwrap(frames(getType).last)
+                settings.storeLittleEndian(restarted.loadLittleEndian(UInt32.self, at: 20), at: 4)
+                receive(.settingsState, settings)
+                await drain()
+                XCTAssertEqual(frames(95).map { $0[56] }, [2, 2])
+                XCTAssertEqual(frames(95).last?.loadLittleEndian(UInt32.self, at: 52), 2)
+                XCTAssertEqual(frames(WireMessageType.settingsUpdate.rawValue).count, 1)
+            }
             network.simulateWifiControlReceiveErrorForTesting(generation: peer.generation, connection: peer.connection)
             XCTAssertNil(network.wifiSessionSnapshotForTesting().committedGeneration)
             XCTAssertEqual(network.reconnectAttemptForTesting, 3, "Baseline followed by retirement keeps the retry delay")
@@ -1224,6 +1288,218 @@ final class AdaptiveMediaProtocolTests: XCTestCase {
         XCTAssertEqual(Array(frames(99).suffix(2)).map { $0[60] }, [0, 2])
         XCTAssertEqual(decoded, [21, 31])
         XCTAssertEqual(geometries.last?.identity.media, 4)
+
+        // The slider must preempt Auto with the chosen value, never the old fallback.
+        let update = WireMessageType.settingsUpdate.rawValue
+        let count = frames(update).count
+        XCTAssertTrue(network.autoQualityEnabled)
+        PhoneRailQualityChoice.setManual(33, on: network)
+        PhoneRailQualityChoice.setManual(47, on: network)
+        await drain()
+        XCTAssertFalse(network.autoQualityEnabled)
+        XCTAssertFalse(ClientStreamSettingsStore.loadAutoQuality(hostID: host, remote: true, defaults: defaults))
+        XCTAssertEqual(frames(95).count, 2)
+        XCTAssertEqual(frames(update).dropFirst(count).map { $0.loadLittleEndian(UInt32.self, at: 32) }, [33_000_000])
+        var first = Data(try XCTUnwrap(frames(update).last).dropFirst(16))
+        first.storeLittleEndian(UInt64(2), at: 8)
+        receive(.settingsApplied, first)
+        await drain()
+        let edits = frames(update).dropFirst(count)
+        XCTAssertEqual(edits.map { $0.loadLittleEndian(UInt32.self, at: 32) }, [33_000_000, 47_000_000])
+        XCTAssertEqual(edits.last?.loadLittleEndian(UInt64.self, at: 24), 2)
+        XCTAssertEqual(network.desiredBitrateMbps, 47)
+    }
+
+    @MainActor func testDisconnectedSliderSavesManualWithoutChangingPairedTargets() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let host = Data(repeating: 1, count: 16)
+        ClientStreamSettingsStore.save(.normalized(bitrateMbps: 23, audioEnabled: false, adaptiveBitrateEnabled: true),
+                                       hostID: host, defaults: defaults)
+        ClientStreamSettingsStore.saveAutoQuality(true, hostID: host, defaults: defaults)
+        let network = NetworkManager(userDefaults: defaults)
+        defer { network.stopForTesting() }
+        network.controlSendForAudioTesting = { _, _ in XCTFail("Disconnected edit must stay local") }
+        PhoneRailQualityChoice.setManual(45, on: network)
+        network.networkQueueForTesting.sync {}
+        XCTAssertEqual(ClientStreamSettingsStore.load(defaults: defaults), .normalized(bitrateMbps: 45, audioEnabled: false))
+        XCTAssertEqual(ClientStreamSettingsStore.load(hostID: host, defaults: defaults).bitrateMbps, 23)
+        XCTAssertTrue(ClientStreamSettingsStore.loadAutoQuality(hostID: host, defaults: defaults))
+    }
+
+    @MainActor func testSliderEditDuringRemoteWriteSurvivesTimeoutWithoutRepeatingAnUnconfirmedWrite() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let network = NetworkManager(userDefaults: defaults)
+        defer { network.stopForTesting() }
+        let peer = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        let host = Data(repeating: 1, count: 16)
+        ClientStreamSettingsStore.save(.normalized(bitrateMbps: 20, audioEnabled: false), hostID: host,
+                                       remote: true, defaults: defaults)
+        network.setAdaptiveHostForTesting(host)
+        var writes = [Data]()
+        var timeouts = [(TimeInterval, DispatchWorkItem)]()
+        network.controlSendForAudioTesting = { data, done in writes.append(data); done(nil) }
+        network.realtimeAudioPlaybackForTesting = { enabled in XCTAssertFalse(enabled) }
+        network.scheduleConnectionWorkForTesting = { delay, work in timeouts.append((delay, work)) }
+        network.beginTransferWriterForTesting()
+        network.requestCurrentSettingsForTesting(generation: peer.generation)
+        func packets(_ type: WireMessageType) -> [Data] {
+            network.networkQueueForTesting.sync { writes.filter { $0[5] == type.rawValue } }
+        }
+        func fire(_ delay: TimeInterval) async throws {
+            let timer = try XCTUnwrap(network.networkQueueForTesting.sync { timeouts.last })
+            XCTAssertEqual(timer.0, delay)
+            network.networkQueueForTesting.sync { timer.1.perform() }
+            await drainCastingQuality(network)
+        }
+        func readback(_ rate: UInt32, generation: UInt64, rejected: Bool = false) throws {
+            var state = Data(try XCTUnwrap(packets(.settingsGet).last).dropFirst(16))
+            state.storeLittleEndian(rate, at: 16)
+            state.storeLittleEndian(generation, at: 8)
+            if rejected { state[2] = TrustedSettingsRejectReason.runtimeApplyFailed.rawValue }
+            network.receiveRemoteQualityFrameForTesting(remoteWireFrame(rejected ? .settingsRejected : .settingsState, state),
+                generation: peer.generation, connection: peer.connection)
+        }
+        await drainCastingQuality(network)
+        try readback(20_000_000, generation: 1)
+        PhoneRailQualityChoice.setManual(33, on: network)
+        PhoneRailQualityChoice.setManual(47, on: network)
+        await drainCastingQuality(network)
+        XCTAssertEqual(packets(.settingsUpdate).count, 1)
+        try await fire(5)
+        XCTAssertEqual(packets(.settingsGet).count, 2)
+        try readback(33_000_000, generation: 2, rejected: true)
+        try await fire(1)
+        XCTAssertEqual(packets(.settingsGet).count, 3)
+        XCTAssertEqual(packets(.settingsUpdate).count, 1)
+        try readback(1_500_000, generation: 2)
+        await drainCastingQuality(network)
+        XCTAssertEqual(network.effectiveBitrateMbps, 1.5)
+        XCTAssertEqual(network.desiredBitrateMbps, 47)
+        XCTAssertEqual(packets(.settingsUpdate).last?.loadLittleEndian(UInt64.self, at: 24), 2)
+        try await fire(5) // The second manual write and all four reads lose their replies.
+        for delay in [1.0, 2.0, 4.0] {
+            try await fire(5)
+            try await fire(delay)
+        }
+        try await fire(5)
+        XCTAssertEqual(packets(.settingsGet).count, 7)
+        XCTAssertEqual(packets(.settingsUpdate).count, 2)
+        PhoneRailQualityChoice.setManual(49, on: network)
+        await drainCastingQuality(network)
+        XCTAssertEqual(packets(.settingsGet).count, 8)
+        try readback(47_000_000, generation: 3)
+        await drainCastingQuality(network)
+        let updates = packets(.settingsUpdate)
+        XCTAssertEqual(updates.map { $0.loadLittleEndian(UInt32.self, at: 32) }, [33_000_000, 47_000_000, 49_000_000])
+        var applied = Data(try XCTUnwrap(updates.last).dropFirst(16))
+        XCTAssertEqual(applied.loadLittleEndian(UInt64.self, at: 8), 3)
+        applied.storeLittleEndian(UInt64(4), at: 8)
+        network.receiveRemoteQualityFrameForTesting(remoteWireFrame(.settingsApplied, applied),
+            generation: peer.generation, connection: peer.connection)
+        await drainCastingQuality(network)
+        XCTAssertEqual(network.effectiveBitrateMbps, 49)
+        XCTAssertEqual(packets(.settingsUpdate).count, 3)
+        PhoneRailQualityChoice.setManual(53, on: network)
+        await drainCastingQuality(network)
+        try await fire(5)
+        try readback(49_000_000, generation: 4)
+        await drainCastingQuality(network)
+        XCTAssertEqual(packets(.settingsUpdate).count, 4, "A differing readback must not replay an unconfirmed edit")
+    }
+
+    @MainActor func testHEVCReadRetryWaitsForStandardDesktopPresentation() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: RemoteSecureDesktopState.preferenceKey)
+        let network = NetworkManager(userDefaults: defaults)
+        defer { network.stopForTesting() }
+        let peer = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        var writes = [Data]()
+        var retry: DispatchWorkItem?
+        network.controlSendForAudioTesting = { data, done in writes.append(data); done(nil) }
+        network.scheduleConnectionWorkForTesting = { delay, work in if delay == 1 { retry = work } }
+        network.captureTargetDecodeForTesting = { _, _, _ in }
+        network.beginTransferWriterForTesting()
+        network.beginRemoteMonitorForTesting(acceptedFeatures: 0x403, requestSecureDesktop: true)
+        network.requestCurrentSettingsForTesting(generation: peer.generation)
+        func reads() -> [Data] {
+            network.networkQueueForTesting.sync { writes.filter { $0[5] == WireMessageType.settingsGet.rawValue } }
+        }
+        func desktop(_ state: RemoteSecureDesktopProtocol.Message) throws {
+            network.receiveCaptureTargetWireForTesting(type: .remoteSecureDesktopState,
+                payload: try XCTUnwrap(RemoteSecureDesktopProtocol.encode(state)),
+                generation: peer.generation, connection: peer.connection)
+        }
+        await drainCastingQuality(network)
+        var rejected = Data(try XCTUnwrap(reads().first).dropFirst(WireProtocol.headerSize))
+        rejected[2] = TrustedSettingsRejectReason.runtimeApplyFailed.rawValue
+        network.receiveRemoteQualityFrameForTesting(remoteWireFrame(.settingsRejected, rejected),
+            generation: peer.generation, connection: peer.connection)
+        let timer = try XCTUnwrap(network.networkQueueForTesting.sync { retry })
+        try desktop(.state(desktop: .winlogon, phase: .hidden, backend: .none, permissions: .none,
+                           reason: .noControl, captureRevision: 6, sourceEpoch: 10, firstVideoSequence: 0))
+        network.networkQueueForTesting.sync { timer.perform() }
+        try desktop(.state(desktop: .standard, phase: .firstFrame, backend: .dxgi, permissions: .video,
+                           reason: .none, captureRevision: 7, sourceEpoch: 11, firstVideoSequence: 22))
+        network.receiveCaptureTargetWireForTesting(type: .video, payload: Data([0, 0, 1, 38, 1, 0x80]),
+            flags: WireProtocol.videoFlagIDR, sequence: 22, generation: peer.generation, connection: peer.connection)
+        await drainCastingQuality(network)
+        XCTAssertTrue(network.remoteSecureDesktopCovered)
+        XCTAssertEqual(reads().count, 1)
+        let view = MTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
+        guard let renderer = Renderer(metalView: view) else { throw XCTSkip("Metal unavailable") }
+        renderer.bindSecurePresentation(to: network, view: view, focus: nil)
+        renderer.secureSurfaceEligible = { true }
+        defer { withExtendedLifetime(renderer) {} }
+        network.recordCapturePresentation(sequence: 22, generation: network.decoder.currentSessionGeneration,
+                                          surface: renderer.surfaceLifetime)
+        await drainCastingQuality(network)
+        XCTAssertFalse(network.remoteSecureDesktopCovered)
+        XCTAssertEqual(reads().count, 2)
+        XCTAssertNotEqual(reads().first, reads().last)
+        XCTAssertFalse(writes.contains { $0[5] == WireMessageType.settingsUpdate.rawValue })
+    }
+
+    @MainActor func testBitrateReleaseAfterReconnectCannotWriteToNewPeer() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let network = NetworkManager(userDefaults: defaults)
+        defer { network.stopForTesting() }
+        let first = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS)
+        network.setAdaptiveHostForTesting(Data(repeating: 1, count: 16))
+        var drag = BitrateDrag()
+        drag.begin(generation: first.generation)
+        drag.update(49)
+        network.stopForTesting()
+        let next = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS)
+        XCTAssertNotEqual(first.generation, next.generation)
+        let other = Data(repeating: 2, count: 16)
+        network.setAdaptiveHostForTesting(other)
+        var writes = [Data]()
+        network.controlSendForAudioTesting = { data, done in writes.append(data); done(nil) }
+        network.beginTransferWriterForTesting()
+        let saved = ClientStreamSettingsStore.load(hostID: other, defaults: defaults)
+        PhoneRailQualityChoice.release(&drag, on: network) { _ in XCTFail("Stale release reached the writer") }
+        // Also exercise a reconnect between the UI check and the writer queue.
+        PhoneRailQualityChoice.setManual(49, on: network, generation: first.generation)
+        await drainCastingQuality(network)
+        XCTAssertEqual(ClientStreamSettingsStore.load(hostID: other, defaults: defaults), saved)
+        XCTAssertFalse(writes.contains { $0[5] == 95 || $0[5] == WireMessageType.settingsUpdate.rawValue })
+        drag.begin(generation: next.generation)
+        drag.update(44)
+        PhoneRailQualityChoice.release(&drag, on: network) { drag.complete($0) }
+        XCTAssertEqual(drag.value, 44)
+        await drainCastingQuality(network)
+        XCTAssertNil(drag.value)
+        XCTAssertEqual(network.desiredBitrateMbps, 44)
+        XCTAssertEqual(writes.filter { $0[5] == WireMessageType.settingsUpdate.rawValue }
+            .map { $0.loadLittleEndian(UInt32.self, at: 32) }, [44_000_000])
     }
 
     func testCastingAndRemoteFeedbackProduceTenDistinct250msWindows() throws {
@@ -1766,6 +2042,10 @@ final class AdaptiveMediaProtocolTests: XCTestCase {
             network.adaptiveMediaClockForTesting = { now }
             network.controlSendForAudioTesting = { data, done in writes.append(data); done(nil) }
             let peer = network.simulateCommittedWifiSessionForTesting(mode: mode)
+            var deadlines = [DispatchWorkItem]()
+            network.scheduleConnectionWorkForTesting = { delay, work in
+                if delay == 10 { deadlines.append(work) }
+            }
             let latePairing = priorOwner == nil
             if !latePairing { network.setAdaptiveHostForTesting(pairedHost, usb: usb) }
             network.beginTransferWriterForTesting()
@@ -1858,6 +2138,123 @@ final class AdaptiveMediaProtocolTests: XCTestCase {
                 XCTAssertEqual(network.desiredBitrateMbps, pairedHost == hostID ? 12 : 27)
                 XCTAssertTrue(network.adaptiveQualityAvailable)
                 XCTAssertEqual(network.autoQualityEnabled, pairedHost == hostID)
+                if pairedHost == hostID && !usb {
+                    // The PC accepts only policies built on its last committed revision.
+                    var host = baseline
+                    func policies() -> [Data] { writes.filter { $0[5] == 95 } }
+                    func answer(_ index: Int, rejection: UInt8 = 0, lost: Bool = false) async throws {
+                        let packet = try XCTUnwrap(policies().dropFirst(index).first)
+                        let revision = host.loadLittleEndian(UInt32.self, at: 36)
+                        let expected = packet.loadLittleEndian(UInt32.self, at: 52)
+                        let reason: UInt8 = expected == revision ? rejection : 8
+                        if rejection == 8 { XCTAssertLessThan(expected, revision) }
+                        else { XCTAssertEqual(expected, revision) }
+                        var reply = host
+                        reply.storeLittleEndian(packet.loadLittleEndian(UInt32.self, at: 48), at: 32)
+                        reply[44] = reason == 0 ? 0 : 1
+                        reply[47] = reason
+                        if reason == 0 {
+                            reply.storeLittleEndian(revision + 1, at: 36)
+                            reply.storeLittleEndian(host.loadLittleEndian(UInt32.self, at: 40) + 1, at: 40)
+                            reply[45] = packet[56]
+                            if packet[56] == 0 { reply.storeLittleEndian(packet.loadLittleEndian(UInt32.self, at: 60), at: 84) }
+                            host = reply
+                        }
+                        if !lost { receive(.qualityState, reply) }
+                        await drain()
+                    }
+                    try await answer(0)
+                    let start = writes.count
+                    PhoneRailQualityChoice.setManual(38, on: network)
+                    PhoneRailQualityChoice.setManual(47, on: network)
+                    await drain()
+                    XCTAssertFalse(network.autoQualityEnabled)
+                    XCTAssertFalse(network.desiredAdaptiveBitrateEnabled)
+                    XCTAssertFalse(ClientStreamSettingsStore.loadAutoQuality(hostID: hostID, defaults: defaults))
+                    XCTAssertEqual(ClientStreamSettingsStore.load(hostID: hostID, defaults: defaults),
+                                   .normalized(bitrateMbps: 47, audioEnabled: false))
+                    XCTAssertEqual(ClientStreamSettingsStore.load(hostID: otherHostID, defaults: defaults).bitrateMbps, 27)
+                    XCTAssertFalse(writes.dropFirst(start).contains { $0[5] == WireMessageType.settingsUpdate.rawValue })
+                    XCTAssertEqual(policies().map { $0.loadLittleEndian(UInt32.self, at: 60) }, [12_000_000, 38_000_000])
+                    try await answer(1)
+                    try await answer(2)
+                    XCTAssertEqual(host[45], 0)
+                    XCTAssertEqual(host.loadLittleEndian(UInt32.self, at: 84), 47_000_000)
+
+                    PhoneRailQualityChoice.setManual(50, on: network)
+                    PhoneRailQualityChoice.setManual(51, on: network)
+                    network.setAutoQualityEnabled(true)
+                    await drain()
+                    XCTAssertEqual(policies().count, 4)
+                    try await answer(3)
+                    try await answer(4)
+                    XCTAssertEqual(host[45], 2)
+                    XCTAssertEqual(policies().last?.loadLittleEndian(UInt32.self, at: 60), 51_000_000)
+                    XCTAssertTrue(network.autoQualityEnabled)
+                    XCTAssertEqual(ClientStreamSettingsStore.load(hostID: hostID, defaults: defaults).bitrateMbps, 51)
+
+                    PhoneRailQualityChoice.setManual(52, on: network)
+                    await drain()
+                    try await answer(5, rejection: 7)
+                    XCTAssertEqual(policies().count, 6, "No automatic retry on hard rejection")
+                    PhoneRailQualityChoice.setManual(52, on: network)
+                    await drain()
+                    try await answer(6, lost: true)
+                    PhoneRailQualityChoice.setManual(55, on: network)
+                    await drain()
+                    XCTAssertEqual(policies().count, 7)
+                    let timeout = try XCTUnwrap(network.networkQueueForTesting.sync { deadlines.last })
+                    network.networkQueueForTesting.sync { timeout.perform() }
+                    await drain()
+                    // The delayed reply arrives after the new write but before its stale rejection.
+                    receive(.qualityState, host)
+                    try await answer(7, rejection: 8)
+                    try await answer(8)
+                    XCTAssertEqual(host.loadLittleEndian(UInt32.self, at: 84), 55_000_000)
+                    XCTAssertEqual(policies().count, 9)
+
+                    func changeSource() async {
+                        let source = host.loadLittleEndian(UInt64.self, at: 16) + 1
+                        let policy = host.loadLittleEndian(UInt32.self, at: 36) + 1
+                        host.storeLittleEndian(source, at: 16)
+                        host.storeLittleEndian(UInt32(0), at: 32)
+                        host.storeLittleEndian(policy, at: 36)
+                        host.storeLittleEndian(UInt32(1), at: 40)
+                        receive(.qualityState, host)
+                        receive(.qualityState, host)
+                        await drain()
+                    }
+                    await changeSource()
+                    XCTAssertEqual(policies().count, 9, "A confirmed manual choice stays confirmed")
+                    PhoneRailQualityChoice.setManual(41, on: network)
+                    PhoneRailQualityChoice.setManual(47, on: network)
+                    await drain()
+                    XCTAssertEqual(policies().count, 10)
+                    await changeSource()
+                    XCTAssertEqual(policies().count, 11, "Send the queued edit once on the new source")
+                    let queued = try XCTUnwrap(policies().last)
+                    XCTAssertEqual(queued.loadLittleEndian(UInt64.self, at: 32), host.loadLittleEndian(UInt64.self, at: 16))
+                    XCTAssertEqual(queued.loadLittleEndian(UInt32.self, at: 60), 47_000_000)
+                    // Change source again while that sole manual request is in flight.
+                    await changeSource()
+                    XCTAssertEqual(policies().count, 12)
+                    try await answer(11)
+                    XCTAssertEqual(host.loadLittleEndian(UInt32.self, at: 84), 47_000_000)
+                    PhoneRailQualityChoice.setManual(47, on: network)
+                    await drain()
+                    await changeSource()
+                    XCTAssertEqual(policies().count, 12, "Reselecting the confirmed value must not arm a replay")
+                    PhoneRailQualityChoice.setManual(53, on: network)
+                    await drain()
+                    let deadline = try XCTUnwrap(network.networkQueueForTesting.sync { deadlines.last })
+                    network.networkQueueForTesting.sync { deadline.perform() }
+                    await drain()
+                    XCTAssertEqual(policies().count, 13, "Expiry alone must not repeat a write")
+                    await changeSource()
+                    XCTAssertEqual(policies().count, 14)
+                    try await answer(13)
+                    XCTAssertEqual(host.loadLittleEndian(UInt32.self, at: 84), 53_000_000)
+                }
                 if pairedHost == otherHostID {
                     let beforeFallback = writes.count
                     XCTAssertTrue(network.networkQueueForTesting.sync {

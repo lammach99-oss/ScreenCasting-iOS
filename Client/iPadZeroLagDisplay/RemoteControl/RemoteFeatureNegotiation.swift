@@ -404,6 +404,7 @@ struct RemoteFeatureNegotiation {
     mutating func invalidateInput() {
         revision &+= 1
         context = nil
+        retiringDecoder = nil
         freshKeyframe = false
         parkAVC()
     }
@@ -411,8 +412,14 @@ struct RemoteFeatureNegotiation {
         if !staged && !selectedAVC && context?.state == 1 { freshKeyframe = true }
     }
 
-    mutating func parkAVC() {
+    private(set) var replacingAVCDecoder = false
+    // Presentation can overtake the old input owner's main-thread retirement.
+    var retiringDecoder: UInt64?
+
+    mutating func parkAVC(laneChange: Bool = false) {
         guard selectedAVC else { return }
+        replacingAVCDecoder = laneChange && selectedAVCUDP && context?.desktop == 1 &&
+            (inputReady || replacingAVCDecoder)
         avcDecoder = nil
         avcSubmissions.removeAll(keepingCapacity: true)
         freshKeyframe = false
@@ -434,6 +441,7 @@ struct RemoteFeatureNegotiation {
         guard selectedAVC, decoder == avcDecoder, avcSubmissions.contains(sequence) else { return false }
         avcDecoder = nil
         avcSubmissions.removeAll(keepingCapacity: true)
+        replacingAVCDecoder = false
         freshKeyframe = context?.state == 1
         return true
     }
@@ -442,8 +450,9 @@ struct RemoteFeatureNegotiation {
         freshKeyframe = true
     }
     var inputReady: Bool { context?.state == 1 && freshKeyframe }
-    func maySend(feature: UInt64, token: UInt64) -> Bool {
-        accepted & feature == feature && context?.state == 1 && context?.token == token && token != 0 && freshKeyframe
+    func maySend(feature: UInt64, token: UInt64, terminal: Bool = false) -> Bool {
+        accepted & feature == feature && context?.state == 1 && context?.token == token && token != 0 &&
+            ((freshKeyframe && (retiringDecoder == nil || terminal)) || (terminal && replacingAVCDecoder))
     }
 }
 

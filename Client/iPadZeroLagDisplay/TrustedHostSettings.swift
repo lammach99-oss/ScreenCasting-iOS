@@ -500,6 +500,74 @@ enum WifiReconnectTargetStore {
     }
 }
 
+struct BitrateDrag {
+    private var generation: UInt64?
+    private(set) var value: Double?
+    private(set) var releaseID: UUID?
+
+    mutating func begin(generation: UInt64) {
+        self.generation = generation
+        releaseID = nil
+        value = nil
+    }
+
+    mutating func update(_ mbps: Double) {
+        if generation != nil && releaseID == nil { value = mbps }
+    }
+
+    mutating func step(by delta: Double, published: Double, generation: UInt64) -> Bool {
+        let start = self.generation == generation ? (value ?? published) : published
+        let next = start + delta
+        guard (3...100).contains(next) else { return false }
+        begin(generation: generation)
+        update(next)
+        return true
+    }
+
+    mutating func cancel() { self = Self() }
+
+    mutating func finish(generation: UInt64) -> Double? {
+        guard self.generation == generation else { cancel(); return nil }
+        guard releaseID == nil else { return nil }
+        guard let value else { cancel(); return nil }
+        releaseID = UUID()
+        return value
+    }
+
+    mutating func complete(_ id: UUID) {
+        if releaseID == id { cancel() }
+    }
+}
+
+enum BitrateSliderState: Equatable {
+    case manual, automatic, needsUpdate
+
+    static func requiresUpdate(remote: Bool, h264: Bool, supportsChange: Bool) -> Bool {
+        remote && h264 && !supportsChange
+    }
+
+    init(fixedRemoteBitrate: Bool, autoQuality: Bool, automaticBitrate: Bool) {
+        if fixedRemoteBitrate { self = .needsUpdate }
+        else { self = autoQuality || automaticBitrate ? .automatic : .manual }
+    }
+
+    var enabled: Bool { self != .needsUpdate }
+
+    var note: String? {
+        switch self {
+        case .manual: nil
+        case .automatic: "Moving the slider sets a fixed bitrate."
+        case .needsUpdate: "This PC needs an update to change the H.264 bitrate."
+        }
+    }
+
+    func move(to mbps: Double, audioEnabled: Bool) -> (settings: ClientStreamSettingsPreference, disableAutoQuality: Bool)? {
+        guard enabled else { return nil }
+        // Resolve even a pending Auto toggle on the writer queue.
+        return (.normalized(bitrateMbps: mbps, audioEnabled: audioEnabled, adaptiveBitrateEnabled: false), true)
+    }
+}
+
 struct ClientStreamSettingsPreference: Equatable {
     static let minimumBitrateMbps: Double = 3
     static let maximumBitrateMbps: Double = 100
@@ -517,6 +585,13 @@ struct ClientStreamSettingsPreference: Equatable {
         ClientStreamSettingsPreference(bitrateMbps: bitrateMbps,
             audioEnabled: remote ? false : audioEnabled,
             adaptiveBitrateEnabled: !remote && !manualFallback && adaptiveBitrateEnabled)
+    }
+
+    // A fixed slider choice already overrides legacy Auto. Sending a separate
+    // settings update would advance the PC's policy revision without reporting it.
+    func canUseQualityPolicy(replacing previous: Self, disableAutoQuality: Bool) -> Bool {
+        audioEnabled == previous.audioEnabled &&
+            (disableAutoQuality || adaptiveBitrateEnabled == previous.adaptiveBitrateEnabled)
     }
 
     /// A whole-Mbps control must not rewrite a host's fractional readback just
@@ -942,7 +1017,7 @@ struct TrustedSettingsState: Equatable {
             audioEnabled: audioEnabled, adaptiveBitrateEnabled: adaptiveBitrateEnabled)
     }
 
-    static func decode(_ payload: Data) -> TrustedSettingsState? {
+    static func decode(_ payload: Data, remoteReadID: UInt32? = nil) -> TrustedSettingsState? {
         guard payload.count == 24, payload[0] == 1, payload[1] <= 1,
               let rejectionReason = TrustedSettingsRejectReason(rawValue: payload[2]),
               payload[3] <= 1,
@@ -954,7 +1029,13 @@ struct TrustedSettingsState: Equatable {
         let bitrateBps = payload.withUnsafeBytes {
             $0.loadUnaligned(fromByteOffset: 16, as: UInt32.self).littleEndian
         }
-        guard bitrateBps >= 3_000_000, bitrateBps <= 100_000_000 else { return nil }
+        guard bitrateBps <= 100_000_000 else { return nil }
+        if bitrateBps < 3_000_000 {
+            // Remote Auto may report its live rate below the manual control's floor.
+            guard bitrateBps >= 300_000, let remoteReadID,
+                  payload.loadLittleEndian(UInt32.self, at: 4) == remoteReadID,
+                  payload[1] == 0, payload[3] == 0, rejectionReason == .none else { return nil }
+        }
         return TrustedSettingsState(
             generation: generation,
             bitrateBps: bitrateBps,
