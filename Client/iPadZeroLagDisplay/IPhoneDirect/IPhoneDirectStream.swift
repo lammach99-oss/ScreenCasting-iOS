@@ -5,7 +5,8 @@ extension IPhoneDirectSession.Phase {
     var announcement: String? {
         switch self {
         case .idle: return nil
-        case .connecting: return "Connecting to iPhone…"
+        case .connecting, .betweenAttempts: return "Connecting to iPhone…"
+        case .preparing: return "Preparing iPhone…"
         case .startingVideo, .streaming: return "Starting video…"
         case .closing: return "Disconnecting…"
         }
@@ -19,17 +20,22 @@ extension IPhoneDirectSession.Phase {
         GeometryReader { proxy in
             ScrollView {
                 VStack(spacing: 16) {
-                    ProgressView()
+                    ProgressView().accessibilityHidden(true)
                     Text(session.phase.announcement ?? "")
                         .font(.headline)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
+                    if session.phase == .preparing {
+                        Text("Apple signs the developer image, then it’s loaded on your iPhone. This can take a minute.")
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     Button { session.disconnect() } label: {
                         Text("Cancel").frame(minWidth: 44, minHeight: 44)
                     }
                     .buttonStyle(.bordered)
                     .buttonBorderShape(.capsule)
-                    .disabled(session.phase == .closing)
+                    .disabled(!session.phase.canCancel)
                 }
                 .padding(24)
                 .frame(maxWidth: .infinity, minHeight: proxy.size.height)
@@ -104,7 +110,7 @@ extension IPhoneDirectSession.Phase {
                 Color.black.transition(.identity)
             } else if !session.hasPicture {
                 VStack(spacing: 8) {
-                    ProgressView()
+                    ProgressView().accessibilityHidden(true)
                     Text("Starting video…").multilineTextAlignment(.center)
                 }
                 .padding()

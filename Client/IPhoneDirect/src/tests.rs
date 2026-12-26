@@ -2,6 +2,8 @@ use super::*;
 use std::sync::mpsc::{self, Sender, Receiver};
 use std::time::Instant;
 
+mod mounting;
+
 type Event = (thread::ThreadId, i32, i32);
 
 extern "C" fn state(context: *mut c_void, state: i32, error: i32) {
@@ -13,7 +15,7 @@ extern "C" fn frame(context: *mut c_void, _: *const u8, _: usize, key: i32, _: u
     state(context, -1, key);
 }
 
-fn callbacks(tx: &Sender<Event>) -> IPDCallbacks {
+pub(super) fn callbacks(tx: &Sender<Event>) -> IPDCallbacks {
     IPDCallbacks {
         context: std::ptr::from_ref(tx).cast_mut().cast(),
         on_state: Some(state),
@@ -23,6 +25,18 @@ fn callbacks(tx: &Sender<Event>) -> IPDCallbacks {
 
 fn next(rx: &Receiver<Event>) -> Event {
     rx.recv_timeout(Duration::from_secs(2)).unwrap()
+}
+
+#[test]
+fn stats_layout_preserves_prefix_and_matches_header() {
+    use std::mem::{offset_of, size_of};
+    assert_eq!(offset_of!(IPDStats, first_keyframe_ms), 24);
+    assert_eq!(offset_of!(IPDStats, keyframe_requests), 28);
+    assert_eq!(offset_of!(IPDStats, longest_wait_ms), 32);
+    assert_eq!(offset_of!(IPDStats, late_ms), 36);
+    assert_eq!(offset_of!(IPDStats, max_late_ms), 40);
+    assert_eq!(offset_of!(IPDStats, max_touch_write_ms), 44);
+    assert_eq!(size_of::<IPDStats>(), 48);
 }
 
 #[test]
@@ -46,6 +60,8 @@ fn invalid_arguments_have_no_callbacks() {
             (host, 1, bytes.as_ptr(), 1, &IPDCallbacks { on_frame: None, ..cb }),
         ] {
             assert!(ipd_open(h, port, key, n, callbacks).is_null());
+            let image = image_view([&bytes; 3]);
+            assert!(ipd_mount(h, port, key, n, &image, callbacks).is_null());
         }
         ipd_stats(null(), null_mut());
     }
@@ -150,6 +166,25 @@ fn maps_device_errors_without_returning_text() {
         assert_eq!(device(err, Error::Video), expected);
     }
     assert_eq!(device(IdeviceError::ServiceNotFound, Error::Lost), Error::DeveloperImage);
+}
+
+#[tokio::test]
+async fn app_request_wakes_receive_without_a_report_tick() {
+    let (tx, rx) = mpsc::channel();
+    let handle = spawn(callbacks(&tx), async |w| {
+        w.shared.cancelled().await;
+        Ok(())
+    });
+    next(&rx);
+    let session = lock(&SESSIONS).get(&handle.addr()).cloned().unwrap();
+    let wake = session.requested.notified();
+    tokio::pin!(wake);
+    assert!(!wake.as_mut().enable());
+    ipd_request_keyframe(handle);
+    let woke = tokio::time::timeout(Duration::from_millis(100), wake).await;
+    ipd_close(handle);
+    assert!(woke.is_ok(), "request flag did not wake the receiver");
+    assert!(session.take_request());
 }
 
 #[test]
@@ -321,4 +356,66 @@ fn old_or_malformed_peer_pins_end_with_pairing_file_error() {
     }
     let error = idevice::remote_pairing::errors::RemotePairingError::PairVerifyFailed;
     assert_eq!(device(error.into(), Error::Lost), Error::NotThisDevice);
+}
+
+fn image_view([image, cache, manifest]: [&[u8]; 3]) -> IPDImage {
+    IPDImage {
+        image: image.as_ptr(), image_length: image.len(),
+        trust_cache: cache.as_ptr(), trust_cache_length: cache.len(),
+        build_manifest: manifest.as_ptr(), build_manifest_length: manifest.len(),
+    }
+}
+
+#[test]
+fn image_arguments_are_rejected_before_reading_or_starting() {
+    let (tx, rx) = mpsc::channel();
+    let reject = |view| unsafe {
+        assert_eq!(ipd_check_image(view), 1);
+        assert!(ipd_mount(c"invalid".as_ptr(), 1, [0].as_ptr(), 1, view, &callbacks(&tx)).is_null());
+    };
+    reject(ptr::null());
+    reject(ptr::without_provenance(1));
+    let view = image_view([&[0]; 3]);
+    reject(&IPDImage { image: ptr::null(), ..view });
+    reject(&IPDImage { trust_cache: ptr::null(), ..view });
+    reject(&IPDImage { build_manifest: ptr::null(), ..view });
+    for n in [0, usize::MAX] {
+        reject(&IPDImage { image_length: n, ..view });
+        reject(&IPDImage { trust_cache_length: n, ..view });
+        reject(&IPDImage { build_manifest_length: n, ..view });
+    }
+    assert_eq!(unsafe { ipd_check_image(&view) }, 11);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn mount_rejects_wrong_pin_before_connecting() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let record = idevice::remote_pairing::RpPairingFile::generate("controller");
+    let mut dict: plist::Dictionary = plist::from_bytes(&record.to_bytes()).unwrap();
+    dict.insert("peer_identifier".into(), "test".into());
+    dict.insert("peer_public_key".into(), plist::Value::Data(record.e_public_key.to_bytes().to_vec()));
+    let mut key = Vec::new();
+    plist::to_writer_binary(&mut key, &dict).unwrap();
+    assert_eq!(unsafe { ipd_check_key(key.as_ptr(), key.len()) }, 0);
+    let data = vec![0; 19_532_800];
+    let manifest = vec![2; 800_656];
+    let view = image_view([&data, &[1; 1_983], &manifest]);
+    assert_eq!(unsafe { ipd_check_image(&view) }, 11);
+    for image in [view, IPDImage { image_length: data.len() - 1, ..view }] {
+        let (tx, rx) = mpsc::channel();
+        let handle = unsafe {
+            ipd_mount(c"127.0.0.1".as_ptr(), port, key.as_ptr(), key.len(), &image, &callbacks(&tx))
+        };
+        assert!(!handle.is_null());
+        let (id, phase, error) = next(&rx);
+        assert_eq!((phase, error), (0, 0));
+        let terminal = rx.recv_timeout(Duration::from_secs(5));
+        ipd_close(handle);
+        assert_eq!(terminal, Ok((id, 3, 11)));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
 }

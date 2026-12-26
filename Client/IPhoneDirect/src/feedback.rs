@@ -45,6 +45,10 @@ impl Feedback {
         }
     }
 
+    pub fn can_request(&self) -> bool {
+        self.ours != 0 && self.source.is_some()
+    }
+
     pub fn last_report(&self) -> Option<Instant> {
         self.last_sr.map(|(_, at)| at)
     }

@@ -14,6 +14,7 @@ impl Video {
         }
         let frame = frame?;
         if frame.picture && !valid_slices(&frame) {
+            self.loss = true;
             self.synced = false;
             self.dropped = self.dropped.saturating_add(1);
             self.frames -= 1;
@@ -25,7 +26,7 @@ impl Video {
 
 // Validate complete NALs after FU reassembly and aggregation. The assembler
 // always emits four-byte Annex-B start codes, including on repeated sets.
-fn valid_slices(frame: &AccessUnit) -> bool {
+pub(super) fn valid_slices(frame: &AccessUnit) -> bool {
     let bytes = &frame.data;
     let mut starts = memchr::memmem::find_iter(bytes, &[0, 0, 0, 1]).peekable();
     while let Some(start) = starts.next() {
@@ -54,6 +55,33 @@ mod tests {
 
     const SETS: &[u8] = &[96, 1, 0, 3, 64, 1, 5, 0, 3, 66, 1, 6, 0, 3, 68, 1, 7];
     const IDR: &[u8] = &[38, 1, 0xac, 0x71, 0x80];
+
+    #[test]
+    fn signal_damage_once_per_picture_even_while_unsynced() {
+        let mut v = Video::default();
+        v.receive_checked(packet(1, 1, true, SETS));
+        v.receive_checked(packet(2, 2, true, IDR)).unwrap();
+        assert!(!v.loss);
+        // Detect a missing packet before the marker arrives.
+        v.receive_checked(packet(4, 3, false, IDR));
+        assert!(v.loss && !v.synced);
+        v.receive_checked(packet(5, 3, true, IDR));
+        assert!(!v.loss);
+        v.receive_checked(packet(6, 4, true, &[2, 1, 0x80, 1, 2]));
+        assert!(!v.loss); // Intact but dependent.
+        v.receive_checked(packet(7, 5, false, &[]));
+        assert!(v.loss);
+        v.receive_checked(packet(8, 6, false, SETS));
+        assert!(!v.loss);
+        v.receive_checked(packet(9, 7, false, SETS));
+        assert!(v.loss); // No marker on the previous picture.
+        v.receive_checked(packet(10, 7, true, IDR)).unwrap();
+        assert!(v.synced && !v.loss);
+        v.receive_checked(packet(11, 8, true, &[2, 1, 0x80]));
+        assert!(v.loss && !v.synced);
+        v.receive_checked(packet(12, 9, true, &[2, 1, 0x80]));
+        assert!(v.loss, "damaged delta while unsynced");
+    }
 
     #[test]
     fn short_and_mixed_slices_drop_the_entire_picture() {

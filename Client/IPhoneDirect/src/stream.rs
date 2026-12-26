@@ -10,10 +10,11 @@ use idevice::{
 use tokio::time::{Duration, Instant, interval_at, timeout};
 use uuid::Uuid;
 
-use crate::{Error, Result, Worker, device, input, lock, protect};
+use crate::{Error, IPDStats, Result, Worker, device, input, lock, millis, protect};
 use std::sync::atomic::Ordering::SeqCst;
 use crate::feedback::Feedback;
-use crate::rtp::{Sequence, Video};
+use crate::rtp::{AccessUnit, Sequence, Video};
+use idevice::core_device::RtpPacket;
 
 type Display = DisplayServiceClient<Box<dyn ReadWrite>>;
 const AUDIO_PORT: u16 = 50000;
@@ -165,13 +166,79 @@ impl Watch {
     }
 }
 
+#[derive(Default)]
+struct KeyframeRequests {
+    pending: bool,
+    next: Option<Instant>,
+}
+
+impl KeyframeRequests {
+    fn due(&self, now: Instant) -> bool {
+        self.pending && self.next.is_none_or(|next| now >= next)
+    }
+
+    fn sent(&mut self, now: Instant, stats: &mut IPDStats) {
+        stats.keyframe_requests = stats.keyframe_requests.saturating_add(1);
+        self.pending = false;
+        self.next = Some(now + Duration::from_millis(500));
+    }
+
+    fn keyframe(&mut self, shared: &crate::Shared) {
+        self.pending = false;
+        // Clear before calling Swift. A request from the callback must survive.
+        shared.take_request();
+    }
+}
+
+#[derive(Default)]
+struct PictureTiming {
+    lost: Option<Duration>,
+    best: Option<i128>,
+}
+
+impl PictureTiming {
+    fn picture(&mut self, stats: &mut IPDStats, arrival: Duration, rtp: u64, key: bool) {
+        if stats.frames == 0 {
+            stats.first_keyframe_ms = millis(arrival);
+        }
+        stats.frames = stats.frames.saturating_add(1);
+        if key && let Some(lost) = self.lost.take() {
+            stats.longest_wait_ms = stats.longest_wait_ms.max(millis(arrival.saturating_sub(lost)));
+        }
+        // Signed, common units until the final division. RTP has an arbitrary
+        // origin and presentation timestamps can move back in decode order.
+        let transit = arrival.as_nanos() as i128 * 90_000 - i128::from(rtp) * 1_000_000_000;
+        let best = self.best.get_or_insert(transit);
+        *best = (*best).min(transit);
+        stats.late_ms = ((transit - *best) / 90_000_000_000).try_into().unwrap_or(u32::MAX);
+        stats.max_late_ms = stats.max_late_ms.max(stats.late_ms);
+    }
+}
+
+impl Worker {
+    fn receive_video(
+        &self, video: &mut Video, packet: RtpPacket<'_>, timing: &mut PictureTiming, arrival: Duration,
+    ) -> Option<AccessUnit> {
+        let synced = video.synced;
+        let frame = video.receive_checked(packet);
+        if synced && !video.synced {
+            timing.lost = Some(arrival);
+            self.state(5);
+        }
+        frame
+    }
+}
+
 impl Session {
     async fn receive(&mut self, worker: &Worker) -> Result<()> {
         let shared = &worker.shared;
         let mut audio = Sequence::default();
         let mut video = Video::default();
         let mut watch = Watch::new(self.started);
+        let mut timing = PictureTiming::default();
         let mut tick = interval_at(self.started + SECOND, SECOND);
+        let mut requests = KeyframeRequests::default();
+        let mut report = false;
         let mut batch = 0;
         loop {
             // Always yield to HID and cancellation, even for a saturated
@@ -181,19 +248,38 @@ impl Session {
                 batch = 0;
                 tokio::task::yield_now().await;
             }
+            let can_request = requests.pending && self.video_feedback.can_request();
+            let need = can_request && requests.due(Instant::now());
+            if report || need {
+                if need {
+                    // Fold in an app request whose wake is still queued.
+                    shared.take_request();
+                }
+                self.video_feedback.send(&self.video, &video.seq, need).await?;
+                if need {
+                    requests.sent(Instant::now(), &mut lock(&shared.stats));
+                }
+                if report {
+                    self.audio_feedback.send(&self.audio, &audio, false).await?;
+                    report = false;
+                }
+            }
             tokio::select! {
+                _ = shared.requested.notified() => {
+                    requests.pending |= shared.take_request();
+                }
+                _ = async {
+                    if let Some(next) = requests.next { tokio::time::sleep_until(next).await; }
+                }, if can_request && requests.pending => {}
                 _ = tick.tick() => {
                     tick.reset();
                     let now = Instant::now();
                     if watch.stalled(now, self.video_feedback.last_report()) {
                         return Err(Error::Video);
                     }
-                    // At most one FIR per report interval, including explicit
-                    // requests and recovery from a missing marker or packet.
-                    let need = shared.take_request() || !video.synced
+                    report = true;
+                    requests.pending |= shared.take_request() || !video.synced
                         || watch.probe(now, self.video_feedback.last_report());
-                    self.video_feedback.send(&self.video, &video.seq, need).await?;
-                    self.audio_feedback.send(&self.audio, &audio, false).await?;
                 }
                 dg = self.audio.recv() => {
                     let dg = dg.map_err(|_| Error::Lost)?;
@@ -206,7 +292,12 @@ impl Session {
                     let Some(packet) = self.video_feedback.parse(&dg.data) else { continue };
                     let now = Instant::now();
                     let previous = video.seq.expected;
-                    let frame = video.receive_checked(packet);
+                    let frame = worker.receive_video(&mut video, packet, &mut timing, now - self.started);
+                    if frame.as_ref().is_some_and(|f| f.key) {
+                        requests.keyframe(shared);
+                    } else if video.loss {
+                        requests.pending = true;
+                    }
                     {
                         let mut stats = lock(&shared.stats);
                         stats.missing_packets = video.seq.missing.min(u32::MAX.into()) as u32;
@@ -228,10 +319,7 @@ impl Session {
                     watch.complete(now);
                     {
                         let mut stats = lock(&shared.stats);
-                        if stats.frames == 0 {
-                            stats.first_keyframe_ms = self.started.elapsed().as_millis() as u32;
-                        }
-                        stats.frames = stats.frames.saturating_add(1);
+                        timing.picture(&mut stats, now - self.started, video.time, frame.key);
                         stats.video_bytes = stats.video_bytes.saturating_add(frame.data.len() as u64);
                     }
                     worker.frame(&frame.data, frame.key, video.time);
@@ -295,7 +383,7 @@ pub(super) async fn run(
     // through both release attempts, even on timeout, failure or panic.
     shared.streaming.store(false, SeqCst);
     if let Some(mut hid) = hid {
-        hid.release().await;
+        hid.release(shared).await;
     }
     let reconnect = async {
         Display::connect_rsd(adapter, rsd).await.map_err(|e| device(e, Error::Lost))
@@ -398,6 +486,107 @@ mod control_tests {
         let result = StreamState::Active.stop(display, async { panic!("unexpected reconnect") }).await;
         assert_eq!(result, Err(Error::Video));
     }
+}
+
+#[test]
+fn receive_reports_stale_once_per_sync_loss_and_never_after_ended() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = Worker { shared: Default::default() };
+    *lock(&worker.shared.callbacks) = Some(crate::tests::callbacks(&tx));
+    let mut video = Video::default();
+    let mut timing = PictureTiming::default();
+    let mut receive = |seq: u16, payload: &[u8]| {
+        let mut packet = RtpPacket::parse(&[0x80, 0xe4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]).unwrap();
+        packet.sequence_number = seq;
+        packet.timestamp = seq.into();
+        packet.payload = payload;
+        worker.receive_video(&mut video, packet, &mut timing, Duration::from_millis(seq.into()))
+    };
+    let sets = &[96, 1, 0, 3, 64, 1, 5, 0, 3, 66, 1, 6, 0, 3, 68, 1, 7];
+    let key = &[38, 1, 0xac, 0x71, 0x80];
+    let damaged = &[2, 1, 0x80];
+    let states = || rx.try_iter().map(|(_, state, error)| (state, error)).collect::<Vec<_>>();
+    assert!(receive(1, damaged).is_none());
+    receive(2, sets);
+    assert!(receive(3, key).unwrap().key);
+    assert!(states().is_empty());
+    assert!(receive(5, key).is_none()); // Sequence gap.
+    assert_eq!(states(), [(5, 0)]);
+    assert!(receive(6, damaged).is_none());
+    assert!(receive(7, key).unwrap().key);
+    assert!(states().is_empty());
+    assert!(receive(8, damaged).is_none());
+    assert_eq!(states(), [(5, 0)]);
+    assert!(receive(9, key).unwrap().key);
+    worker.shared.finish(lock(&worker.shared.callbacks), Ok(()));
+    assert!(receive(10, damaged).is_none());
+    assert_eq!(states(), [(3, 0)]);
+}
+
+#[test]
+fn timing_uses_best_transit_and_only_completed_post_startup_waits() {
+    let mut timing = PictureTiming::default();
+    let mut stats = crate::IPDStats::default();
+    let ms = Duration::from_millis;
+    timing.picture(&mut stats, ms(800), 900_000, true);
+    assert_eq!((stats.first_keyframe_ms, stats.longest_wait_ms, stats.late_ms), (800, 0, 0));
+    timing.picture(&mut stats, ms(970), 909_000, false);
+    assert_eq!((stats.late_ms, stats.max_late_ms), (70, 70));
+    timing.lost = Some(ms(980));
+    timing.picture(&mut stats, ms(1000), 927_000, true);
+    assert_eq!((stats.longest_wait_ms, stats.late_ms, stats.max_late_ms), (20, 0, 70));
+    timing.picture(&mut stats, ms(1050), 926_100, false);
+    assert_eq!((stats.late_ms, stats.max_late_ms), (60, 70));
+    timing.lost = Some(ms(1051));
+    timing.picture(&mut stats, ms(1100), 927_000, true);
+    assert_eq!((stats.longest_wait_ms, stats.max_late_ms), (49, 100));
+    timing.picture(&mut stats, ms(1300), 945_000, true);
+    assert_eq!(stats.longest_wait_ms, 49);
+}
+
+#[test]
+fn stats_saturate_instead_of_wrapping() {
+    let mut stats = crate::IPDStats::default();
+    let mut timing = PictureTiming::default();
+    timing.picture(&mut stats, Duration::ZERO, u64::MAX, true);
+    timing.lost = Some(Duration::ZERO);
+    timing.picture(&mut stats, Duration::MAX, 0, true);
+    assert_eq!(stats.longest_wait_ms, u32::MAX);
+    assert_eq!(stats.late_ms, u32::MAX);
+    assert_eq!(stats.max_late_ms, u32::MAX);
+    let mut requests = KeyframeRequests::default();
+    stats.keyframe_requests = u32::MAX - 1;
+    requests.sent(Instant::now(), &mut stats);
+    requests.sent(Instant::now() + SECOND, &mut stats);
+    assert_eq!(stats.keyframe_requests, u32::MAX);
+}
+
+#[test]
+fn fast_requests_share_one_deadline_and_keyframes_clear_deferred_work() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut requests = KeyframeRequests::default();
+    let shared = crate::Shared::default();
+    assert!(!requests.due(start));
+    requests.pending = true;
+    assert!(requests.due(start));
+    requests.sent(start, &mut lock(&shared.stats));
+    assert!(!requests.due(at(500)));
+    requests.pending = true;
+    assert!(!requests.due(at(499)));
+    assert!(requests.due(at(500)));
+    requests.sent(at(500), &mut lock(&shared.stats));
+    assert_eq!(lock(&shared.stats).keyframe_requests, 2);
+    requests.pending = true;
+    shared.request.store(true, SeqCst);
+    requests.keyframe(&shared);
+    assert!(!shared.take_request());
+    assert!(!requests.due(at(1000)));
+    // An app request after the keyframe survives, with the same deadline.
+    shared.request.store(true, SeqCst);
+    requests.pending |= shared.take_request();
+    assert!(!requests.due(at(999)));
+    assert!(requests.due(at(1000)));
 }
 
 #[test]

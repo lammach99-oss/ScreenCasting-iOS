@@ -29,7 +29,9 @@ final class IPhoneDirectTouchTests: XCTestCase {
     @MainActor func testAsymmetricCornersFollowAllFourClockwiseTurns() throws {
         let area = CGRect(x: 10, y: 20, width: 600, height: 400)
         let video = CGSize(width: 100, height: 200)
-        let display = IPhoneDisplay(frame: area)
+        let window = UIWindow(frame: area)
+        let display = try IPhoneTestVideo.display(in: window)
+        defer { display.reset(); display.removeFromSuperview() }
         display.bounds = area
         display.setNeedsLayout()
         display.layoutIfNeeded()
@@ -61,10 +63,10 @@ final class IPhoneDirectTouchTests: XCTestCase {
         XCTAssertEqual(display.quarterTurns, 0)
     }
 
-    @MainActor func testRotationCancelsHeldTouchOnceAndResetRestoresOriginalLayout() {
-        let display = IPhoneDisplay(frame: bounds)
-        display.setNeedsLayout()
-        display.layoutIfNeeded()
+    @MainActor func testRotationCancelsHeldTouchOnceAndResetRestoresOriginalLayout() throws {
+        let window = UIWindow(frame: bounds)
+        let display = try IPhoneTestVideo.display(in: window)
+        defer { display.removeFromSuperview() }
         var events: [IPhoneTouch.Event] = []
         display.onTouch = { events.append($0) }
         display.send(.down, at: CGPoint(x: 40, y: 320), video: bounds.size)

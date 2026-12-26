@@ -145,6 +145,7 @@ pub(super) struct Video {
     clock: Option<u32>,
     pub frames: u64,
     pub synced: bool,
+    pub loss: bool, // First evidence of damage to a picture on this packet.
     timestamp: Option<u32>,
     current: AccessUnit,
     parameter_sets: u8,
@@ -158,6 +159,7 @@ impl Video {
     }
 
     pub fn receive(&mut self, packet: RtpPacket<'_>) -> Option<AccessUnit> {
+        self.loss = false;
         let gaps = self.seq.gaps;
         if !self.seq.observe(packet.sequence_number) {
             return None;
@@ -167,6 +169,7 @@ impl Video {
         self.time = self.time.wrapping_add(u64::from(delta));
         if self.timestamp != Some(packet.timestamp) {
             if self.timestamp.is_some() {
+                self.loss = !self.damaged;
                 self.dropped = self.dropped.saturating_add(1);
                 self.synced = false;
             }
@@ -176,6 +179,7 @@ impl Video {
         }
         if self.seq.gaps != gaps || (!self.damaged && self.current.push(packet.payload).is_err()) {
             self.synced = false;
+            self.loss |= !self.damaged;
             self.damaged = true;
         }
         if !packet.marker {
@@ -184,6 +188,7 @@ impl Video {
         self.timestamp = None;
         let mut frame = std::mem::take(&mut self.current);
         if self.damaged || !frame.complete() {
+            self.loss |= !self.damaged;
             self.dropped = self.dropped.saturating_add(1);
             self.synced = false;
             return None;
@@ -200,6 +205,7 @@ impl Video {
             let extra: usize = self.cache.iter().zip(&frame.sets)
                 .filter(|(_, range)| range.is_none()).map(|(set, _)| set.len()).sum();
             if extra > FRAME_LIMIT - frame.data.len() {
+                self.loss = true;
                 self.dropped = self.dropped.saturating_add(1);
                 self.synced = false;
                 return None;
@@ -222,6 +228,8 @@ impl Video {
         self.synced |= frame.key;
         if frame.picture {
             if !self.synced {
+                // This picture won't reach receive_checked's slice check.
+                self.loss |= !crate::video::valid_slices(&frame);
                 self.dropped = self.dropped.saturating_add(1);
                 return None;
             }

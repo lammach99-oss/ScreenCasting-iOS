@@ -60,6 +60,41 @@ import UniformTypeIdentifiers
     }
 }
 
+enum IPhoneImageStatus {
+    case checking, missing, invalid, saved, adding, removing
+    enum Action { case add, prepare }
+
+    var changing: Bool { self == .adding || self == .removing }
+
+    var canRemove: Bool { self == .saved || self == .invalid }
+
+    var progress: String? {
+        switch self {
+        case .checking: return "Checking developer image…"
+        case .adding: return "Adding developer image…"
+        case .removing: return "Removing developer image…"
+        default: return nil
+        }
+    }
+
+    func action(needed: Bool) -> Action? {
+        guard needed else { return nil }
+        switch self {
+        case .missing, .invalid: return .add
+        case .saved: return .prepare
+        case .checking, .adding, .removing: return nil
+        }
+    }
+}
+
+extension IPhoneImageStore {
+    // Check existence and validity in one actor turn, even if another sheet is saving.
+    func status() -> IPhoneImageStatus {
+        guard isStored() else { return .missing }
+        return isSaved() ? .saved : .invalid
+    }
+}
+
 @MainActor private struct IPhoneDirectView: View {
     @ObservedObject var network: NetworkManager
     @ObservedObject private var pair = PairSession.shared
@@ -73,6 +108,11 @@ import UniformTypeIdentifiers
     @State private var importing = false
     @State private var confirmingRemoval = false
     @State private var key = IPhoneKeyStatus()
+    @State private var browseRequest = UUID()
+    @State private var image = IPhoneImageStatus.checking
+    @State private var importedImage = false
+    @State private var importingImage = false
+    @State private var confirmingImageRemoval = false
     @State private var notice: String?
     @State private var reminder: String?
     @State private var idleClaim = UUID()
@@ -85,9 +125,15 @@ import UniformTypeIdentifiers
             && pair.focus == nil
     }
 
+    private var changingFiles: Bool { key.changing || image.changing }
+
+    private var activeBrowse: UUID? {
+        session.phase == .idle && scenePhase == .active && !key.changing ? browseRequest : nil
+    }
+
     private var canConnect: Bool {
         visible && scenePhase == .active && pcAvailable && network.capabilities.allowsIPhoneDirect
-            && key.present && !key.changing
+            && key.present && !changingFiles
     }
 
     private var awake: Bool {
@@ -100,7 +146,7 @@ import UniformTypeIdentifiers
             switch session.phase {
             case .idle: setup
             case .streaming: IPhoneDirectStream(session: session)
-            case .connecting, .startingVideo, .closing: IPhoneDirectProgress(session: session)
+            case .connecting, .preparing, .betweenAttempts, .startingVideo, .closing: IPhoneDirectProgress(session: session)
             }
         }
         .preferredColorScheme(session.phase == .idle ? nil : .dark)
@@ -117,7 +163,8 @@ import UniformTypeIdentifiers
             }
         }
         .onChange(of: session.phase) { old, phase in
-            if let message = phase.announcement, message != old.announcement, !session.hasPicture {
+            if let message = phase.announcement,
+               (message != old.announcement || phase == .betweenAttempts), !session.hasPicture {
                 UIAccessibility.post(notification: .announcement, argument: message)
             }
         }
@@ -132,10 +179,17 @@ import UniformTypeIdentifiers
             discovery.stop()
             IdleScreenClaims.update(idleClaim, awake: false)
         }
+        .task(id: activeBrowse) {
+            guard !Task.isCancelled else { return }
+            discovery.stop()
+            if activeBrowse != nil { await readKey() }
+        }
         .task(id: session.phase == .idle && scenePhase == .active) {
-            guard session.phase == .idle, scenePhase == .active else { discovery.stop(); return }
-            discovery.start()
-            await readKey()
+            guard session.phase == .idle, scenePhase == .active, !Task.isCancelled, !image.changing else { return }
+            image = .checking
+            let status = await IPhoneImageStore.shared.status()
+            guard !Task.isCancelled, image == .checking else { return }
+            image = status
         }
     }
 
@@ -143,8 +197,9 @@ import UniformTypeIdentifiers
         guard !key.changing else { return }
         let revision = key.beginRead()
         do {
-            let present = try await Task.detached { try IPhoneKeyStore().load() != nil }.value
-            guard !Task.isCancelled, key.applyRead(revision, present: present) else { return }
+            let data = try await Task.detached { try IPhoneKeyStore().load() }.value
+            guard !Task.isCancelled, activeBrowse != nil, key.applyRead(revision, present: data != nil) else { return }
+            discovery.start(key: data)
             if notice == IPhoneKeyStore.Failure.unavailable.message { notice = nil }
         } catch {
             guard !Task.isCancelled, key.applyRead(revision, present: false) else { return }
@@ -160,8 +215,9 @@ import UniformTypeIdentifiers
                 } else if let reminder {
                     banner(reminder, warning: true)
                 }
+                if session.needsImage { imageSection }
                 if !key.present { keySection }
-                if let previous = session.previous, key.present {
+                if !session.needsImage, let previous = session.previous, key.present {
                     Section {
                         Button { connect(previous) } label: {
                             Text(previous.reconnectTitle).frame(minHeight: 44)
@@ -180,7 +236,7 @@ import UniformTypeIdentifiers
                     Button { dismiss() } label: {
                         Text("Done").fontWeight(.semibold).frame(minWidth: 44, minHeight: 44)
                     }
-                    .disabled(key.changing)
+                    .disabled(changingFiles)
                 }
             }
         }
@@ -203,22 +259,87 @@ import UniformTypeIdentifiers
         }
     }
 
+    private var imageSection: some View {
+        let action = image.action(needed: session.needsImage)
+        return Section {
+            switch action {
+            case .prepare:
+                Button { prepareAndConnect() } label: {
+                    Text("Prepare and connect").fontWeight(.semibold)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!canConnect)
+                .accessibilityHint("Loads the developer image on this iPhone, then connects")
+            case .add:
+                Button { importingImage = true } label: {
+                    Text("Add developer image").fontWeight(.semibold)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(changingFiles)
+                .accessibilityHint("Opens Files to choose the folder from your PC")
+            case nil:
+                imageProgress
+            }
+        } footer: {
+            if action == .prepare {
+                VStack(alignment: .leading, spacing: 4) {
+                    if importedImage { Text("You can delete the original folder now.") }
+                    Text("Loads Apple’s developer image on this iPhone. Needed after each iPhone restart. The iPad needs internet: Apple signs the image for this iPhone.")
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            } else if action == .add {
+                Text("Choose the folder with the three image files from your PC.")
+            }
+        }
+        .fileImporter(isPresented: $importingImage, allowedContentTypes: [.folder]) { result in
+            switch result {
+            case .success(let url): changeImage(folder: url)
+            case .failure: notice = "The folder couldn’t be opened. Choose the developer image folder again."
+            }
+        }
+    }
+
+    @ViewBuilder private var imageProgress: some View {
+        if let progress = image.progress {
+            HStack {
+                ProgressView().accessibilityHidden(true)
+                Text(progress).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
     private var nearby: some View {
         Section {
-            if discovery.unavailable {
-                Text("Nearby devices aren’t available. Allow Local Network access in Settings or enter an address.")
-                Button("Try again") { discovery.retry() }
-            } else if discovery.results.isEmpty {
-                Text("Looking for nearby devices…").foregroundStyle(.secondary)
-            }
-            ForEach(discovery.results) { result in
-                Button { connect(result.address) } label: {
-                    Label(result.title, systemImage: "iphone")
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                        .contentShape(Rectangle())
+            if key.present {
+                if discovery.unavailable {
+                    Text("Nearby devices aren’t available. Allow Local Network access in Settings or enter an address.")
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button { browseRequest = UUID() } label: {
+                        Text("Try again").fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                } else if discovery.results.isEmpty {
+                    Text("Looking for your iPhone…").foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .disabled(!canConnect)
-                .accessibilityHint(key.present ? "Connects to this iPhone" : "Add an iPhone key first")
+                ForEach(discovery.results) { result in
+                    Button { connect(result.address) } label: {
+                        Label(result.title, systemImage: "iphone")
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(!canConnect)
+                    .accessibilityHint("Connects to this iPhone")
+                }
             }
         } header: {
             Text("Nearby")
@@ -239,12 +360,11 @@ import UniformTypeIdentifiers
                 .onChange(of: address) { notice = nil; session.clearMessage() }
                 .accessibilityLabel("iPhone address")
                 .frame(minHeight: 44)
-                .disabled(!key.present || key.changing)
-            Button { connectTyped() } label: {
-                Text("Connect").fontWeight(.semibold)
-                    .frame(maxWidth: .infinity, minHeight: 44)
+                .disabled(!key.present || changingFiles)
+            Group {
+                if session.needsImage { connectButton.buttonStyle(.bordered) }
+                else { connectButton.buttonStyle(.borderedProminent) }
             }
-            .buttonStyle(.borderedProminent)
             .disabled(!canConnect || address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             .accessibilityHint(key.present ? "Connects to this iPhone" : "Add an iPhone key first")
         } header: {
@@ -252,6 +372,13 @@ import UniformTypeIdentifiers
         } footer: {
             if !key.present { Text("Add an iPhone key first to connect.") }
             Text("Enter a Tailscale or local address. Leave out the port to try the default ports (49152–49160).")
+        }
+    }
+
+    private var connectButton: some View {
+        Button { connectTyped() } label: {
+            Text("Connect").fontWeight(.semibold)
+                .frame(maxWidth: .infinity, minHeight: 44)
         }
     }
 
@@ -272,6 +399,8 @@ import UniformTypeIdentifiers
             } else {
                 Button("Add iPhone key") { importing = true }.frame(minHeight: 44)
             }
+            if image.canRemove { removeImageRow }
+            if !session.needsImage { imageProgress }
         } header: {
             Text("Pairing")
         } footer: {
@@ -279,7 +408,7 @@ import UniformTypeIdentifiers
                 Text("Choose the pairing file (.plist, up to 16 KB) for your iPhone. The original file is deleted after saving when possible.")
             }
         }
-        .disabled(key.changing)
+        .disabled(changingFiles)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.propertyList]) { result in
             switch result {
             case .success(let url): changeKey(file: url)
@@ -288,9 +417,53 @@ import UniformTypeIdentifiers
         }
     }
 
+    private var removeImageRow: some View {
+        Button(role: .destructive) { confirmingImageRemoval = true } label: {
+            Text("Remove developer image").fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+        }
+        .accessibilityHint("Asks before deleting the saved image files from this iPad")
+        .confirmationDialog("Remove developer image?", isPresented: $confirmingImageRemoval, titleVisibility: .visible) {
+            Button("Remove developer image", role: .destructive) { changeImage(folder: nil) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("You’ll need to add the three files again to prepare your iPhone after it restarts.")
+        }
+    }
+
+    private func changeImage(folder: URL?) {
+        guard !changingFiles, session.phase == .idle else { return }
+        image = folder == nil ? .removing : .adding
+        notice = nil
+        Task {
+            do {
+                if let folder { try await IPhoneImageStore.shared.importFolder(folder) }
+                else { try await IPhoneImageStore.shared.remove() }
+                importedImage = folder != nil
+                image = importedImage ? .saved : .missing
+                if importedImage && visible {
+                    UIAccessibility.post(notification: .announcement, argument: "Developer image saved.")
+                }
+            } catch {
+                // Returning from Files can overlap the foreground status read.
+                image = await IPhoneImageStore.shared.status()
+                if folder == nil {
+                    notice = "The developer image couldn’t be removed from this iPad. Try again."
+                } else if error as? IPhoneImageStore.Failure == .invalid {
+                    notice = IPhoneFailure.imageFiles.message
+                } else {
+                    notice = "The developer image couldn’t be saved. Check the available space on this iPad and try again."
+                }
+            }
+        }
+    }
+
     private func changeKey(file: URL?) {
-        guard !key.changing else { return }
+        guard !changingFiles else { return }
+        discovery.stop()
         key.beginChange()
+        browseRequest = UUID()
         session.clearMessage()
         notice = nil
         Task {
@@ -313,6 +486,13 @@ import UniformTypeIdentifiers
                 }
             }
         }
+    }
+
+    private func prepareAndConnect() {
+        guard canConnect, image == .saved else { return }
+        notice = nil
+        reminder = nil
+        Task { await session.prepareAndConnect(allowed: { canConnect }) }
     }
 
     private func connectTyped() {

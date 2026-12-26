@@ -106,7 +106,10 @@ impl Tunnel {
     }
 }
 
-pub(super) async fn run(worker: &Worker, host: String, port: u16, key: Zeroizing<Vec<u8>>) -> Result<()> {
+pub(super) async fn run(
+    worker: &Worker, host: String, port: u16, key: Zeroizing<Vec<u8>>,
+    files: Option<crate::image::Files>,
+) -> Result<()> {
     let shared = &worker.shared;
     let mut tunnel = tokio::select! {
         biased;
@@ -114,6 +117,7 @@ pub(super) async fn run(worker: &Worker, host: String, port: u16, key: Zeroizing
         result = timeout(Duration::from_secs(25), Tunnel::network(worker, host, port, key)) =>
             result.map_err(|_| Error::Lost)??,
     };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
     let result = protect(async {
         let mut rsd = tokio::select! {
             biased;
@@ -121,15 +125,23 @@ pub(super) async fn run(worker: &Worker, host: String, port: u16, key: Zeroizing
             result = timeout(Duration::from_secs(15), tunnel.handshake()) =>
                 result.map_err(|_| Error::Lost)??,
         };
-        worker.state(1);
-        stream::run(worker, &mut tunnel.adapter, &mut rsd).await
+        if let Some(files) = files {
+            crate::mount::run(worker, &mut tunnel.adapter, &mut rsd, files,
+                &mut tunnel.closed, deadline, async |request| request.send().await).await
+        } else {
+            worker.state(1);
+            stream::run(worker, &mut tunnel.adapter, &mut rsd).await
+        }
     }).await;
 
     // Keep the pairing control connection alive until the data socket drops.
     let _ = timeout(Duration::from_millis(600), async {
         let _ = tunnel.adapter.close().await;
         drop(tunnel.adapter);
-        let _ = tunnel.closed.await;
+        // The mount may already have observed a dropped data socket.
+        if !tunnel.closed.is_terminated() {
+            let _ = tunnel.closed.await;
+        }
     }).await;
     drop(tunnel.control);
     result

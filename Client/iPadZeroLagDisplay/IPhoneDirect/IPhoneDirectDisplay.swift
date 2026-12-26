@@ -122,7 +122,12 @@ struct IPhoneTouch {
     private var observers: [NSObjectProtocol] = []
     private var check: Task<Void, Never>?
     private var previousImage: CVPixelBuffer?
-    private var recovering = false
+    private let now: () -> TimeInterval
+    private var recoveryStart: TimeInterval?
+    private var staleStart: TimeInterval?
+    private(set) var recoveries: UInt32 = 0
+    private(set) var refusedTouches: UInt32 = 0
+    private var recovering: Bool { recoveryStart != nil }
     private var flushing = false
     private var awaitingKeyframe = true
     private var pendingSize: CGSize = .zero
@@ -134,7 +139,9 @@ struct IPhoneTouch {
     private var touch = IPhoneTouch()
     private weak var finger: UITouch?
 
-    init(frame: CGRect, makeOutput: @escaping @MainActor () -> IPhoneVideoOutput = { IPhoneVideoOutput() }) {
+    init(frame: CGRect, now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         makeOutput: @escaping @MainActor () -> IPhoneVideoOutput = { IPhoneVideoOutput() }) {
+        self.now = now
         self.makeOutput = makeOutput
         super.init(frame: frame)
         backgroundColor = .black
@@ -196,7 +203,10 @@ struct IPhoneTouch {
         picture.transform = .identity
         setNeedsLayout()
         detachOutput()
-        recovering = false
+        recoveryStart = nil
+        staleStart = nil
+        recoveries = 0
+        refusedTouches = 0
         visible?.removeFromSuperlayer()
         visible = nil
         parameters = nil
@@ -205,11 +215,17 @@ struct IPhoneTouch {
         pendingSize = .zero
     }
 
+    func markPictureStale() {
+        if staleStart == nil { staleStart = now() }
+    }
+
     func waitForKeyframe() {
         check?.cancel()
         check = nil
-        recovering = true
-        cancelTouch()
+        if !recovering {
+            recoveryStart = now()
+            if recoveries < .max { recoveries += 1 }
+        }
         awaitingKeyframe = true
         guard let output, !flushing else { return }
         // Even an output not yet promoted to visible can have an old image.
@@ -274,6 +290,7 @@ struct IPhoneTouch {
         if confirm && recovering { previousImage = output.image ?? previousImage }
         output.enqueue(sample)
         guard !output.failed, !output.requiresFlush else { return false }
+        if unit.keyframe { staleStart = nil }
         if confirm {
             awaitingKeyframe = false
             onPending?()
@@ -297,7 +314,7 @@ struct IPhoneTouch {
         }
         guard window != nil, !bounds.isEmpty, !flushing,
               output.ready(recovering: recovering, after: previousImage) else { return }
-        recovering = false
+        recoveryStart = nil
         check?.cancel()
         check = nil
         previousImage = nil
@@ -309,9 +326,23 @@ struct IPhoneTouch {
         onPicture?()
     }
 
-    func send(_ phase: IPhoneTouch.Phase, at point: CGPoint, video: CGSize) {
-        guard !recovering, visible === output?.layer else { return }
-        if let event = touch.event(phase, at: point, in: picture.bounds, video: video) { onTouch?(event) }
+    @discardableResult
+    func send(_ phase: IPhoneTouch.Phase, at point: CGPoint, video: CGSize) -> Bool {
+        if phase == .down {
+            let start = [recoveryStart, staleStart].compactMap { $0 }.min()
+            let inTime = start.map { now() - $0 < 1 } ?? true
+            guard let visible, visible === output?.layer, window != nil, inTime else {
+                if start != nil && refusedTouches < .max { refusedTouches += 1 }
+                return false
+            }
+        }
+        guard let event = touch.event(phase, at: point, in: picture.bounds, video: video) else {
+            // A layout change can make the final location unmappable.
+            if phase == .up || phase == .cancel { cancelTouch() }
+            return false
+        }
+        onTouch?(event)
+        return true
     }
 
     private func cancelTouch() {
@@ -320,10 +351,10 @@ struct IPhoneTouch {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard !recovering, let visible, visible === output?.layer, finger == nil,
-              picture.layer.animationKeys()?.isEmpty != false, let first = touches.first else { return }
+        guard finger == nil, picture.layer.animationKeys()?.isEmpty != false,
+              let first = touches.first,
+              send(.down, at: first.location(in: picture), video: videoSize) else { return }
         finger = first
-        send(.down, at: first.location(in: picture), video: videoSize)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {

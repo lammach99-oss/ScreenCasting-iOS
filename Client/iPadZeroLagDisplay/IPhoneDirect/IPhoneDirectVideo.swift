@@ -14,32 +14,46 @@ struct IPhoneFrameQueue {
     private var waiting = true
     private var request = false
     private(set) var revision: UInt64 = 0
+    private(set) var overflows: UInt32 = 0
+    private(set) var largestBatch: UInt32 = 0
+
+    private mutating func overflow() {
+        if overflows < .max { overflows += 1 }
+        recover()
+    }
 
     mutating func push(_ frame: IPhoneFrame) {
         let size = frame.bytes.count
-        guard size <= Self.byteLimit else { recover(); return }
-        if frames.count >= 3 || queuedBytes > Self.byteLimit - size { recover() }
-        if frame.keyframe { waiting = false }
-        if !waiting {
-            frames.append(frame)
-            queuedBytes += size
+        guard size <= Self.byteLimit else { overflow(); return }
+        if frame.keyframe {
+            frames.removeAll()
+            queuedBytes = 0
+            waiting = false
         }
+        guard !waiting else { return }
+        guard frames.count < 120, queuedBytes <= Self.byteLimit - size else { overflow(); return }
+        frames.append(frame)
+        queuedBytes += size
     }
 
     mutating func recover(requestKeyframe: Bool = true) {
         revision &+= 1
+        request = requestKeyframe
+        // A newer keyframe starts an independent batch. Only overflow discards it.
+        if !requestKeyframe && frames.first?.keyframe == true { return }
         frames.removeAll()
         queuedBytes = 0
         waiting = true
-        request = requestKeyframe
     }
 
-    mutating func take() -> (frame: IPhoneFrame?, requestKeyframe: Bool, revision: UInt64) {
-        defer { request = false }
-        guard !frames.isEmpty else { return (nil, request, revision) }
-        let frame = frames.removeFirst()
-        queuedBytes -= frame.bytes.count
-        return (frame, request, revision)
+    mutating func take() -> (frames: [IPhoneFrame], requestKeyframe: Bool, revision: UInt64) {
+        defer {
+            frames = []
+            queuedBytes = 0
+            request = false
+        }
+        largestBatch = max(largestBatch, UInt32(frames.count))
+        return (frames, request, revision)
     }
 }
 

@@ -1,5 +1,8 @@
 //! C entry points, serialized callbacks and transport lifetime.
 mod input;
+mod announcement;
+mod image;
+mod mount;
 mod rtp;
 mod video;
 mod tunnel;
@@ -8,6 +11,8 @@ mod feedback;
 #[cfg(test)]
 mod tests;
 
+pub use announcement::ipd_key_matches;
+pub use image::{IPDImage, ipd_check_image};
 use idevice::{IdeviceError, core_device::CoreDeviceError};
 use std::{
     collections::HashMap,
@@ -35,6 +40,9 @@ enum Error {
     Video = 8,
     Lost = 9,
     Internal = 10,
+    ImageFiles = 11,
+    Signing = 12,
+    DeveloperMode = 13,
 }
 type Result<T> = std::result::Result<T, Error>;
 
@@ -69,6 +77,15 @@ pub struct IPDStats {
     touch_queue_peak: u32,
     video_bytes: u64,
     first_keyframe_ms: u32,
+    keyframe_requests: u32,
+    longest_wait_ms: u32,
+    late_ms: u32,
+    max_late_ms: u32,
+    max_touch_write_ms: u32,
+}
+
+fn millis(duration: Duration) -> u32 {
+    duration.as_millis().try_into().unwrap_or(u32::MAX)
 }
 
 #[repr(C)]
@@ -100,6 +117,7 @@ struct Shared {
     ready: Notify,
     streaming: AtomicBool,
     request: AtomicBool,
+    requested: Notify,
     closing: AtomicBool,
     failed: AtomicBool,
     cancel: Notify,
@@ -260,6 +278,24 @@ pub unsafe extern "C" fn ipd_check_key(key: *const u8, len: usize) -> i32 {
 pub unsafe extern "C" fn ipd_open(
     host: *const c_char, port: u16, key: *const u8, len: usize, callbacks: *const IPDCallbacks,
 ) -> *mut IPDSession {
+    unsafe { start(host, port, key, len, None, callbacks) }
+}
+
+/// # Safety
+/// Same requirements as ipd_open. The image and all three buffers must
+/// also remain readable until this function returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ipd_mount(
+    host: *const c_char, port: u16, key: *const u8, len: usize,
+    image: *const IPDImage, callbacks: *const IPDCallbacks,
+) -> *mut IPDSession {
+    unsafe { start(host, port, key, len, Some(image), callbacks) }
+}
+
+unsafe fn start(
+    host: *const c_char, port: u16, key: *const u8, len: usize,
+    image: Option<*const IPDImage>, callbacks: *const IPDCallbacks,
+) -> *mut IPDSession {
     guarded(|| {
         if host.is_null() || port == 0 || key.is_null() || len == 0 || len > isize::MAX as usize
             || callbacks.is_null() || !callbacks.is_aligned()
@@ -273,9 +309,24 @@ pub unsafe extern "C" fn ipd_open(
         if host.trim().is_empty() || cb.on_state.is_none() || cb.on_frame.is_none() {
             return ptr::null_mut();
         }
+        let files = match image {
+            None => None,
+            Some(view) => {
+                let Some(files) = (unsafe { image::borrow(view) }) else {
+                    return ptr::null_mut();
+                };
+                Some(files.map(|f| f.map(<[u8]>::to_vec)))
+            }
+        };
         let host = host.to_owned();
         let key = zeroize::Zeroizing::new(unsafe { std::slice::from_raw_parts(key, len) }.to_vec());
-        spawn(cb, async move |worker| tunnel::run(worker, host, port, key).await)
+        spawn(cb, async move |worker| {
+            let files = files.transpose()?;
+            if let Some(files) = &files {
+                image::check(files)?;
+            }
+            tunnel::run(worker, host, port, key, files).await
+        })
     }).unwrap_or(ptr::null_mut())
 }
 
@@ -308,7 +359,10 @@ pub extern "C" fn ipd_button(handle: *mut IPDSession, button: i32) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ipd_request_keyframe(handle: *mut IPDSession) {
-    with_session(handle, |s| s.request.store(true, SeqCst));
+    with_session(handle, |s| {
+        s.request.store(true, SeqCst);
+        s.requested.notify_one();
+    });
 }
 
 /// # Safety

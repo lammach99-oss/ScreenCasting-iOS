@@ -4,10 +4,30 @@ import UIKit
 // Raw values follow IPhoneDirect.h. Swift views never own a C handle.
 enum IPhoneButton: Int32 { case home = 0, lock, volumeUp, volumeDown }
 
+struct IPhoneDirectStats {
+    var frames: UInt32 = 0
+    var droppedFrames: UInt32 = 0
+    var missingPackets: UInt32 = 0
+    var touchQueuePeak: UInt32 = 0
+    var videoBytes: UInt64 = 0
+    var firstKeyframeMs: UInt32 = 0
+    var keyframeRequests: UInt32 = 0
+    var longestWaitMs: UInt32 = 0
+    var lateMs: UInt32 = 0
+    var maxLateMs: UInt32 = 0
+    var maxTouchWriteMs: UInt32 = 0
+    var queueOverflows: UInt32 = 0
+    var recoveries: UInt32 = 0
+    var largestBatch: UInt32 = 0
+    var refusedTouches: UInt32 = 0
+    var isFinal: UInt32 = 0
+}
+
 @MainActor protocol IPhoneConnection: AnyObject {
     func touch(_ event: IPhoneTouch.Event)
     func button(_ button: IPhoneButton)
     func requestKeyframe()
+    func stats() -> IPhoneDirectStats
     func close(_ done: @escaping @MainActor () -> Void)
 }
 
@@ -56,6 +76,10 @@ final class IPhoneCallbacks: @unchecked Sendable {
         DispatchQueue.main.async { self.onState(state, error) }
     }
 
+    func queueStats() -> (overflows: UInt32, largestBatch: UInt32) {
+        lock.withLock { (queue.overflows, queue.largestBatch) }
+    }
+
     func stop() {
         lock.withLock {
             stopped = true
@@ -84,25 +108,28 @@ final class IPhoneCallbacks: @unchecked Sendable {
 
     private func schedule() {
         DispatchQueue.global(qos: .userInteractive).async { [self] in
-            let next = lock.withLock {
+            let (frames, request, revision) = lock.withLock {
                 let next = queue.take()
-                if next.frame == nil && !next.requestKeyframe { busy = false }
+                if next.frames.isEmpty && !next.requestKeyframe { busy = false }
                 return next
             }
-            guard next.frame != nil || next.requestKeyframe else { return }
-            let unit = next.frame.flatMap(parse)
+            guard !frames.isEmpty || request else { return }
+            let batch = frames.map { (unit: parse($0), time: $0.time) }
             DispatchQueue.main.async { [self] in
                 // Keep draining after a discard. Never hold the queue lock
                 // across a callback (the renderer can itself trigger recovery).
                 defer { schedule() }
-                guard isCurrent(next.revision) else { return }
-                if next.requestKeyframe { onRequest() }
-                if let frame = next.frame, isCurrent(next.revision), !onVideo(unit, frame.time) {
+                guard isCurrent(revision) else { return }
+                if request { onRequest() }
+                for frame in batch {
+                    guard isCurrent(revision) else { return }
+                    if onVideo(frame.unit, frame.time) { continue }
                     lock.withLock {
-                        if !stopped && queue.revision == next.revision {
+                        if !stopped && queue.revision == revision {
                             queue.recover(requestKeyframe: false)
                         }
                     }
+                    return
                 }
             }
         }
@@ -159,11 +186,15 @@ final class IPhoneCallbacks: @unchecked Sendable {
 
     private var handle: Handle?
 
-    init?(host: String, port: UInt16, key: Data, callbacks: IPhoneCallbacks) {
+    init?(host: String, port: UInt16, key: Data, image: IPhoneImage? = nil, callbacks: IPhoneCallbacks) {
         var bridge = callbacks.bridge()
         let pointer = host.withCString { name in
             key.withUnsafeBytes { (data: UnsafeRawBufferPointer) in
-                ipd_open(name, port, data.bindMemory(to: UInt8.self).baseAddress, data.count, &bridge)
+                let bytes = data.bindMemory(to: UInt8.self).baseAddress
+                if let image {
+                    return image.withImage { ipd_mount(name, port, bytes, data.count, $0, &bridge) }
+                }
+                return ipd_open(name, port, bytes, data.count, &bridge)
             }
         }
         guard let pointer else { return nil }
@@ -180,6 +211,16 @@ final class IPhoneCallbacks: @unchecked Sendable {
 
     func requestKeyframe() {
         if let handle { ipd_request_keyframe(handle.pointer) }
+    }
+
+    func stats() -> IPhoneDirectStats {
+        var s = IPDStats()
+        if let handle { ipd_stats(handle.pointer, &s) }
+        return IPhoneDirectStats(frames: s.frames, droppedFrames: s.dropped_frames,
+                                 missingPackets: s.missing_packets, touchQueuePeak: s.touch_queue_peak,
+                                 videoBytes: s.video_bytes, firstKeyframeMs: s.first_keyframe_ms,
+                                 keyframeRequests: s.keyframe_requests, longestWaitMs: s.longest_wait_ms,
+                                 lateMs: s.late_ms, maxLateMs: s.max_late_ms, maxTouchWriteMs: s.max_touch_write_ms)
     }
 
     func close(_ done: @escaping @MainActor () -> Void) {

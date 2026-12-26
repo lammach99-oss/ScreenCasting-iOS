@@ -91,54 +91,68 @@ pub(super) struct Hid<R: ReadWrite> {
     pressed: Option<u64>,
 }
 
+// Time one HID command, including failed or cancelled writes. Button holds
+// occur between two commands and never contribute to either measurement.
+async fn write(
+    shared: &Shared,
+    command: impl Future<Output = std::result::Result<(), idevice::IdeviceError>>,
+) -> Result<()> {
+    struct Timer<'a>(&'a Shared, Instant);
+    impl Drop for Timer<'_> {
+        fn drop(&mut self) {
+            let elapsed = crate::millis(self.1.elapsed());
+            let mut stats = lock(&self.0.stats);
+            stats.max_touch_write_ms = stats.max_touch_write_ms.max(elapsed);
+        }
+    }
+    let _timer = Timer(shared, Instant::now());
+    command.await.map_err(|e| device(e, Error::Lost))
+}
+
 impl<R: ReadWrite> Hid<R> {
-    async fn release_touch(&mut self, at: Point) -> Result<()> {
-        self.screen.send_touchscreen(RELEASE, at.0, at.1, None).await
-            .map_err(|e| device(e, Error::Lost))?;
+    async fn release_touch(&mut self, shared: &Shared, at: Point) -> Result<()> {
+        write(shared, self.screen.send_touchscreen(RELEASE, at.0, at.1, None)).await?;
         self.contact = None;
         Ok(())
     }
 
-    async fn release_button(&mut self, usage: u64) -> Result<()> {
-        self.buttons.send_button(0x0c, usage, ButtonState::Up).await
-            .map_err(|e| device(e, Error::Lost))?;
+    async fn release_button(&mut self, shared: &Shared, usage: u64) -> Result<()> {
+        write(shared, self.buttons.send_button(0x0c, usage, ButtonState::Up)).await?;
         self.pressed = None;
         Ok(())
     }
 
     // Record attempted presses before polling the write. A cancelled write
     // may have reached the peer. Give each release its own deadline.
-    pub(super) async fn release(&mut self) {
+    pub(super) async fn release(&mut self, shared: &Shared) {
         if let Some(usage) = self.pressed {
-            let _ = timeout(WRITE, protect(self.release_button(usage))).await;
+            let _ = timeout(WRITE, protect(self.release_button(shared, usage))).await;
         }
         if let Some(point) = self.contact {
-            let _ = timeout(WRITE, protect(self.release_touch(point))).await;
+            let _ = timeout(WRITE, protect(self.release_touch(shared, point))).await;
         }
     }
 
-    async fn send(&mut self, event: Event) -> Result<()> {
+    async fn send(&mut self, shared: &Shared, event: Event) -> Result<()> {
         match event {
             Event::Move(_) if self.contact.is_none() => Ok(()),
             Event::Down(point) | Event::Move(point) => {
                 self.contact = Some(point);
-                self.screen.send_touchscreen(CONTACT, point.0, point.1, None).await
-                    .map_err(|e| device(e, Error::Lost))
+                write(shared, self.screen.send_touchscreen(CONTACT, point.0, point.1, None)).await
             }
-            Event::Up(point) => self.release_touch(point).await,
+            Event::Up(point) => self.release_touch(shared, point).await,
             Event::Cancel => {
                 if let Some(point) = self.contact {
-                    self.release_touch(point).await?;
+                    self.release_touch(shared, point).await?;
                 }
                 Ok(())
             }
             Event::Button(button) => {
                 let (usage, millis) = [(0x40, 80), (0x30, 200), (0xe9, 80), (0xea, 80)][button as usize];
                 self.pressed = Some(usage);
-                self.buttons.send_button(0x0c, usage, ButtonState::Down).await
-                    .map_err(|e| device(e, Error::Lost))?;
+                write(shared, self.buttons.send_button(0x0c, usage, ButtonState::Down)).await?;
                 sleep(Duration::from_millis(millis)).await;
-                self.release_button(usage).await
+                self.release_button(shared, usage).await
             }
         }
     }
@@ -161,7 +175,7 @@ pub(super) async fn run<R: ReadWrite>(shared: &Shared, hid: &mut Hid<R>) -> Resu
     loop {
         let event = lock(&shared.queue).0.pop_front();
         if let Some(event) = event {
-            timeout(Duration::from_secs(1), hid.send(event)).await.map_err(|_| Error::Lost)??;
+            timeout(Duration::from_secs(1), hid.send(shared, event)).await.map_err(|_| Error::Lost)??;
             tokio::task::yield_now().await;
         } else {
             shared.ready.notified().await;
@@ -251,6 +265,8 @@ mod tests {
     }
 
     async fn check_release(fault: Fault) {
+        let shared = Shared::default();
+        let stalled = matches!(fault, Fault::StallMove);
         let tap = matches!(fault, Fault::CancelTap);
         let states = Arc::new(Mutex::new(Vec::new()));
         let cancel = Arc::new(Notify::new());
@@ -263,15 +279,16 @@ mod tests {
             contact: None,
             pressed: None,
         };
-        hid.send(Event::Down((1, 2))).await.unwrap();
+        hid.send(&shared, Event::Down((1, 2))).await.unwrap();
         if tap {
             cancel.notified().await;
-            hid.send(Event::Cancel).await.unwrap();
+            hid.send(&shared, Event::Cancel).await.unwrap();
         } else {
-            let result = timeout(Duration::from_millis(50), hid.send(Event::Move((3, 4)))).await;
+            let result = timeout(Duration::from_millis(50), hid.send(&shared, Event::Move((3, 4)))).await;
             assert!(matches!(result, Err(_) | Ok(Err(Error::Lost))));
         }
-        hid.release().await;
+        hid.release(&shared).await;
+        if stalled { assert!(lock(&shared.stats).max_touch_write_ms >= 49); }
         assert_eq!(*states.lock().unwrap(), [CONTACT, RELEASE]);
     }
 
@@ -286,7 +303,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn button_hold_does_not_count_as_a_write() {
+        let shared = Shared::default();
+        let (client, _peer) = duplex(8192);
+        let (touch, _other) = duplex(8192);
+        let mut hid = Hid {
+            buttons: IndigoHidClient::new(RemoteXpcClient::new(client).await.unwrap()),
+            screen: UniversalHidServiceClient::new(RemoteXpcClient::new(touch).await.unwrap()),
+            contact: None,
+            pressed: None,
+        };
+        hid.send(&shared, Event::Button(1)).await.unwrap();
+        assert!(lock(&shared.stats).max_touch_write_ms < 200);
+    }
+
+    #[tokio::test]
     async fn cancel_during_home_hold_sends_button_up() {
+        let shared = Shared::default();
         let (client, mut peer) = duplex(8192);
         let (touch, _other) = duplex(8192);
         let mut hid = Hid {
@@ -297,10 +330,10 @@ mod tests {
         };
         tokio::select! {
             biased;
-            _ = hid.send(Event::Button(0)) => panic!("expected Home hold"),
+            _ = hid.send(&shared, Event::Button(0)) => panic!("expected Home hold"),
             _ = std::future::ready(()) => {}
         }
-        hid.release().await;
+        hid.release(&shared).await;
         let mut preface = [0; 24];
         peer.read_exact(&mut preface).await.unwrap();
         for state in [ButtonState::Down, ButtonState::Up] {
@@ -372,7 +405,7 @@ mod tests {
         };
         let shared = Shared::default();
         shared.streaming.store(true, SeqCst);
-        hid.send(Event::Down((1, 2))).await.unwrap();
+        hid.send(&shared, Event::Down((1, 2))).await.unwrap();
         shared.enqueue(Event::Button(0));
         tokio::select! {
             biased;
@@ -383,7 +416,7 @@ mod tests {
         for _ in 0..LIMIT { shared.enqueue(Event::Button(0)); }
         shared.enqueue(Event::Cancel);
         assert!(shared.failed.load(SeqCst));
-        hid.release().await;
+        hid.release(&shared).await;
         assert!(hid.pressed.is_none() && hid.contact.is_none());
         assert_eq!(*states.lock().unwrap(), [CONTACT, RELEASE]);
         assert!(lock(&shared.queue).is_empty());

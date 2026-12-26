@@ -488,6 +488,8 @@ final class ConnectionJournal {
         case failure(StaticString, StaticString)
         case networkError(NWError)
         case appState(StaticString)
+        case iPhoneDirect(StaticString)
+        case iPhoneDirectStats(IPhoneDirectStats)
         case udpLane(RemoteUdpLane.JournalState, RemoteUdpLane.Reason)
         case phoneReceive(PhoneReceive)
 
@@ -553,6 +555,15 @@ final class ConnectionJournal {
             case .udpLane(let state, let reason): return "udp_lane state=\(state.rawValue) reason=\(reason.rawValue)"
             case .phoneReceive(let receipt): return "remote_rx event=\(receipt.name) \(receipt.details)"
             case .appState(let state): return "app_state state=\(state)"
+            case .iPhoneDirect(let line): return "\(line)"
+            case .iPhoneDirectStats(let s):
+                return "iphone_direct_stats frames=\(s.frames) dropped_frames=\(s.droppedFrames)" +
+                    " missing_packets=\(s.missingPackets) touch_queue_peak=\(s.touchQueuePeak)" +
+                    " video_bytes=\(s.videoBytes) first_keyframe_ms=\(s.firstKeyframeMs)" +
+                    " keyframe_requests=\(s.keyframeRequests) longest_wait_ms=\(s.longestWaitMs)" +
+                    " late_ms=\(s.lateMs) max_late_ms=\(s.maxLateMs) max_touch_write_ms=\(s.maxTouchWriteMs)" +
+                    " queue_overflows=\(s.queueOverflows) recoveries=\(s.recoveries)" +
+                    " largest_batch=\(s.largestBatch) refused_touches=\(s.refusedTouches) final=\(s.isFinal)"
             }
         }
     }
@@ -952,7 +963,8 @@ final class TransportTelemetry {
         sequenceReporter.record(LocalStageRecord(
             clockDomain: "ipad",
             stage: .firstPacketReceived,
-            monotonicTime: receivedAt - receiveDurationMs / 1_000.0,
+            // Rounding can put a start at time zero just below it.
+            monotonicTime: max(0, receivedAt - receiveDurationMs / 1_000.0),
             dimensions: dimensions))
         sequenceReporter.record(LocalStageRecord(
             clockDomain: "ipad",
