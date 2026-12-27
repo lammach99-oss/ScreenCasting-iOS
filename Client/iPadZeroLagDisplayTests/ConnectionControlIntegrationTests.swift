@@ -7,6 +7,101 @@ import Darwin
 
 final class ConnectionControlIntegrationTests: XCTestCase {
     #if targetEnvironment(simulator)
+    func testCastingStopFollowsActiveWriteAndCannotCancelReplacement() throws {
+        let network = NetworkManager(capabilities: .init(family: .pad))
+        defer { network.stopForTesting() }
+        var writes: [Data] = [], completions: [(NWError?) -> Void] = []
+        var cancelled: [NWConnection] = []
+        var deadline: DispatchWorkItem?
+        network.controlSendForAudioTesting = { writes.append($0); completions.append($1) }
+        network.wifiSocketForTesting = (start: { _, _ in }, cancel: { cancelled.append($0) })
+        network.scheduleConnectionWorkForTesting = { delay, work in
+            XCTAssertEqual(delay, 0.25)
+            deadline = work
+        }
+        let old = network.simulateCommittedWifiSessionForTesting()
+        network.beginTransferWriterForTesting()
+        network.enqueueControlForHoldTesting(WireMessageType.ping.rawValue)
+        network.enqueueControlForHoldTesting(WireMessageType.pong.rawValue)
+        network.stopForTesting()
+        let stopped = network.wifiSessionSnapshotForTesting()
+        XCTAssertNil(stopped.connection)
+        XCTAssertNil(stopped.committedGeneration)
+        XCTAssertGreaterThan(stopped.generation, old.generation)
+        XCTAssertEqual(writes.map { $0[5] }, [6])
+        XCTAssertTrue(cancelled.isEmpty)
+        let replacement = network.simulateCommittedWifiSessionForTesting(remote: true)
+        network.beginTransferWriterForTesting()
+        network.enqueueControlForHoldTesting(WireMessageType.ping.rawValue)
+        XCTAssertEqual(writes.map { $0[5] }, [6, 6])
+        try XCTUnwrap(completions.first)(nil)
+        network.networkQueueForTesting.sync {}
+        XCTAssertEqual(writes.map { $0[5] }, [6, 6, 145])
+        let packet = try XCTUnwrap(writes.last)
+        XCTAssertEqual(packet.count, WireProtocol.headerSize)
+        XCTAssertEqual(packet.dropFirst(6), Data(count: 10))
+        XCTAssertTrue(cancelled.isEmpty)
+        try XCTUnwrap(completions.last)(nil)
+        network.networkQueueForTesting.sync {}
+        XCTAssertTrue(cancelled.first === old.connection)
+        network.networkQueueForTesting.sync { deadline?.perform() }
+        XCTAssertEqual(cancelled.count, 1)
+        XCTAssertTrue(network.wifiSessionSnapshotForTesting().connection === replacement.connection)
+        XCTAssertEqual(ConnectionJournal.Event.castingStop("sent").fields, "casting_stop result=sent")
+    }
+
+    func testBlockedWriterCannotSendStopAfterDeadlineOrBlockNewDial() throws {
+        let network = NetworkManager()
+        defer { network.stopForTesting() }
+        network.installTrustedHostStoresForTesting(credentials: TargetBacking(), pins: TargetBacking())
+        var writes: [UInt8] = [], dials: [NWEndpoint] = []
+        var release: ((NWError?) -> Void)?
+        var deadline: DispatchWorkItem?
+        var cancelled: NWConnection?
+        network.controlSendForAudioTesting = { writes.append($0[5]); release = $1 }
+        network.wifiSocketForTesting = (start: { _, _ in }, cancel: { cancelled = $0 })
+        network.scheduleConnectionWorkForTesting = { _, work in deadline = work }
+        network.dialForTesting = { endpoint, _ in dials.append(endpoint) }
+        let old = network.simulateCommittedWifiSessionForTesting()
+        network.beginTransferWriterForTesting()
+        network.enqueueControlForHoldTesting(WireMessageType.ping.rawValue)
+        network.stop()
+        let remote = NWEndpoint.hostPort(host: .ipv4(.loopback), port: 27020)
+        network.connect(to: remote)
+        network.networkQueueForTesting.sync {}
+        XCTAssertEqual(dials, [remote])
+        XCTAssertNil(cancelled)
+        let timeout = try XCTUnwrap(deadline)
+        network.networkQueueForTesting.sync { timeout.perform() }
+        XCTAssertTrue(cancelled === old.connection)
+        try XCTUnwrap(release)(nil)
+        network.networkQueueForTesting.sync {}
+        XCTAssertEqual(writes, [6])
+    }
+
+    func testCastingStopTimeoutCancelsOnlyOnceAndRemoteStopDoesNotSend() throws {
+        let network = NetworkManager(capabilities: .init(family: .pad))
+        var writes: [UInt8] = [], cancelled: [NWConnection] = []
+        var complete: ((NWError?) -> Void)?
+        var deadline: DispatchWorkItem?
+        network.controlSendForAudioTesting = { writes.append($0[5]); complete = $1 }
+        network.wifiSocketForTesting = (start: { _, _ in }, cancel: { cancelled.append($0) })
+        network.scheduleConnectionWorkForTesting = { _, work in deadline = work }
+        let old = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS)
+        network.stopForTesting()
+        XCTAssertEqual(writes, [145])
+        XCTAssertTrue(cancelled.isEmpty)
+        let timeout = try XCTUnwrap(deadline)
+        network.networkQueueForTesting.sync { timeout.perform() }
+        XCTAssertTrue(cancelled.first === old.connection)
+        try XCTUnwrap(complete)(nil)
+        _ = network.simulateCommittedWifiSessionForTesting(remote: true)
+        network.stopForTesting()
+        XCTAssertEqual(cancelled.count, 1)
+        XCTAssertEqual(writes, [145])
+        XCTAssertEqual(ConnectionJournal.Event.castingStop("timeout").fields, "casting_stop result=timeout")
+    }
+
     @MainActor func testRemoteRetryReplacesWaitingBrowser() async throws {
         let browser = PhoneBrowser()
         var starts = 0
@@ -46,9 +141,17 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         func delete(fingerprint: String) -> Bool { values.removeValue(forKey: fingerprint); return true }
     }
 
+    private func savedPins(_ endpoint: NWEndpoint) -> TargetBacking {
+        let pins = TargetBacking()
+        let credential = ConnectionControlProtocolTests.usbCredential
+        XCTAssertTrue(TrustedHostFingerprintStore(backing: pins).save(credential.fingerprint,
+            endpoint: endpoint, hostID: credential.hostID))
+        return pins
+    }
+
     @MainActor private func beginRemoteAuthentication(_ network: NetworkManager, _ writes: Writes,
-        target: Bool, endpoint: NWEndpoint = .service(name: UUID().uuidString,
-            type: RemoteSessionPolicy.remoteServiceType, domain: "", interface: nil)) async -> UInt64 {
+        target: Bool, pins: TargetBacking = TargetBacking(), endpoint: NWEndpoint = .service(name: UUID().uuidString,
+            type: RemoteSessionPolicy.remoteServiceType, domain: "", interface: nil), proof: Bool = false) async -> UInt64 {
         let credentials = TargetBacking()
         let credential = ConnectionControlProtocolTests.usbCredential
         XCTAssertTrue(TrustedHostCredentialStore(backing: credentials).save(credential))
@@ -56,10 +159,15 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
         network.beginTransferWriterForTesting()
         network.configureAuthenticationForTesting(confirmed: true, fingerprint: credential.fingerprint,
-            endpoint: endpoint, credentials: credentials, pins: TargetBacking(), target: target)
+            endpoint: endpoint, credentials: credentials, pins: pins, target: target)
         await drain(network)
         let hello: WireMessageType = target ? .targetHello : .clientHello
         XCTAssertEqual(writes.snapshot.map { $0[5] }, [hello.rawValue])
+        if proof {
+            network.receiveIdentityWireForTesting(type: .trustedDeviceChallenge, payload: ConnectionControlProtocolTests.usbChallenge)
+            await drain(network)
+            XCTAssertEqual(writes.snapshot.map { $0[5] }, [hello.rawValue, WireMessageType.trustedDeviceProof.rawValue])
+        }
         return owner.generation
     }
 
@@ -76,6 +184,217 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         network.installTrustedHostStoresForTesting(credentials: TargetBacking(), pins: TargetBacking())
         network.reconnectRouteForTesting = { endpoint, _ in route(endpoint) }
         return network
+    }
+
+    @MainActor func testPadTimeoutRetriesChosenPCRoleWithoutReplacingSavedTarget() async throws {
+        let cases: [(UInt16, UInt16)] = [(27015, 27020), (27020, 27015), (27020, 27020)]
+        for (savedPort, chosenPort) in cases {
+            let suite = UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let saved = WifiReconnectTarget.hostPort(host: UUID().uuidString, port: savedPort)
+            WifiReconnectTargetStore.save(saved, defaults: defaults)
+            let chosen = NWEndpoint.hostPort(host: .ipv4(.loopback), port: try XCTUnwrap(NWEndpoint.Port(rawValue: chosenPort)))
+            let network = NetworkManager(userDefaults: defaults)
+            defer { network.stopForTesting() }
+            network.installTrustedHostStoresForTesting(credentials: TargetBacking(), pins: savedPins(chosen))
+            let dial = PhoneDial(network)
+            network.connect(to: chosen)
+            await drain(network)
+            try dial.timeoutAndRetry(network)
+            try dial.timeoutAndRetry(network)
+            XCTAssertEqual(dial.attempts, [chosen, chosen, chosen])
+            let read = DispatchSemaphore(value: 0)
+            network.networkQueueForTesting.async {
+                XCTAssertEqual(read.wait(timeout: .now() + 2), .success)
+            }
+            XCTAssertEqual(network.dashboardSavedPeer?.endpoint, chosen)
+            read.signal()
+            XCTAssertEqual(WifiReconnectTargetStore.load(defaults: defaults), saved)
+            network.stopForTesting()
+            XCTAssertEqual(network.dashboardReconnectTarget, saved)
+        }
+    }
+
+    @MainActor func testUnpinnedDialNeverAutoRetriesOrHidesSavedPC() async throws {
+        for hasSaved in [false, true] {
+            let suite = UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let saved = hasSaved ? try saveRemoteEndpoint(defaults) : nil
+            let cast = NWEndpoint.hostPort(host: .ipv4(.loopback), port: 27015)
+            let network = NetworkManager(userDefaults: defaults)
+            defer { network.stopForTesting() }
+            let pins = saved.map { savedPins($0) } ?? TargetBacking()
+            network.installTrustedHostStoresForTesting(credentials: TargetBacking(), pins: pins)
+            var dials: [NWEndpoint] = []
+            network.dialForTesting = { endpoint, _ in dials.append(endpoint) }
+            network.scheduleConnectionWorkForTesting = { _, _ in XCTFail("Unpinned dial scheduled a retry") }
+            network.connect(to: cast)
+            network.reportRouteStreamLossForTesting()
+            network.applicationDidBecomeActive()
+            network.connectDiscoveredHostIfNeeded(cast)
+            await drain(network)
+            XCTAssertEqual(dials, [cast])
+            XCTAssertEqual(network.autoReconnectAttempt, 0)
+            XCTAssertEqual(network.hasReconnectTarget, hasSaved)
+            XCTAssertEqual(network.dashboardReconnectTarget?.endpoint, saved)
+            XCTAssertEqual(network.dashboardSavedPeer?.endpoint, saved)
+            network.reconnectLastPC()
+            await drain(network)
+            XCTAssertEqual(dials, [cast] + [saved].compactMap { $0 })
+        }
+    }
+
+    @MainActor func testUnconfirmedRefusalCannotDisableReconnect() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let remote = try saveRemoteEndpoint(defaults)
+        var routes: [NWEndpoint] = []
+        let network = resumeManager(defaults) { routes.append($0) }
+        defer { network.stopForTesting() }
+        network.dialForTesting = { _, _ in }
+        network.connect(to: remote)
+        network.configureAuthenticationForTesting(confirmed: false, fingerprint: UUID().uuidString,
+            endpoint: remote, credentials: TargetBacking(), pins: savedPins(remote))
+        network.receiveIdentityWireForTesting(type: .authResult,
+            payload: Data([0]) + Data(RemoteAccessRefusal.remoteDisabled.rawValue.utf8))
+        await drain(network)
+        XCTAssertEqual(network.connectionState, .disconnected(reason: "Unexpected authentication stage."))
+        XCTAssertEqual(routes, [remote])
+    }
+
+    @MainActor func testRefusedRemoteStaysDisconnectedUntilRemoteRetry() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let cast = NWEndpoint.hostPort(host: .ipv4(.loopback), port: 27015)
+        let remote = NWEndpoint.hostPort(host: .ipv4(.loopback), port: 27020)
+        WifiReconnectTargetStore.save(try XCTUnwrap(WifiReconnectTargetPolicy.target(from: cast)), defaults: defaults)
+        var routes: [NWEndpoint] = []
+        let network = resumeManager(defaults) { routes.append($0) }
+        defer { network.stopForTesting() }
+        network.dialForTesting = { _, _ in }
+        network.connect(to: remote)
+        _ = await beginRemoteAuthentication(network, Writes(), target: false, pins: savedPins(remote), endpoint: remote, proof: true)
+        let refusal = "This PC is casting. Stop casting on the PC to control it remotely."
+        network.receiveIdentityWireForTesting(type: .authResult, payload: Data([0]) + Data(refusal.utf8))
+        network.applicationDidBecomeActive()
+        network.connectDiscoveredHostIfNeeded(cast)
+        await drain(network)
+        XCTAssertTrue(routes.isEmpty)
+        XCTAssertEqual(network.autoReconnectAttempt, 0)
+        let message = "This PC is casting to another device. Stop casting on the PC, then try again."
+        XCTAssertEqual(network.connectionState, .disconnected(reason: message))
+        let status = DashboardTab.remoteControl.status(state: network.connectionState, pcName: nil,
+            discoveredCount: 0, reconnectAttempt: network.autoReconnectAttempt, usb: false,
+            savedTarget: network.dashboardReconnectTarget, available: network.hasReconnectTarget, tailnetTarget: false)
+        XCTAssertEqual(status?.action, .retry)
+        XCTAssertEqual(status?.detail, message)
+        let peer = try XCTUnwrap(network.dashboardSavedPeer)
+        network.reconnectLastPC(ifCurrent: peer)
+        network.reconnectLastPC()
+        await drain(network)
+        XCTAssertEqual(routes, [remote, remote])
+        XCTAssertEqual(WifiReconnectTargetStore.load(defaults: defaults)?.endpoint, cast)
+        network.forgetTrustedHost(.init(peer: peer, saved: peer))
+        await drain(network)
+        XCTAssertEqual(network.dashboardSavedPeer?.endpoint, cast)
+        XCTAssertEqual(WifiReconnectTargetStore.load(defaults: defaults)?.endpoint, cast)
+    }
+
+    @MainActor func testBusyRemoteRetriesWithoutSavedPC() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let remote = NWEndpoint.hostPort(host: .ipv4(.loopback), port: 27020)
+        let network = NetworkManager(userDefaults: defaults, capabilities: .init(family: .pad))
+        defer { network.stopForTesting() }
+        let pins = savedPins(remote)
+        network.installTrustedHostStoresForTesting(credentials: TargetBacking(), pins: pins)
+        var dials: [NWEndpoint] = [], delays: [TimeInterval] = []
+        var retry: DispatchWorkItem?
+        network.dialForTesting = { endpoint, _ in dials.append(endpoint) }
+        network.scheduleConnectionWorkForTesting = { delay, item in delays.append(delay); retry = item }
+        network.connect(to: remote)
+        network.reconnectAttemptForTesting = 6 // Earlier offline attempts do not spend the busy retries.
+        let busy = Data([0]) + Data("The PC's screen is busy.".utf8)
+        for _ in 0..<5 {
+            _ = await beginRemoteAuthentication(network, Writes(), target: false, pins: pins, endpoint: remote, proof: true)
+            network.receiveIdentityWireForTesting(type: .authResult, payload: busy)
+            let work = try XCTUnwrap(retry)
+            retry = nil
+            network.networkQueueForTesting.sync { work.perform() }
+        }
+        XCTAssertEqual(dials, Array(repeating: remote, count: 6))
+        _ = await beginRemoteAuthentication(network, Writes(), target: false, pins: pins, endpoint: remote, proof: true)
+        network.receiveIdentityWireForTesting(type: .authResult, payload: busy)
+        network.applicationDidBecomeActive()
+        await drain(network)
+        XCTAssertEqual(delays, [1, 2, 5, 5, 5])
+        XCTAssertNil(retry)
+        XCTAssertEqual(network.autoReconnectAttempt, 0)
+        let status = DashboardTab.remoteControl.status(state: network.connectionState, pcName: nil,
+            discoveredCount: 0, reconnectAttempt: network.autoReconnectAttempt, usb: false,
+            savedTarget: network.dashboardReconnectTarget, available: network.hasReconnectTarget, tailnetTarget: false)
+        XCTAssertEqual(status?.detail, "The PC's screen is busy. Try again shortly.")
+        XCTAssertEqual(status?.action, .retry)
+        XCTAssertNil(WifiReconnectTargetStore.load(defaults: defaults))
+        network.reconnectLastPC(ifCurrent: try XCTUnwrap(network.dashboardSavedPeer))
+        await drain(network)
+        XCTAssertEqual(dials, Array(repeating: remote, count: 7))
+        XCTAssertEqual(network.reconnectAttemptForTesting, 0)
+        _ = await beginRemoteAuthentication(network, Writes(), target: false, pins: pins, endpoint: remote, proof: true)
+        network.receiveIdentityWireForTesting(type: .authResult, payload: busy)
+        XCTAssertEqual(delays, [1, 2, 5, 5, 5, 1])
+    }
+
+    @MainActor func testBusyRemoteRetriesAfterAnEarlierPickerAttempt() async throws {
+        for savedReconnect in [false, true] {
+            let suite = UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let remote = try saveRemoteEndpoint(defaults)
+            defaults.set(true, forKey: "ScreenCasting.wifi.savedRemoteRequiresSelection.v1")
+            let network = NetworkManager(userDefaults: defaults, capabilities: .init(family: .pad))
+            defer { network.stopForTesting() }
+            let pins = savedPins(remote)
+            network.installTrustedHostStoresForTesting(credentials: TargetBacking(), pins: pins)
+            var dials: [NWEndpoint] = []
+            var retry: DispatchWorkItem?
+            network.dialForTesting = { endpoint, _ in dials.append(endpoint) }
+            network.scheduleConnectionWorkForTesting = { _, item in retry = item }
+            if savedReconnect { network.reconnectLastPC(ifCurrent: try XCTUnwrap(network.dashboardSavedPeer)) }
+            else { network.connect(to: remote) }
+            await drain(network)
+            _ = await beginRemoteAuthentication(network, Writes(), target: false, pins: pins, endpoint: remote, proof: true)
+            network.receiveIdentityWireForTesting(type: .authResult,
+                payload: Data([0]) + Data(RemoteAccessRefusal.screenBusy.rawValue.utf8))
+            let work = try XCTUnwrap(retry)
+            network.networkQueueForTesting.sync { work.perform() }
+            XCTAssertEqual(dials, [remote, remote])
+        }
+    }
+
+    func testFreshDialManualRetryAndStopResetAttempts() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let remote = try saveRemoteEndpoint(defaults)
+        let network = NetworkManager(userDefaults: defaults)
+        defer { network.stopForTesting() }
+        network.installTrustedHostStoresForTesting(credentials: TargetBacking(), pins: savedPins(remote))
+        network.dialForTesting = { _, _ in }
+        network.reconnectAttemptForTesting = 4
+        network.connect(to: remote)
+        XCTAssertEqual(network.reconnectAttemptForTesting, 0)
+        network.reconnectAttemptForTesting = 3
+        network.stopForTesting()
+        XCTAssertEqual(network.reconnectAttemptForTesting, 0)
+        network.reconnectAttemptForTesting = 2
+        network.reconnectLastPC()
+        XCTAssertEqual(network.reconnectAttemptForTesting, 0)
     }
 
     @MainActor func testClassicRemoteDropReconnectsWithPickerEnabled() async throws {

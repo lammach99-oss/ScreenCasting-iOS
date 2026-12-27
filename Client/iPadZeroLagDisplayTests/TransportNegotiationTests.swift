@@ -422,6 +422,36 @@ final class PairingReconnectRegressionTests: XCTestCase {
         XCTAssertTrue(manager.hasActiveTransfer)
     }
 
+    func testWifiRecoveryRetriesCastingDespiteSavedRemoteForSamePC() throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network
+        let cast = NWEndpoint.hostPort(host: .ipv4(.loopback), port: 27015)
+        fixture.pair(cast, identity: 1)
+        fixture.pair(videoEndpoint, identity: 1)
+        try fixture.saveTarget(videoEndpoint)
+        var failed = ConnectionSwitchState()
+        failed.cancel(reason: .connectionLost)
+        var dials: [NWEndpoint] = []
+        network.dialForTesting = { endpoint, _ in dials.append(endpoint) }
+        network.stageConnectionPresentationForTesting(state: failed, request: 1, receivedAt: 0)
+        network.reconnectConnectionOverWifi()
+        network.networkQueueForTesting.sync {}
+        XCTAssertTrue(dials.isEmpty)
+
+        network.seedRouteEndpointForTesting()
+        network.reconnectConnectionOverWifi()
+        network.networkQueueForTesting.sync {}
+        XCTAssertEqual(dials, [cast])
+        var retry: DispatchWorkItem?
+        network.scheduleConnectionWorkForTesting = { _, item in retry = item }
+        network.reportRouteStreamLossForTesting()
+        let work = try XCTUnwrap(retry)
+        network.networkQueueForTesting.sync { work.perform() }
+        XCTAssertEqual(dials, [cast, cast])
+        XCTAssertEqual(WifiReconnectTargetStore.load(defaults: fixture.defaults)?.endpoint, videoEndpoint)
+    }
+
     @MainActor func testWifiRecoveryDoesNotRetireIncomingTransferWithoutConfirmation() async throws {
         let (fixture, cleanup) = try videoFixture()
         defer { cleanup() }
@@ -1122,6 +1152,7 @@ final class PairingReconnectRegressionTests: XCTestCase {
             defer { cleanup() }
             let network = fixture.network
             try fixture.saveTarget(videoEndpoint)
+            fixture.pair(videoEndpoint, identity: 1)
             let retry = expectation(description: "Reconnect to saved Remote endpoint")
             let endpoint = videoEndpoint
             network.reconnectRouteForTesting = { target, _ in
@@ -1191,7 +1222,9 @@ final class PairingReconnectRegressionTests: XCTestCase {
             let credential = fixture.pair(endpoint, identity: 1)
             try fixture.saveTarget(endpoint)
             let sent = expectation(description: "Fake host receives Forget")
+            let stopped = expectation(description: "Forget ends the committed cast")
             fixture.network.controlSendForAudioTesting = { bytes, complete in
+                if bytes[5] == WireMessageType.castingStop.rawValue { stopped.fulfill() }
                 if bytes[5] == WireMessageType.forgetDevice.rawValue {
                     XCTAssertEqual(Data(bytes.dropFirst(WireProtocol.headerSize)), Data([1]) + credential.deviceID)
                     sent.fulfill()
@@ -1208,6 +1241,7 @@ final class PairingReconnectRegressionTests: XCTestCase {
             XCTAssertTrue(fixture.isPaired(credential), "A malformed reply cannot settle Forget")
             fixture.network.receiveIdentityWireForTesting(type: .forgetDeviceResult,
                 payload: Data([1, accepted ? 1 : 0]))
+            await fulfillment(of: [stopped], timeout: 2)
             await drainMainQueue()
             XCTAssertFalse(fixture.isPaired(credential))
             XCTAssertFalse(fixture.network.hasReconnectTarget)
@@ -1919,6 +1953,29 @@ final class AuthenticationStageRegressionTests: XCTestCase {
             XCTAssertFalse(auth.mayPersistPairing)
             XCTAssertFalse(auth.sentHello())
         }
+    }
+    func testAccessRefusalRequiresConfirmedIdentityAndOutstandingRequest() {
+        var auth = WifiAuthenticationState()
+        auth.begin(confirmed: false)
+        XCTAssertFalse(auth.canReceiveAccessRefusal(confirmed: false, confirmationRequired: true))
+        XCTAssertTrue(auth.confirm())
+        XCTAssertFalse(auth.canReceiveAccessRefusal(confirmed: true, confirmationRequired: false))
+        XCTAssertTrue(auth.sentHello())
+        XCTAssertFalse(auth.canReceiveAccessRefusal(confirmed: false, confirmationRequired: false))
+        XCTAssertFalse(auth.canReceiveAccessRefusal(confirmed: true, confirmationRequired: true))
+        XCTAssertTrue(auth.canReceiveAccessRefusal(confirmed: true, confirmationRequired: false))
+        XCTAssertTrue(auth.receive(.pairingRequired))
+        XCTAssertFalse(auth.canReceiveAccessRefusal(confirmed: true, confirmationRequired: false))
+        XCTAssertTrue(auth.sentPIN())
+        XCTAssertTrue(auth.canReceiveAccessRefusal(confirmed: true, confirmationRequired: false))
+        auth.begin(confirmed: true)
+        XCTAssertTrue(auth.sentHello()); XCTAssertTrue(auth.receive(.trustedDeviceChallenge))
+        XCTAssertFalse(auth.canReceiveAccessRefusal(confirmed: true, confirmationRequired: false))
+        XCTAssertTrue(auth.sentProof())
+        XCTAssertTrue(auth.canReceiveAccessRefusal(confirmed: true, confirmationRequired: false))
+        XCTAssertFalse(auth.canReceiveAccessRefusal(confirmed: false, confirmationRequired: true))
+        XCTAssertTrue(auth.receive(.authResult, accepted: true))
+        XCTAssertFalse(auth.canReceiveAccessRefusal(confirmed: true, confirmationRequired: false))
     }
     func testPINAndProofResultsRequireTheirOwnRequestsAndAreOneUse() {
         var auth = WifiAuthenticationState(); auth.begin(confirmed: true)
@@ -2861,6 +2918,40 @@ final class WifiTransportNegotiationTests: XCTestCase {
 }
 
 final class TrustedReconnectPolicyTests: XCTestCase {
+    func testRemoteRefusalsOnlyRetryTransientScreenContention() {
+        XCTAssertEqual(RemoteAccessRefusal(rawValue: "This PC is casting. Stop casting on the PC to control it remotely.")?.retry, false)
+        XCTAssertEqual(RemoteAccessRefusal(rawValue: "Remote control is off.")?.retry, false)
+        XCTAssertEqual(RemoteAccessRefusal(rawValue: "Pairing is closed on this PC.")?.retry, false)
+        XCTAssertEqual(RemoteAccessRefusal(rawValue: "The PC's screen is busy.")?.retry, true)
+        XCTAssertEqual(RemoteAccessRefusal(rawValue: "Target selection required.")?.retry, false)
+        XCTAssertEqual(RemoteAccessRefusal(rawValue: "Pairing could not be saved. Check the trusted-device store on the host.")?.retry, false)
+        XCTAssertNil(RemoteAccessRefusal(rawValue: "Incorrect PIN."))
+        XCTAssertNil(RemoteAccessRefusal(rawValue: UUID().uuidString))
+    }
+
+    func testBusyScreenBackoffEndsAfterFiveRetriesWhileOfflineBackoffContinues() {
+        let delays: [TimeInterval?] = [1, 2, 5, 5, 5, nil, nil]
+        for (attempt, delay) in delays.enumerated() {
+            XCTAssertEqual(TrustedReconnectPolicy.busyDelay(forAttempt: attempt), delay)
+        }
+        XCTAssertEqual(TrustedReconnectPolicy.delay(forAttempt: 0), 0)
+        XCTAssertEqual(TrustedReconnectPolicy.delay(forAttempt: 1), 0.25)
+        XCTAssertEqual(TrustedReconnectPolicy.delay(forAttempt: 8), 5)
+    }
+
+    func testOnlyCommittedWifiCastingSendsStop() {
+        XCTAssertEqual(WireMessageType.castingStop.rawValue, 145)
+        func sends(_ committed: UInt64?, usb: Bool = false, remote: Bool = false) -> Bool {
+            WifiLifecyclePolicy.shouldSendCastingStop(isUSB: usb, remote: remote,
+                committedGeneration: committed, currentGeneration: 7)
+        }
+        XCTAssertTrue(sends(7))
+        XCTAssertFalse(sends(nil))
+        XCTAssertFalse(sends(6))
+        XCTAssertFalse(sends(7, usb: true))
+        XCTAssertFalse(sends(7, remote: true))
+    }
+
     func testFreshLaunchDoesNotAutoReconnect() {
         XCTAssertFalse(
             TrustedReconnectPolicy.shouldSchedule(
@@ -3063,6 +3154,18 @@ final class WifiReconnectTargetTests: XCTestCase {
         let expected = WifiReconnectTarget.hostPort(host: "10.0.0.2", port: 27015)
         WifiReconnectTargetStore.save(expected, defaults: defaults)
         XCTAssertEqual(WifiReconnectTargetStore.load(defaults: defaults), expected)
+    }
+
+    func testUnpinnedDialOnlyFallsBackForManualRetry() {
+        let saved = WifiReconnectTarget.hostPort(host: UUID().uuidString, port: 27020)
+        let dial = WifiReconnectTarget.hostPort(host: UUID().uuidString, port: 27015)
+        for automatic in [true, false] {
+            XCTAssertEqual(WifiReconnectTargetSelection.retry(dial, pinned: false, automatic: automatic, saved: saved),
+                           automatic ? nil : saved)
+            XCTAssertEqual(WifiReconnectTargetSelection.retry(dial, pinned: true, automatic: automatic, saved: saved), dial)
+            XCTAssertEqual(WifiReconnectTargetSelection.retry(nil, pinned: false, automatic: automatic, saved: saved),
+                           automatic ? nil : saved)
+        }
     }
 
     func testStructuredReconnectTargetWinsOverStaleLegacyHost() {

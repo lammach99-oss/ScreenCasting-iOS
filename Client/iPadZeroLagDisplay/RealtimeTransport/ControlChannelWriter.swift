@@ -44,6 +44,7 @@ final class ControlChannelWriter {
     private var pending: [Pending] = []
     private var sending = false
     private var activeSendID: UInt64 = 0
+    private var writes = DispatchGroup()
     private var inFlight: Pending?
     private var generation: UInt64 = 0
 
@@ -171,7 +172,9 @@ final class ControlChannelWriter {
         inFlight = next
         activeSendID &+= 1
         let sendID = activeSendID
-        sender(next.data, next.diagnostic) { [weak self] error in
+        writes.enter()
+        sender(next.data, next.diagnostic) { [weak self, writes] error in
+            writes.leave()
             guard let self else { return }
             self.queue.async {
                 guard self.sending, self.activeSendID == sendID, let item = self.inFlight else { return }
@@ -237,9 +240,17 @@ final class ControlChannelWriter {
         for item in discarded { item.completion?(.posix(.ECANCELED)) }
     }
 
+    /// The final write owns the retired socket and never waits for its replacement.
+    func afterCurrentWrite(_ write: @escaping () -> Void) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        if sending { writes.notify(queue: queue, execute: write) }
+        else { write() }
+    }
+
     /// Use only after retiring the underlying connection. Ordinary cancel()
     /// retains serialization when the same socket may still be in use.
     func abandonConnection() {
+        writes = DispatchGroup()
         cancel(abandon: true)
     }
 

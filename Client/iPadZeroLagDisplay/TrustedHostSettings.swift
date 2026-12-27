@@ -269,6 +269,10 @@ struct WifiAuthenticationState {
     mutating func sentHello() -> Bool { guard stage == .ready else { return false }; stage = .hello; return true }
     mutating func sentPIN() -> Bool { guard stage == .pin else { return false }; stage = .pinResult; return true }
     mutating func sentProof() -> Bool { guard stage == .challenge else { return false }; stage = .proofResult; return true }
+    /// The PC can refuse access right after the hello, or after it checked the PIN or the pairing proof.
+    func canReceiveAccessRefusal(confirmed: Bool, confirmationRequired: Bool) -> Bool {
+        confirmed && !confirmationRequired && [.hello, .pinResult, .proofResult].contains(stage)
+    }
     var mayPersistPairing: Bool { stage == .paired }
     mutating func receive(_ type: WireMessageType, accepted: Bool = false) -> Bool {
         switch (stage, type) {
@@ -286,8 +290,35 @@ struct WifiAuthenticationState {
     }
 }
 
+enum RemoteAccessRefusal: String {
+    case casting = "This PC is casting. Stop casting on the PC to control it remotely."
+    case screenBusy = "The PC's screen is busy."
+    case remoteDisabled = "Remote control is off."
+    case pairingClosed = "Pairing is closed on this PC."
+    case selectionRequired = "Target selection required."
+    case pairingNotSaved = "Pairing could not be saved. Check the trusted-device store on the host."
+
+    var retry: Bool { self == .screenBusy }
+
+    var message: String {
+        switch self {
+        case .casting: return "This PC is casting to another device. Stop casting on the PC, then try again."
+        case .screenBusy: return "The PC's screen is busy. Try again shortly."
+        case .remoteDisabled: return "Remote control is off. Turn it on at the PC, then try again."
+        case .pairingClosed: return "Pairing is closed on this PC. Open pairing on the PC, then try again."
+        case .selectionRequired: return "Choose a screen on this PC to control it."
+        case .pairingNotSaved: return "The PC could not save the pairing. Check the PC, then try again."
+        }
+    }
+}
+
 enum TrustedReconnectPolicy {
     private static let delays: [TimeInterval] = [0, 0.25, 1, 2, 5]
+
+    static func busyDelay(forAttempt attempt: Int) -> TimeInterval? {
+        let delays: [TimeInterval] = [1, 2, 5, 5, 5]
+        return delays.indices.contains(attempt) ? delays[attempt] : nil
+    }
 
     static func delay(forAttempt attempt: Int) -> TimeInterval {
         delays[min(max(attempt, 0), delays.count - 1)]
@@ -317,6 +348,11 @@ enum RecentWifiResumePolicy {
 
 enum WifiLifecyclePolicy {
     static let backgroundGrace: TimeInterval = 5
+
+    static func shouldSendCastingStop(isUSB: Bool, remote: Bool,
+                                      committedGeneration: UInt64?, currentGeneration: UInt64) -> Bool {
+        !isUSB && !remote && committedGeneration == currentGeneration
+    }
 
     static func shouldTearDownAfterGrace(
         isForegroundActive: Bool,
@@ -467,6 +503,12 @@ enum WifiReconnectTargetPolicy {
 }
 
 enum WifiReconnectTargetSelection {
+    static func retry(_ dial: WifiReconnectTarget?, pinned: Bool, automatic: Bool,
+                      saved: @autoclosure () -> WifiReconnectTarget?) -> WifiReconnectTarget? {
+        if pinned { return dial }
+        return automatic ? nil : saved()
+    }
+
     static func preferred(
         structured: WifiReconnectTarget?,
         legacyHost: String?

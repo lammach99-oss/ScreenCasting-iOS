@@ -270,6 +270,8 @@ public class NetworkManager: ObservableObject {
     }
     private var reconnectEnabled = false
     private var reconnectAttempt = 0
+    private var busyRetryCount = 0
+    private var busyRetryDelay: TimeInterval?
     private var reconnectWorkItem: DispatchWorkItem?
     private var wifiBackgroundDisconnectWorkItem: DispatchWorkItem?
     private var wifiLifecycleTransitionGeneration: UInt64?
@@ -1480,6 +1482,13 @@ public class NetworkManager: ObservableObject {
     public let role: RemoteSlotRole
     private var castingAudio: AudioManager? { role == .primary ? AudioManager.shared : nil }
     private var secondaryRetryEndpoint: NWEndpoint?
+    // Keep the user's dial across setup failures without persisting an unverified PC.
+    private let primaryRetryLock = NSLock()
+    private var primaryRetryValue: NWEndpoint?
+    private var primaryRetryEndpoint: NWEndpoint? {
+        get { primaryRetryLock.lock(); defer { primaryRetryLock.unlock() }; return primaryRetryValue }
+        set { primaryRetryLock.lock(); primaryRetryValue = newValue; primaryRetryLock.unlock() }
+    }
 
     let capabilities: ClientDeviceCapabilities
     @Published private(set) var admissionError: RemoteAdmissionRejection?
@@ -1744,9 +1753,11 @@ public class NetworkManager: ObservableObject {
         secureRetries.resetWinlogon()
         if self.role == .secondaryRemote {
             self.secondaryRetryEndpoint = endpoint
+        } else if capabilities.allowsCasting && !connectionHandoffInProgress {
+            primaryRetryEndpoint = targetPin == nil ? endpoint : nil
         }
         self.triedWifiReconnectTargets.removeAll()
-        self.publishAutoReconnectAttempt(0)
+        resetReconnectAttempts()
         var fingerprint: String?
         if case .some(.resume(_, _, let saved)) = intent { fingerprint = saved.fingerprint }
         let kind: ConnectionJournal.EndpointKind
@@ -1760,14 +1771,14 @@ public class NetworkManager: ObservableObject {
                             journalKind: kind, target: targetPin != nil)
     }
 
-    /// The last Wi-Fi PC (saved target, or the legacy typed host) can be reconnected to.
+    /// A pinned dial takes precedence over the saved PC until Stop.
     public var hasReconnectTarget: Bool {
-        capabilities.allowsCasting ? savedWifiReconnectTarget?.endpoint != nil : phoneResumeRecord != nil
+        capabilities.allowsCasting ? dashboardReconnectTarget?.endpoint != nil : phoneResumeRecord != nil
     }
 
     var dashboardSavedPeer: DashboardPeer? {
         if capabilities.allowsCasting {
-            guard let endpoint = savedWifiReconnectTarget?.endpoint else { return nil }
+            guard let endpoint = dashboardReconnectTarget?.endpoint else { return nil }
             return DashboardPeer(endpoint: endpoint, pin: trustedHostFingerprintStore.load(endpoint: endpoint))
         }
         guard let record = phoneResumeRecord, let host = record["host"], let pin = record["fingerprint"],
@@ -1775,7 +1786,16 @@ public class NetworkManager: ObservableObject {
         return DashboardPeer(endpoint: endpoint, pin: pin)
     }
 
-    var dashboardReconnectTarget: WifiReconnectTarget? { savedWifiReconnectTarget }
+    var dashboardReconnectTarget: WifiReconnectTarget? {
+        wifiReconnectTarget(automatic: false)
+    }
+
+    private func wifiReconnectTarget(automatic: Bool) -> WifiReconnectTarget? {
+        guard let dial = primaryRetryEndpoint else { return savedWifiReconnectTarget }
+        return WifiReconnectTargetSelection.retry(WifiReconnectTargetPolicy.target(from: dial),
+            pinned: trustedHostFingerprintStore.load(endpoint: dial) != nil,
+            automatic: automatic, saved: savedWifiReconnectTarget)
+    }
 
     private var savedWifiReconnectTarget: WifiReconnectTarget? {
         guard role == .primary else { return nil }
@@ -1790,7 +1810,7 @@ public class NetworkManager: ObservableObject {
         networkQueue.async { [weak self] in self?.discoveredWifiEndpoints = endpoints }
     }
 
-    /// One-tap Reconnect on the connect screen: the same endpoint automatic reconnects use.
+    /// One-tap Reconnect uses the PC shown on the dashboard.
     public func reconnectLastPC() { reconnectSavedPeer(nil) }
 
     func reconnectLastPC(ifCurrent peer: DashboardPeer) { reconnectSavedPeer(peer) }
@@ -1805,9 +1825,16 @@ public class NetworkManager: ObservableObject {
         networkQueue.async { [weak self] in
             guard let self else { return }
             if let peer, !self.matchesDashboardPeer(peer) { return }
-            if self.capabilities.allowsCasting { self.publishAutoReconnectAttempt(0) }
+            if self.capabilities.allowsCasting { self.resetReconnectAttempts() }
             self.connectSavedWifiOnQueue(explicit: true)
         }
+    }
+
+    private func resetReconnectAttempts() {
+        reconnectAttempt = 0
+        busyRetryCount = 0
+        busyRetryDelay = nil
+        publishAutoReconnectAttempt(0)
     }
 
     private func publishAutoReconnectAttempt(_ attempt: Int) {
@@ -1829,6 +1856,7 @@ public class NetworkManager: ObservableObject {
         guard !rollingBack || connectionSwitch.pending?.rollbackRoute == .wifi && endpoint == connectionSelectedEndpoint else { return }
         guard transportState == .idle || isDisconnectedOnQueue else { return }
         reconnectEnabled = !connectionHandoffInProgress && !target
+        busyRetryDelay = nil
         committedConnectionRoute = .wifi
         pairedControlGeneration = nil; trustedProofGeneration = nil; connectionAdvertisement = 0
         usbIdentity = USBSessionIdentityProof(); usbReadinessPongWrittenGeneration = nil
@@ -2220,7 +2248,7 @@ public class NetworkManager: ObservableObject {
                   !self.usbListenerExplicitlyStarted,
                   self.activeTransportKind != .usb,
                   self.transportState == .idle || self.isDisconnectedOnQueue else { return }
-            guard let saved = self.loadWifiReconnectEndpoint(), WifiReconnectTargetPolicy.isCasting(endpoint: saved),
+            guard let saved = self.loadWifiReconnectEndpoint(automatic: true), WifiReconnectTargetPolicy.isCasting(endpoint: saved),
                   WifiReconnectTargetPolicy.isCasting(endpoint: endpoint) else { return }
             if !self.discoveredWifiEndpoints.contains(endpoint) { self.discoveredWifiEndpoints.append(endpoint) }
             self.connectSavedWifiOnQueue()
@@ -5167,7 +5195,8 @@ public class NetworkManager: ObservableObject {
                                       confirmedSaved: request.saved)
             } else {
                 if let saved = request.saved, saved.endpoint == request.peer.endpoint {
-                    self.clearSavedReconnectTarget()
+                    let persisted = self.primaryRetryEndpoint == nil || saved.endpoint == self.savedWifiReconnectTarget?.endpoint
+                    self.clearSavedReconnectTarget(persisted: persisted, retry: true)
                 }
                 DashboardCleanup(pin: nil, endpoints: [request.peer.endpoint], defaults: self.streamSettingsDefaults,
                                  lookup: self.trustedHostFingerprintStore.load(endpoint:))
@@ -5217,9 +5246,10 @@ public class NetworkManager: ObservableObject {
             }
             let fingerprint = currentFingerprint ?? endpoint.flatMap { self.trustedHostFingerprintStore.load(endpoint: $0) }
             guard let fingerprint else {
-                let removed = self.reconnectTargetBelongsTo(endpoint: endpoint, fingerprint: nil)
-                if removed { self.clearSavedReconnectTarget() }
-                self.publishTrustedHostForgetOutcome(removed ? .savedTargetRemoved : .noSavedPairing)
+                let persisted = self.reconnectTargetBelongsTo(endpoint: endpoint, fingerprint: nil)
+                let retry = endpoint != nil && endpoint == self.primaryRetryEndpoint
+                if persisted || retry { self.clearSavedReconnectTarget(persisted: persisted, retry: retry) }
+                self.publishTrustedHostForgetOutcome(persisted || retry ? .savedTargetRemoved : .noSavedPairing)
                 return
             }
             RemoteWakeAttempts.shared.cancel(fingerprint)
@@ -5316,12 +5346,16 @@ public class NetworkManager: ObservableObject {
             fingerprint != nil && trustedHostFingerprintStore.fingerprintForCleanup(endpoint: savedEndpoint) == fingerprint
     }
 
-    private func clearSavedReconnectTarget() {
+    private func clearSavedReconnectTarget(persisted: Bool, retry: Bool) {
         guard role == .primary else { return }
-        if !capabilities.allowsCasting { streamSettingsDefaults.removeObject(forKey: Self.phoneResumeKey) }
-        WifiReconnectTargetStore.clear(defaults: streamSettingsDefaults)
-        streamSettingsDefaults.removeObject(forKey: Self.savedRemoteRequiresSelection)
-        streamSettingsDefaults.removeObject(forKey: Self.lastKnownHostKey)
+        if persisted {
+            if !capabilities.allowsCasting { streamSettingsDefaults.removeObject(forKey: Self.phoneResumeKey) }
+            WifiReconnectTargetStore.clear(defaults: streamSettingsDefaults)
+            streamSettingsDefaults.removeObject(forKey: Self.savedRemoteRequiresSelection)
+            streamSettingsDefaults.removeObject(forKey: Self.lastKnownHostKey)
+        }
+        if retry { primaryRetryEndpoint = nil }
+        guard primaryRetryEndpoint == nil else { return }
         RecentWifiResumeStore.clear(defaults: streamSettingsDefaults)
         reconnectEnabled = false
         triedWifiReconnectTargets.removeAll()
@@ -5337,7 +5371,11 @@ public class NetworkManager: ObservableObject {
             connectionSelectedEndpoint.flatMap { trustedHostFingerprintStore.load(endpoint: $0) } == fingerprint
         let ownsSession = ownsTrustedHostSession(fingerprint) ||
             (ownsSelectedEndpoint && activeTransportKind == .wifi && connection != nil)
-        let ownsSavedTarget = confirmedSaved != nil || reconnectTargetBelongsTo(endpoint: endpoint, fingerprint: fingerprint)
+        let ownsSavedTarget = (confirmedSaved != nil && primaryRetryEndpoint == nil) ||
+            reconnectTargetBelongsTo(endpoint: confirmedSaved?.endpoint ?? endpoint, fingerprint: fingerprint)
+        let ownsRetryTarget = primaryRetryEndpoint.map {
+            confirmedSaved != nil || $0 == endpoint || trustedHostFingerprintStore.fingerprintForCleanup(endpoint: $0) == fingerprint
+        } ?? false
         let wasPending = trustedHostCleanup[fingerprint] != nil
         let pcConfirmed = confirmed || trustedHostCleanup[fingerprint] == true
         let cleanup: DashboardCleanup
@@ -5375,7 +5413,9 @@ public class NetworkManager: ObservableObject {
         if credentialRemoved {
             RemoteWakeStore().forget(fingerprint)
             usbTLSAdvertisedHosts.remove(fingerprint)
-            if ownsSavedTarget { clearSavedReconnectTarget() }
+            if ownsSavedTarget || ownsRetryTarget {
+                clearSavedReconnectTarget(persisted: ownsSavedTarget, retry: ownsRetryTarget)
+            }
             if ownsSelectedEndpoint {
                 connectionSelectedEndpoint = nil
                 expectedWifiReconnectFingerprint = nil
@@ -5407,6 +5447,7 @@ public class NetworkManager: ObservableObject {
             teardownUsbSession(connection: connection, generation: connectionGeneration, reason: "pairing_removed")
         } else {
             journal(.disconnect("pairing_removed"))
+            sendCastingStopIfNeeded()
             teardownCurrentSession()
             setState(.idle)
         }
@@ -5430,9 +5471,50 @@ public class NetworkManager: ObservableObject {
         stopOnQueue()
     }
 
+    private func sendCastingStopIfNeeded() {
+        let generation = connectionGeneration
+        guard let socket = connection, capabilities.allowsCasting,
+              WifiLifecyclePolicy.shouldSendCastingStop(isUSB: activeTransportKind == .usb, remote: remoteInputConnection,
+                  committedGeneration: committedTransportGeneration, currentGeneration: generation) else { return }
+
+        // Detach now. Only this final write can still use the old socket.
+        connection = nil
+        let packet = wirePacket(type: .castingStop, payload: Data(), sequence: 0, flags: 0)
+        #if targetEnvironment(simulator)
+        let queue = networkQueue
+        let testSend = controlSendForAudioTesting
+        let testCancel = wifiSocketForTesting?.cancel
+        #endif
+        var finished = false
+        func finish(_ result: StaticString) {
+            guard !finished else { return }
+            finished = true
+            ConnectionJournal.shared.record(.castingStop(result), generation: generation, role: "casting")
+            #if targetEnvironment(simulator)
+            if let testCancel { testCancel(socket); return }
+            #endif
+            socket.cancel()
+        }
+        scheduleConnectionWork(after: 0.25, execute: DispatchWorkItem { finish("timeout") })
+        controlChannelWriter.afterCurrentWrite {
+            guard !finished else { return }
+            let completion: (NWError?) -> Void = { error in
+                finish(error == nil ? "sent" : "failed")
+            }
+            #if targetEnvironment(simulator)
+            if let testSend {
+                testSend(packet) { error in queue.async { completion(error) } }
+                return
+            }
+            #endif
+            socket.send(content: packet, completion: .contentProcessed(completion))
+        }
+    }
+
     private func stopOnQueue() {
         if targetOnQueue != nil { cancelTargetOnQueue(); return }
         recordRemoteDisconnect("local_stop")
+        sendCastingStopIfNeeded()
         if let pending = connectionSwitch.pending { logSwitch(.userStop, route: pending.request.target, reason: .localOperation) }
         finishPendingTrustedHostForget(generation: connectionGeneration, confirmed: false, closeSession: false)
         resetUsbControlTLSOnQueue()
@@ -5450,7 +5532,7 @@ public class NetworkManager: ObservableObject {
         let wasUSB = usbListenerExplicitlyStarted
         usbListenerExplicitlyStarted = false
         reconnectEnabled = false
-        publishAutoReconnectAttempt(0)
+        resetReconnectAttempts()
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
         wifiBackgroundDisconnectWorkItem?.cancel()
@@ -5463,6 +5545,7 @@ public class NetworkManager: ObservableObject {
         #endif
         if role == .primary { RecentWifiResumeStore.clear(defaults: streamSettingsDefaults) }
         secondaryRetryEndpoint = nil
+        primaryRetryEndpoint = nil
         let stoppedGeneration = advanceConnectionGeneration()
         publishStandbyOnQueue()
         resetAutoAcceptOnQueue()
@@ -6322,14 +6405,16 @@ public class NetworkManager: ObservableObject {
         RecentWifiResumeStore.mark(defaults: streamSettingsDefaults)
     }
 
-    private func loadWifiReconnectEndpoint() -> NWEndpoint? {
+    private func loadWifiReconnectEndpoint(automatic: Bool = false) -> NWEndpoint? {
         dispatchPrecondition(condition: .onQueue(networkQueue))
         if !capabilities.allowsCasting {
             guard let host = phoneResumeRecord?["host"], let current = currentResumeContext else { return nil }
             return admittedEndpoint(.resume(.init(host: host, port: Self.remoteControlPort), remoteControl: true, saved: current))
         }
         if role == .secondaryRemote { return secondaryRetryEndpoint }
-        guard let target = savedWifiReconnectTarget, let endpoint = target.endpoint else { return nil }
+        guard let target = wifiReconnectTarget(automatic: automatic) else { return nil }
+        if let dial = primaryRetryEndpoint, WifiReconnectTargetPolicy.target(from: dial) == target { return dial }
+        guard let endpoint = target.endpoint else { return nil }
         if WifiReconnectTargetStore.load(defaults: streamSettingsDefaults) == nil,
            target.kind == .hostPort {
             WifiReconnectTargetStore.save(target, defaults: streamSettingsDefaults)
@@ -6379,16 +6464,23 @@ public class NetworkManager: ObservableObject {
             return
         }
         guard transportState == .idle || isDisconnectedOnQueue,
-              pendingTrustedHostForget == nil, let saved = loadWifiReconnectEndpoint(),
+              pendingTrustedHostForget == nil, let saved = loadWifiReconnectEndpoint(automatic: !explicit),
               !wifiTargetHasPendingCleanup(saved) else {
             journal(.skipped(pendingTrustedHostForget == nil ? "no_target" : "forget_pending"))
             return
         }
-        if Self.targetPickerEnabled, !explicit, role == .primary, capabilities.family == .pad,
+        if explicit, primaryRetryEndpoint != saved { primaryRetryEndpoint = nil }
+        if Self.targetPickerEnabled, role == .primary, capabilities.family == .pad,
            RemoteSessionPolicy.isRemoteControl(endpoint: saved),
-           streamSettingsDefaults.bool(forKey: Self.savedRemoteRequiresSelection) {
-            reconnectEnabled = false
-            return
+           streamSettingsDefaults.bool(forKey: Self.savedRemoteRequiresSelection),
+           primaryRetryEndpoint == nil, savedWifiReconnectTarget?.endpoint == saved {
+            // An explicit reconnect chose the classic session. Its retries must not wait for the picker.
+            if explicit {
+                if trustedHostFingerprintStore.load(endpoint: saved) != nil { primaryRetryEndpoint = saved }
+            } else {
+                reconnectEnabled = false
+                return
+            }
         }
         let fingerprint = trustedHostFingerprintStore.load(endpoint: saved)
         let endpoints = role == .secondaryRemote ? [saved] : (fingerprint.map { reconnectEndpoints(saved: saved, fingerprint: $0, journalKnown: { knownRoutes = Set($0) }) } ?? [saved])
@@ -6498,9 +6590,11 @@ public class NetworkManager: ObservableObject {
             journal(.skipped(connectionHandoffInProgress ? "handoff" : "offers_reconnect"))
             return
         }
+        let target = wifiReconnectTarget(automatic: true)
+        let available = capabilities.allowsCasting ? target?.endpoint != nil : phoneResumeRecord != nil
         guard isForegroundActive,
               reconnectEnabled,
-              pendingTrustedHostForget == nil, (role == .secondaryRemote ? secondaryRetryEndpoint != nil : hasReconnectTarget) else {
+              pendingTrustedHostForget == nil, (role == .secondaryRemote ? secondaryRetryEndpoint != nil : available) else {
             if !isForegroundActive { journal(.skipped("background")) }
             else if !reconnectEnabled { journal(.skipped("disabled")) }
             else if pendingTrustedHostForget != nil { journal(.skipped("forget_pending")) }
@@ -6509,7 +6603,7 @@ public class NetworkManager: ObservableObject {
             return
         }
         reconnectWorkItem?.cancel()
-        if let target = savedWifiReconnectTarget,
+        if let target,
            TailnetCastingDirectory.exhausted(host: target.host, port: target.port, attempts: reconnectAttempt),
            triedWifiReconnectTargets.contains(target) || connectionSelectedEndpoint == target.endpoint {
             journal(.skipped("exhausted"))
@@ -6520,7 +6614,7 @@ public class NetworkManager: ObservableObject {
             setState(.disconnected(reason: "Casting unavailable. Open ScreenCasting on the PC and allow casting."))
             return
         }
-        let delay = TrustedReconnectPolicy.delay(forAttempt: reconnectAttempt)
+        let delay = busyRetryDelay ?? TrustedReconnectPolicy.delay(forAttempt: reconnectAttempt)
         reconnectAttempt += 1
         publishAutoReconnectAttempt(reconnectAttempt)
         journal(.scheduled(reconnectAttempt, delay))
@@ -8386,7 +8480,8 @@ public class NetworkManager: ObservableObject {
             self.wireReceiveOutstanding = nil
             // A receive completion can carry the last control frame and an error together.
             // Consume that frame before classifying the origin, including across parser backpressure.
-            if let error, data?.isEmpty != false || self.connectionSwitch.pending == nil {
+            if let error, data?.isEmpty != false ||
+                (self.connectionSwitch.pending == nil && self.wireAuthenticatedGeneration == generation) {
                 self.handleWireReceiveError(
                     error, generation: generation, connection: connection)
                 return
@@ -8555,6 +8650,24 @@ public class NetworkManager: ObservableObject {
             default: validPayload = !payload.isEmpty && payload[0] <= 1 &&
                 header.flags & ~WireProtocol.realtimeNegotiationSupportedFlag == 0
             }
+            // A busy PC answers the hello, the PIN or the pairing proof with a refusal.
+            if validPayload, payload.first == 0, header.type == .authResult || header.type == .trustedAuthResult,
+               wifiAuthentication.canReceiveAccessRefusal(confirmed: hostIdentityConfirmed,
+                                                          confirmationRequired: hostIdentityConfirmationRequired),
+               wireAuthenticatedGeneration != generation, classicRemote, role == .primary,
+               capabilities.family == .pad, !connectionHandoffInProgress, connectionSwitch.pending == nil,
+               let refusal = RemoteAccessRefusal(rawValue: String(decoding: payload.dropFirst(), as: UTF8.self)) {
+                journal(.authRefusal(refusal.rawValue))
+                if refusal.retry, let delay = TrustedReconnectPolicy.busyDelay(forAttempt: busyRetryCount) {
+                    busyRetryDelay = delay
+                    busyRetryCount += 1
+                } else {
+                    reconnectEnabled = false
+                    reconnectAttempt = 0
+                }
+                handleStreamError(refusal.message, setupFailure: nil)
+                return
+            }
             guard hostIdentityConfirmed, !hostIdentityConfirmationRequired, validPayload,
                   wifiAuthentication.receive(header.type, accepted: payload.first == 1) else {
                 if validPayload, payload.first == 0, header.type == .authResult || header.type == .trustedAuthResult {
@@ -8596,6 +8709,7 @@ public class NetworkManager: ObservableObject {
             }
             if accepted {
                 if transportState == .submittingPIN { setState(.connecting) }
+                busyRetryCount = 0
                 // Casting can authenticate and deliver a baseline on every failed cutover retry.
                 reconnectWorkItem?.cancel()
                 reconnectWorkItem = nil
@@ -8608,6 +8722,7 @@ public class NetworkManager: ObservableObject {
                 if capabilities.allowsCasting, role == .primary, hostIdentityConfirmed, verifiedHostFingerprint != nil,
                    let endpoint = connectionSelectedEndpoint, let target = WifiReconnectTargetPolicy.target(from: endpoint) {
                     WifiReconnectTargetStore.save(target, defaults: streamSettingsDefaults)
+                    primaryRetryEndpoint = nil
                     streamSettingsDefaults.removeObject(forKey: Self.savedRemoteRequiresSelection)
                     streamSettingsDefaults.set(target.host, forKey: Self.lastKnownHostKey)
                 }
@@ -9569,7 +9684,7 @@ public class NetworkManager: ObservableObject {
              .displayConfigurationRequest, .clientHello,
              .pairingRequired, .trustedDeviceChallenge,
              .trustedDeviceProof, .settingsGet, .settingsUpdate,
-             .forgetDevice:
+             .forgetDevice, .castingStop:
             handleStreamError("Unexpected client-direction negotiation message.")
         }
     }
@@ -12439,7 +12554,8 @@ public class NetworkManager: ObservableObject {
 
     private func reconnectConnectionOverWifi(generation: UInt64, confirmed: Set<UUID>, confirm: ConfirmReconnect?) {
         guard capabilities.allowsCasting, connectionGeneration == generation, connectionSwitch.offersReconnect,
-              let endpoint = connectionSelectedEndpoint ?? loadWifiReconnectEndpoint() else { return }
+              let endpoint = connectionSelectedEndpoint ?? loadWifiReconnectEndpoint(),
+              WifiReconnectTargetPolicy.isCasting(endpoint: endpoint) else { return }
         if needsTransferConfirmation(generation: generation, confirmed: confirmed, confirm: confirm, retry: { network, active in
             network.reconnectConnectionOverWifi(generation: generation, confirmed: active, confirm: confirm)
         }) { return }
@@ -12449,7 +12565,7 @@ public class NetworkManager: ObservableObject {
         usbListenerExplicitlyStarted = false
         usbListener?.cancel(); usbListener = nil
         setState(.disconnected(reason: ""))
-        connectOnQueue(to: endpoint)
+        beginDialOnQueue(endpoint, intent: nil)
     }
     private func logSwitch(_ event: ConnectionSwitchDiagnostic, route: ConnectionRoute, reason: ConnectionReason = .none,
                            source: ConnectionSwitchDiagnostic.Source? = nil) {
@@ -14796,7 +14912,7 @@ extension ClientDeviceCapabilities {
 private extension WireMessageType {
     var requiresCastingClient: Bool {
         switch self {
-        case .clientCapabilities, .transportOffer, .transportReady, .transportCommit, .usbLaneBind, .usbLaneBindResult,
+        case .castingStop, .clientCapabilities, .transportOffer, .transportReady, .transportCommit, .usbLaneBind, .usbLaneBindResult,
              .displayCapabilities, .displayConfigurationRequest, .displayReady, .displayConfigurationFailed, .pipelineMode,
              .mirrorHello, .mirrorState, .mirrorInput, .mirrorAction, .mirrorCatalogue, .mirrorSwitchRequest,
              .sourceHello, .sourceCatalogue, .sourceSwitchRequest, .sourceSwitchResult,

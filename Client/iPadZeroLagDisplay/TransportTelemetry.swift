@@ -482,6 +482,7 @@ final class ConnectionJournal {
     enum Event {
         case connected
         case disconnect(String)
+        case castingStop(StaticString)
         case scheduled(Int, TimeInterval)
         case skipped(StaticString, detail: StaticString? = nil)
         case begin(EndpointKind, tailnet: Bool)
@@ -501,12 +502,18 @@ final class ConnectionJournal {
 
         // Host refusals can contain arbitrary UTF-8. Only these local codes leave this boundary.
         static func authRefusal(_ reason: String) -> Event {
+            if let refusal = RemoteAccessRefusal(rawValue: reason) {
+                switch refusal {
+                case .remoteDisabled: return .failure("refused", "remote_disabled")
+                case .screenBusy: return .failure("refused", "screen_busy")
+                case .casting: return .failure("refused", "casting")
+                case .pairingClosed: return .failure("refused", "pairing_closed")
+                case .selectionRequired: return .failure("refused", "selection_required")
+                case .pairingNotSaved: return .failure("refused", "pairing_not_saved")
+                }
+            }
             switch reason {
             case "EndedByHost": return .failure("refused", "host_ended")
-            case "Remote control is off.": return .failure("refused", "remote_disabled")
-            case "The PC's screen is busy.": return .failure("refused", "screen_busy")
-            case "This PC is casting. Stop casting on the PC to control it remotely.": return .failure("refused", "casting")
-            case "Pairing is closed on this PC.": return .failure("refused", "pairing_closed")
             case "Incorrect PIN.": return .failure("auth", "incorrect_pin")
             case "PIN required.": return .failure("auth", "pin_required")
             case "Trusted device authentication failed.": return .failure("auth", "trusted_auth_denied")
@@ -517,6 +524,7 @@ final class ConnectionJournal {
         var fields: String {
             switch self {
             case .connected: return "connected"
+            case .castingStop(let result): return "casting_stop result=\(result)"
             case .disconnect(let code):
                 switch code {
                 case "local_stop", "host_ended", "network_failed", "network_cancelled", "peer_closed",

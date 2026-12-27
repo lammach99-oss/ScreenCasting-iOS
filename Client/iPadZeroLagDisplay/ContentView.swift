@@ -1039,7 +1039,7 @@ struct DashboardPCDisplay: Equatable {
         return dashboardTab.status(state: networkManager.connectionState, pcName: shownHost,
                                    discoveredCount: discoveryManager.discoveredHosts.count,
                                    reconnectAttempt: networkManager.autoReconnectAttempt, usb: usbChosen,
-                                   savedTarget: WifiReconnectTargetStore.load(), available: networkManager.hasReconnectTarget,
+                                   savedTarget: networkManager.dashboardReconnectTarget, available: networkManager.hasReconnectTarget,
                                    tailnetTarget: networkManager.dialedTailnet,
                                    discoveryTimedOut: discoveryTimedOut)
     }
