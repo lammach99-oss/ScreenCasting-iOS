@@ -6047,6 +6047,29 @@ final class ControlChannelWriterTests: XCTestCase {
         queue.sync { XCTAssertEqual(currentCompletions, 2) }
     }
 
+    func testFinalWriteFollowsTheRetiredWriteOnceAndNeverDelaysTheReplacement() {
+        let queue = DispatchQueue(label: "control.writer.final")
+        var sent: [UInt8] = [], completions: [(NWError?) -> Void] = []
+        let writer = ControlChannelWriter(queue: queue) { data, _, completion in
+            sent.append(data[0]); completions.append(completion)
+        }
+        queue.sync {
+            writer.begin(generation: 1)
+            XCTAssertTrue(writer.enqueue(Data([1])))
+            writer.afterCurrentWrite { sent.append(145) }
+            writer.abandonConnection()
+            writer.begin(generation: 2)
+            XCTAssertTrue(writer.enqueue(Data([2])))
+            XCTAssertEqual(sent, [1, 2])
+            completions[0](.posix(.ECONNRESET)); completions[0](nil)
+        }
+        queue.sync { XCTAssertEqual(sent, [1, 2, 145]); completions[1](nil) }
+        queue.sync {
+            writer.afterCurrentWrite { sent.append(146) }
+            XCTAssertEqual(sent, [1, 2, 145, 146], "An idle socket sends the final write at once")
+        }
+    }
+
     func testSenderNeverHasMoreThanOneInFlightSend() {
         let queue = DispatchQueue(label: "control.writer.test")
         let completionQueue = DispatchQueue(label: "control.writer.completions")

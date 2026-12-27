@@ -38,13 +38,31 @@ final class ControlChannelWriter {
         var completion: ((NWError?) -> Void)?
     }
 
+    /// One socket write. Its completion can arrive twice, late, or never, so it holds plain state.
+    private final class ActiveWrite {
+        private var finished = false
+        private var followers: [() -> Void] = []
+
+        func then(_ work: @escaping () -> Void) {
+            if finished { work() } else { followers.append(work) }
+        }
+
+        func finish() {
+            guard !finished else { return }
+            finished = true
+            let work = followers
+            followers = []
+            work.forEach { $0() }
+        }
+    }
+
     private static let reliableCapacity = 64
     private let queue: DispatchQueue
     private let sender: Sender
     private var pending: [Pending] = []
     private var sending = false
     private var activeSendID: UInt64 = 0
-    private var writes = DispatchGroup()
+    private var activeWrite: ActiveWrite?
     private var inFlight: Pending?
     private var generation: UInt64 = 0
 
@@ -172,14 +190,15 @@ final class ControlChannelWriter {
         inFlight = next
         activeSendID &+= 1
         let sendID = activeSendID
-        writes.enter()
-        sender(next.data, next.diagnostic) { [weak self, writes] error in
-            writes.leave()
-            guard let self else { return }
-            self.queue.async {
-                guard self.sending, self.activeSendID == sendID, let item = self.inFlight else { return }
+        let write = ActiveWrite()
+        activeWrite = write
+        sender(next.data, next.diagnostic) { [weak self, queue] error in
+            queue.async {
+                write.finish()
+                guard let self, self.sending, self.activeSendID == sendID, let item = self.inFlight else { return }
                 self.sending = false
                 self.inFlight = nil
+                self.activeWrite = nil
                 if item.completion == nil {
                     if let error { item.sendFailure?(error) }
                 } else if item.generation == self.generation {
@@ -243,14 +262,13 @@ final class ControlChannelWriter {
     /// The final write owns the retired socket and never waits for its replacement.
     func afterCurrentWrite(_ write: @escaping () -> Void) {
         dispatchPrecondition(condition: .onQueue(queue))
-        if sending { writes.notify(queue: queue, execute: write) }
-        else { write() }
+        if let activeWrite { activeWrite.then(write) } else { write() }
     }
 
     /// Use only after retiring the underlying connection. Ordinary cancel()
     /// retains serialization when the same socket may still be in use.
     func abandonConnection() {
-        writes = DispatchGroup()
+        activeWrite = nil
         cancel(abandon: true)
     }
 
