@@ -572,24 +572,25 @@ final class IPhoneDirectViewTests: XCTestCase {
         ]
         XCTAssertNil(IPhoneFailure(rawValue: Int32(sessionFailures.count + 1)))
         let keyFailures: [IPhoneKeyStore.Failure] = [.invalid, .olderTool, .unavailable]
-        let lines = IPhoneDirectCopy.allStaticText
-            + IPhonePairingCopy.allStaticText(hostName: sampleHostName)
-            + IPhoneAdvancedCopy.allStaticText
-            + IPhoneDirectHelpContent.allText
-            + sessionFailures.map(\.message)
-            + keyFailures.map(\.message)
-            + [
-                IPhoneKeyStore.reminder(removed: true),
-                IPhoneKeyStore.reminder(removed: false),
-                IPhoneDirectStreamCopy.cancelTitle,
-                IPhoneDirectStreamCopy.startingVideo,
-                IPhoneDirectStreamCopy.gettingTouchReady,
-                IPhoneDirectStreamCopy.sessionHidden,
-                IPhoneDirectSession.Phase.connecting.progressTitle,
-                IPhoneDirectSession.Phase.preparing.progressTitle,
-                IPhoneDirectSession.Phase.preparing.progressDetail ?? "",
-                IPhoneDirectSession.Phase.closing.progressTitle
-            ]
+        var lines: [String] = IPhoneDirectCopy.allStaticText
+        lines += IPhonePairingCopy.allStaticText(hostName: sampleHostName)
+        lines += IPhoneAdvancedCopy.allStaticText
+        lines += IPhoneDirectHelpContent.allText
+        lines += sessionFailures.map { $0.message }
+        lines += keyFailures.map { $0.message }
+        let more: [String] = [
+            IPhoneKeyStore.reminder(removed: true),
+            IPhoneKeyStore.reminder(removed: false),
+            IPhoneDirectStreamCopy.cancelTitle,
+            IPhoneDirectStreamCopy.startingVideo,
+            IPhoneDirectStreamCopy.gettingTouchReady,
+            IPhoneDirectStreamCopy.sessionHidden,
+            IPhoneDirectSession.Phase.connecting.progressTitle,
+            IPhoneDirectSession.Phase.preparing.progressTitle,
+            IPhoneDirectSession.Phase.preparing.progressDetail ?? "",
+            IPhoneDirectSession.Phase.closing.progressTitle
+        ]
+        lines += more
         let joined = lines.joined(separator: "\n").lowercased()
         for forbidden in ["vpn", "wireguard", "49152", "49160", "16 kb"] {
             XCTAssertFalse(joined.contains(forbidden), "Unexpected term in visible UI copy: \(forbidden)")
