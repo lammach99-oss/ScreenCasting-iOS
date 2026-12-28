@@ -539,6 +539,17 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         return generation
     }
 
+    @MainActor func testExtendHostEndUsesTheSessionEndedState() async throws {
+        let network = NetworkManager(), writes = Writes()
+        defer { network.stopForTesting() }
+        let generation = try await openTargetChooser(network, writes, allowExtend: true)
+        network.receiveTargetWireForTesting(type: .protocolError, payload: Data("EndedByHost".utf8), generation: generation)
+        await drain(network)
+        XCTAssertNil(network.targetSession)
+        XCTAssertNil(network.targetNotice)
+        XCTAssertEqual(network.connectionState, .disconnected(reason: ConnectScreenStatus.hostEndedMessage))
+    }
+
     @MainActor func testExtendChooserSendsOnlyExplicitControlStart() async throws {
         typealias T = RemoteTargetProtocol
         let network = NetworkManager(), writes = Writes()

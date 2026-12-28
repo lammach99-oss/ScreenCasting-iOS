@@ -201,9 +201,73 @@ impl KeyframeRequests {
 }
 
 #[derive(Default)]
+struct PictureClock {
+    last: Option<(Duration, i64)>,
+    window: Option<(Duration, i64)>,
+    candidate: Option<usize>,
+    locked: Option<usize>,
+    best: [Option<i128>; 2],
+}
+
+impl PictureClock {
+    fn observe(&mut self, stats: &mut IPDStats, arrival: Duration, rtp: u64) {
+        const RATES: [i128; 2] = [24_000, 90_000];
+        let mut rtp = i64::from(rtp as u32);
+        if let Some((at, stamp)) = self.last {
+            // Video extends backward presentation steps as unsigned wraps.
+            let delta = i64::from((rtp - stamp) as i32);
+            let gap = arrival.saturating_sub(at);
+            let ticks = i128::from(delta) * 1_000_000_000;
+            let continuous = RATES.into_iter().enumerate().any(|(i, hz)| {
+                let expected = gap.as_nanos() as i128 * hz;
+                // A stalled delivery adds delay without advancing RTP as much. No progress is a pause.
+                let min = if self.locked == Some(i) { 0 } else { expected };
+                self.locked.is_none_or(|rate| rate == i)
+                    && (gap < SECOND || delta > 0)
+                    && (min - hz * 250_000_000..=expected + hz * 250_000_000).contains(&ticks)
+            });
+            if gap > 10 * SECOND || !continuous {
+                *self = Self::default();
+            } else {
+                rtp = stamp + delta;
+            }
+        }
+        self.last = Some((arrival, rtp));
+
+        // Require two agreeing spans. Fitting the exact slope would hide a growing queue.
+        let (at, stamp) = *self.window.get_or_insert((arrival, rtp));
+        let span = arrival.saturating_sub(at);
+        if self.locked.is_none() && span >= SECOND / 2 {
+            let ticks = i128::from(rtp - stamp) * 1_000_000_000;
+            let rate = RATES.iter().position(|&hz| {
+                let expected = span.as_nanos() as i128 * hz;
+                (ticks - expected).abs() <= expected / 5
+            });
+            if rate == self.candidate {
+                self.locked = rate;
+            }
+            self.candidate = rate;
+            self.window = self.last;
+        }
+
+        // Keep startup minima so a queue already growing at lock is still visible.
+        stats.late_ms = 0;
+        for (i, hz) in RATES.into_iter().enumerate() {
+            let transit = arrival.as_nanos() as i128 * hz - i128::from(rtp) * 1_000_000_000;
+            let best = self.best[i].get_or_insert(transit);
+            *best = (*best).min(transit);
+            if self.locked == Some(i) {
+                stats.late_ms = ((transit - *best) / (hz * 1_000_000)).try_into().unwrap_or(u32::MAX);
+            }
+        }
+        stats.max_late_ms = stats.max_late_ms.max(stats.late_ms);
+    }
+}
+
+#[derive(Default)]
 struct PictureTiming {
     lost: Option<Duration>,
-    best: Option<i128>,
+    clock: PictureClock,
 }
 
 impl PictureTiming {
@@ -215,13 +279,7 @@ impl PictureTiming {
         if key && let Some(lost) = self.lost.take() {
             stats.longest_wait_ms = stats.longest_wait_ms.max(millis(arrival.saturating_sub(lost)));
         }
-        // Signed, common units until the final division. RTP has an arbitrary
-        // origin and presentation timestamps can move back in decode order.
-        let transit = arrival.as_nanos() as i128 * 90_000 - i128::from(rtp) * 1_000_000_000;
-        let best = self.best.get_or_insert(transit);
-        *best = (*best).min(transit);
-        stats.late_ms = ((transit - *best) / 90_000_000_000).try_into().unwrap_or(u32::MAX);
-        stats.max_late_ms = stats.max_late_ms.max(stats.late_ms);
+        self.clock.observe(stats, arrival, rtp);
     }
 }
 
@@ -565,12 +623,175 @@ fn receive_reports_stale_once_per_sync_loss_and_never_after_ended() {
 }
 
 #[test]
+fn timing_stays_zero_for_ten_minutes_across_rtp_wrap() {
+    for hz in [24_000, 90_000] {
+        let mut timing = PictureTiming::default();
+        let mut stats = IPDStats::default();
+        for frame in 0..=600 * 60 {
+            // Video passes extended timestamps through a 32-bit wrap.
+            let rtp = (1 << 32) - hz * 5 + frame * hz / 60;
+            timing.picture(&mut stats, Duration::from_nanos(frame * 1_000_000_000 / 60), rtp, frame == 0);
+        }
+        assert_eq!((stats.late_ms, stats.max_late_ms), (0, 0), "{hz}");
+    }
+}
+
+#[test]
+fn timing_waits_for_a_supported_clock() {
+    for hz in [90_000, 24_000, 48_000] {
+        let mut timing = PictureTiming::default();
+        let mut stats = IPDStats::default();
+        let frames = if hz == 48_000 { 300 } else { 10 };
+        for n in 0..frames {
+            let arrival = Duration::from_millis(n * 20 + n % 3 * 5);
+            timing.picture(&mut stats, arrival, n * hz / 50, n == 0);
+            assert_eq!((stats.late_ms, stats.max_late_ms), (0, 0), "{hz}");
+        }
+    }
+}
+
+#[test]
+fn timing_preserves_jitter_and_decode_order() {
+    for hz in [24_000, 90_000] {
+        let mut timing = PictureTiming::default();
+        let mut stats = IPDStats::default();
+        let mut video = Video::default();
+        let key = &[96, 1, 0, 3, 64, 1, 5, 0, 3, 66, 1, 6, 0, 3, 68, 1, 7, 0, 5, 38, 1, 0xac, 0x71, 0x80];
+        for n in 0..600 {
+            let pts = n / 4 * 4 + [0, 3, 1, 2][n as usize % 4];
+            let jitter = [0, 0, 9, 3][n as usize % 4];
+            let mut packet = RtpPacket::parse(&[0x80, 0xe4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]).unwrap();
+            packet.sequence_number = n as u16;
+            packet.timestamp = (pts * hz / 50) as u32;
+            packet.payload = if n == 0 { key } else { &[2, 1, 0x80] };
+            let frame = video.receive(packet).unwrap();
+            timing.picture(&mut stats, Duration::from_millis(n * 20 + jitter), video.time, frame.key);
+            if n >= 200 {
+                assert_eq!(stats.late_ms, [40, 0, 69, 63][n as usize % 4], "{hz}");
+            }
+        }
+        assert_eq!(stats.max_late_ms, 69);
+    }
+}
+
+#[test]
+fn timing_keeps_a_temporary_delay_and_a_growing_queue() {
+    for hz in [24_000, 90_000] {
+        let mut timing = PictureTiming::default();
+        let mut stats = IPDStats::default();
+        for n in 0..=300 {
+            let delay = if n == 250 { 70 } else { 0 };
+            timing.picture(&mut stats, Duration::from_millis(n * 100 + delay), n * hz / 10, n == 0);
+            assert_eq!(stats.late_ms, delay as u32, "{hz}");
+        }
+        assert_eq!(stats.max_late_ms, 70);
+        for n in 1..=1500 {
+            let arrival = Duration::from_millis(30_000 + n * 20 + n / 3);
+            timing.picture(&mut stats, arrival, 30 * hz + n * hz / 50, false);
+        }
+        assert_eq!((stats.late_ms, stats.max_late_ms), (500, 500), "{hz}");
+        // A 400 ms stall, then 20 ms of media every 75 ms mimics 24 kHz at 90 kHz.
+        for n in 1..=21 {
+            let delay = 900 + (n - 1) * 55;
+            let arrival = Duration::from_millis(60_000 + n * 20 + delay);
+            timing.picture(&mut stats, arrival, 60 * hz + n * hz / 50, false);
+            assert_eq!((stats.late_ms, stats.max_late_ms), (delay as u32, delay as u32), "{hz}");
+        }
+    }
+}
+
+#[test]
+fn timing_ignores_a_recovery_burst_while_learning() {
+    for hz in [24_000, 90_000] {
+        let mut timing = PictureTiming::default();
+        let mut stats = IPDStats::default();
+        let ms = Duration::from_millis;
+        timing.picture(&mut stats, ms(0), 0, true);
+        timing.lost = Some(ms(100));
+        for n in 1..=30 {
+            timing.picture(&mut stats, ms(600 + n), n * hz / 50, n == 1);
+        }
+        assert_eq!(stats.longest_wait_ms, 501);
+        for n in 1..=200 {
+            timing.picture(&mut stats, ms(630 + n * 20), (30 + n) * hz / 50, false);
+        }
+        assert_eq!((stats.late_ms, stats.max_late_ms), (0, 0), "{hz}");
+        timing.picture(&mut stats, ms(4720), 231 * hz / 50, false);
+        assert_eq!(stats.late_ms, 70);
+    }
+}
+
+#[test]
+fn timing_tracks_sparse_pictures_until_a_pause_exceeds_ten_seconds() {
+    for hz in [24_000, 90_000] {
+        let mut timing = PictureTiming::default();
+        let mut stats = IPDStats::default();
+        for (arrival, seconds, late) in [
+            (0, 0, 0), (1000, 1, 0), (2040, 2, 40), (5060, 5, 60), (15_060, 15, 60),
+            (25_061, 25, 0), (28_071, 28, 0),
+        ] {
+            timing.picture(&mut stats, Duration::from_millis(arrival), seconds * hz, false);
+            assert_eq!(stats.late_ms, late, "{hz} at {arrival}");
+        }
+        timing.lost = Some(Duration::from_millis(33_071));
+        timing.picture(&mut stats, Duration::from_millis(34_081), 34 * hz, true);
+        assert_eq!((stats.late_ms, stats.max_late_ms), (20, 60), "{hz}");
+    }
+}
+
+#[test]
+fn timing_reports_long_delivery_stalls() {
+    for hz in [24_000, 90_000] {
+        for stall in [999, 1000, 1100, 2000, 9000] {
+            let mut timing = PictureTiming::default();
+            let mut stats = IPDStats::default();
+            for n in 0..=100 {
+                timing.picture(&mut stats, Duration::from_millis(n * 20), n * hz / 50, n == 0);
+            }
+            timing.picture(&mut stats, Duration::from_millis(2000 + stall), 101 * hz / 50, false);
+            assert_eq!(stats.late_ms as u64, stall - 20, "{hz} after {stall}");
+            // The held pictures arrive together, then delivery is on time again.
+            let caught_up = 100 + stall / 20;
+            for n in 102..=caught_up {
+                timing.picture(&mut stats, Duration::from_millis(2001 + stall), n * hz / 50, false);
+            }
+            let n = caught_up + 1;
+            timing.picture(&mut stats, Duration::from_millis(n * 20), n * hz / 50, false);
+            assert_eq!((stats.late_ms, stats.max_late_ms as u64), (0, stall - 20), "{hz} after {stall}");
+        }
+    }
+}
+
+#[test]
+fn timing_restarts_after_idle_and_origin_changes() {
+    for (hz, other) in [(90_000, 24_000), (24_000, 90_000)] {
+        let mut timing = PictureTiming::default();
+        let mut stats = IPDStats::default();
+        for (start, origin, rate) in [
+            (0, 0, hz), (8000, 4 * hz, hz), (12_020, 10_000_000, other), (16_040, 0, hz),
+        ] {
+            for n in 0..=200 {
+                let delay = if (180..=183).contains(&n) { (184 - n) * 17 } else { 0 };
+                let arrival = Duration::from_millis(start + n * 20 + delay);
+                timing.picture(&mut stats, arrival, origin + n * rate / 50, n == 0);
+                assert_eq!(stats.late_ms, delay as u32, "{start} at {rate}");
+            }
+            assert_eq!(stats.max_late_ms, 68);
+        }
+    }
+}
+
+#[test]
 fn timing_uses_best_transit_and_only_completed_post_startup_waits() {
     let mut timing = PictureTiming::default();
     let mut stats = crate::IPDStats::default();
     let ms = Duration::from_millis;
-    timing.picture(&mut stats, ms(800), 900_000, true);
+    timing.picture(&mut stats, ms(800), 720_000, true);
     assert_eq!((stats.first_keyframe_ms, stats.longest_wait_ms, stats.late_ms), (800, 0, 0));
+    for n in 1..=20 {
+        timing.picture(&mut stats, ms(800 + n * 100), 720_000 + n * 9000, false);
+    }
+    let ms = |n: u64| ms(n + 2000);
     timing.picture(&mut stats, ms(970), 909_000, false);
     assert_eq!((stats.late_ms, stats.max_late_ms), (70, 70));
     timing.lost = Some(ms(980));
@@ -593,6 +814,11 @@ fn stats_saturate_instead_of_wrapping() {
     timing.lost = Some(Duration::ZERO);
     timing.picture(&mut stats, Duration::MAX, 0, true);
     assert_eq!(stats.longest_wait_ms, u32::MAX);
+    assert_eq!((stats.late_ms, stats.max_late_ms), (0, 0));
+    // Simulate an established clock with more than u32::MAX milliseconds of backlog.
+    timing.clock.locked = Some(1);
+    timing.clock.best[1] = Some(0);
+    timing.picture(&mut stats, Duration::MAX, 0, false);
     assert_eq!(stats.late_ms, u32::MAX);
     assert_eq!(stats.max_late_ms, u32::MAX);
     let mut requests = KeyframeRequests::default();

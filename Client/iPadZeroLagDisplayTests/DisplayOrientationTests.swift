@@ -2,6 +2,45 @@ import XCTest
 @testable import iPadCasting
 
 final class DisplayOrientationTests: XCTestCase {
+    func testEndRemoteRequiresAdvertisedInitialBusyRefusal() throws {
+        let mode = DisplayPreference.defaultValue.makeRequest(interfaceOrientation: .landscape, requestId: 0)
+        for flags in [UInt16(0), 0xffef, 0x0010, 0xffff] {
+            for reason in [DisplayConfigurationFailureReason.unknown, .unsupportedMode, .applyFailed,
+                           .remoteControlOwnsScreen, .extendRequiresElevation] {
+                var gate = DisplayRequestGate()
+                let sent = try XCTUnwrap(gate.begin(mode))
+                _ = gate.reject(.init(requestId: sent.requestId, reason: reason), capabilities: flags)
+                let offered = reason == .remoteControlOwnsScreen && flags & 0x0010 != 0
+                XCTAssertEqual(gate.endRemoteOffer, offered ? sent.requestId : nil)
+            }
+        }
+    }
+
+    func testEndRemoteTapIsBoundToOneRefusalAndOneSend() throws {
+        var gate = DisplayRequestGate()
+        let mode = DisplayPreference.defaultValue.makeRequest(interfaceOrientation: .landscape, requestId: 0)
+        let first = try XCTUnwrap(gate.begin(mode))
+        XCTAssertEqual(gate.takeRequestFlags(), 1)
+        _ = gate.reject(.init(requestId: first.requestId, reason: .remoteControlOwnsScreen), capabilities: 16)
+        let tap = try XCTUnwrap(gate.begin(mode, endingRemoteAfter: first.requestId))
+        XCTAssertEqual(gate.takeRequestFlags(), 3)
+        XCTAssertEqual(gate.takeRequestFlags(), 1)
+        let rotated = DisplayPreference.defaultValue.makeRequest(interfaceOrientation: .portrait, requestId: 0)
+        XCTAssertNil(gate.begin(rotated))
+        let retry = try XCTUnwrap(gate.reject(.init(requestId: tap.requestId, reason: .remoteControlOwnsScreen), capabilities: 16))
+        XCTAssertEqual(gate.takeRequestFlags(), 1)
+        _ = gate.reject(.init(requestId: retry.requestId, reason: .remoteControlOwnsScreen), capabilities: 16)
+        XCTAssertNil(gate.begin(mode, endingRemoteAfter: first.requestId))
+        let manual = try XCTUnwrap(gate.begin(mode))
+        XCTAssertEqual(gate.takeRequestFlags(), 1)
+        _ = gate.reject(.init(requestId: manual.requestId, reason: .remoteControlOwnsScreen), capabilities: 16)
+        gate.reset()
+        XCTAssertNil(gate.endRemoteOffer)
+        XCTAssertNil(gate.begin(mode, endingRemoteAfter: manual.requestId))
+        XCTAssertNotNil(gate.begin(mode))
+        XCTAssertEqual(gate.takeRequestFlags(), 1)
+    }
+
     func testRejectedInitialDisplayRequestReleasesTouchSuppression() throws {
         var gate = DisplayRequestGate()
         let desired = DisplayConfigurationRequest(

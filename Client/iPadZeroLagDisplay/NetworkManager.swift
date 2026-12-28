@@ -211,8 +211,19 @@ public class NetworkManager: ObservableObject {
     @Published private(set) var displayPreference = DisplayPreference.defaultValue
     @Published private(set) var effectiveDisplayState: DisplayReady?
     @Published private(set) var displayConfigurationFailureReason: DisplayConfigurationFailureReason?
-    var displayConfigurationFailureMessage: String? { displayConfigurationFailureReason?.message }
-    @Published private(set) var isDisplayConfigurationPending = false
+    @Published private(set) var endRemoteOffer: UInt32?
+    var displayConfigurationFailureMessage: String? {
+        if endRemoteOffer != nil || isEndRemotePending, displayConfigurationFailureReason == .remoteControlOwnsScreen {
+            return "Another device is controlling this PC. End that session to cast here."
+        }
+        return displayConfigurationFailureReason?.message
+    }
+    @Published private var pendingDisplay: (endingRemote: Bool, failure: DisplayConfigurationFailureReason?)?
+    var isDisplayConfigurationPending: Bool { pendingDisplay != nil }
+    var isEndRemotePending: Bool { pendingDisplay?.endingRemote == true }
+    var displayOverlayFailure: DisplayConfigurationFailureReason? {
+        displayConfigurationFailureReason ?? pendingDisplay?.failure
+    }
 
     // MARK: Published stream settings
     /// Retained for compatibility with the existing telemetry surface. The
@@ -261,6 +272,7 @@ public class NetworkManager: ObservableObject {
     private var pendingTrustedHostForget: PendingTrustedHostForget?
     private var discoveredWifiEndpoints: [NWEndpoint] = []
     private var triedWifiReconnectTargets: Set<WifiReconnectTarget> = []
+    private var fullCastingCycle = false
     private var expectedWifiReconnectFingerprint: String?
     private let trustedDeviceID = TrustedDeviceIdentity.loadOrCreate()
     private var isForegroundActive = true
@@ -1753,7 +1765,6 @@ public class NetworkManager: ObservableObject {
         } else if capabilities.allowsCasting && !connectionHandoffInProgress {
             primaryRetryEndpoint = targetPin == nil ? endpoint : nil
         }
-        self.triedWifiReconnectTargets.removeAll()
         resetReconnectAttempts()
         var fingerprint: String?
         if case .some(.resume(_, _, let saved)) = intent { fingerprint = saved.fingerprint }
@@ -1828,6 +1839,8 @@ public class NetworkManager: ObservableObject {
     }
 
     private func resetReconnectAttempts() {
+        triedWifiReconnectTargets.removeAll()
+        fullCastingCycle = false
         reconnectAttempt = 0
         busyRetryCount = 0
         busyRetryDelay = nil
@@ -1839,7 +1852,8 @@ public class NetworkManager: ObservableObject {
     }
 
     private func connectOnQueue(to endpoint: NWEndpoint, expectedFingerprint: String? = nil, intent: RemoteIntent? = nil,
-                                journalKind: ConnectionJournal.EndpointKind = .persistedTarget, target: Bool = false) {
+                                journalKind: ConnectionJournal.EndpointKind = .persistedTarget, target: Bool = false,
+                                savedCastingLimit: TimeInterval? = nil) {
         guard !target || capabilities.family == .pad else { return }
         if intent != nil || !capabilities.allowsCasting {
             guard admittedEndpoint(intent ?? .discovered(serviceType: nil, resolved: nil)) == endpoint else { return }
@@ -1919,24 +1933,41 @@ public class NetworkManager: ObservableObject {
         if !connectionHandoffInProgress { print("[IPAD][TCP_CONNECT] transport=wifi generation=\(connectionGeneration)") }
         connectionTimeoutWorkItem?.cancel()
         let generation = connectionGeneration
+        let limit = savedCastingLimit ?? 8
         let timeout = DispatchWorkItem { [weak self] in
             guard let self, self.connectionGeneration == generation, self.transportState == .connecting else { return }
             if self.targetOnQueue != nil {
                 if self.wireAuthenticatedGeneration != generation { self.expireTarget(generation) }
                 return
             }
-            self.journal(.failure("setup_timeout", "tcp_tls_deadline"))
+            self.journal(.failure("setup_timeout", limit == 2.5 ? "tcp_tls_deadline_2.5s" : "tcp_tls_deadline_8s"))
             if self.connectionHandoffInProgress {
                 if self.connectionSwitch.pending?.rollingBack == true { self.recoverConnectionControlOnQueue(.connectionLost) }
                 else { self.recoverConnectionControlOnQueue(.peerTimeout) }
                 return
             }
-            print("[IPAD][TIMEOUT] stage=TCP/TLS timeout=8s")
+            print("[IPAD][TIMEOUT] stage=TCP/TLS timeout=\(limit)s")
+            if limit == 2.5, let expectedFingerprint, self.isForegroundActive, self.reconnectEnabled,
+               self.activeTransportKind != .usb, !self.usbListenerExplicitlyStarted,
+               self.pendingTrustedHostForget == nil, !self.connectionSwitch.offersReconnect,
+               let saved = self.loadWifiReconnectEndpoint(automatic: true),
+               self.trustedHostFingerprintStore.load(endpoint: saved) == expectedFingerprint {
+                // Retire only the uncommitted dial. Keep the published state connecting.
+                self.connection?.stateUpdateHandler = nil
+                self.cancelWifiSetup()
+                self.connection = nil
+                self.transportState = .idle
+                self.connectSavedWifiOnQueue(continuing: expectedFingerprint)
+                if self.connectionGeneration != generation { return }
+                self.setState(.disconnected(reason: "Timed out connecting to Windows host."))
+                self.scheduleAutoReconnect()
+                return
+            }
             self.cancelWifiSetup()
             self.setState(.disconnected(reason: "Timed out connecting to Windows host."))
         }
         connectionTimeoutWorkItem = timeout
-        scheduleConnectionWork(after: 8, execute: timeout)
+        scheduleConnectionWork(after: limit, execute: timeout)
         #if targetEnvironment(simulator)
         if let socket = wifiSocketForTesting { socket.start(newConnection, expectedFingerprint); return }
         #endif
@@ -5368,6 +5399,7 @@ public class NetworkManager: ObservableObject {
         RecentWifiResumeStore.clear(defaults: streamSettingsDefaults)
         reconnectEnabled = false
         triedWifiReconnectTargets.removeAll()
+        fullCastingCycle = false
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
         publishAutoReconnectAttempt(0)
@@ -5621,11 +5653,12 @@ public class NetworkManager: ObservableObject {
         }
     }
 
-    func retryInitialDisplayConfiguration() {
+    func retryInitialDisplayConfiguration(endingRemoteAfter refusal: UInt32? = nil) {
         networkQueue.async { [weak self] in
             guard let self, self.displayRequestGate.effective == nil, self.displayRequestGate.pending == nil,
                   let preference = self.latestDisplayPreference, let orientation = self.observedInterfaceOrientation else { return }
-            self.requestDisplayConfiguration(preference: preference, interfaceOrientation: orientation)
+            self.requestDisplayConfiguration(preference: preference, interfaceOrientation: orientation,
+                                             endingRemoteAfter: refusal)
         }
     }
 
@@ -6431,7 +6464,7 @@ public class NetworkManager: ObservableObject {
         return endpoint
     }
 
-    private func connectSavedWifiOnQueue(explicit: Bool = false) {
+    private func connectSavedWifiOnQueue(explicit: Bool = false, continuing pin: String? = nil) {
         guard targetOnQueue == nil else { return }
         var knownRoutes = Set<NWEndpoint>()
         func journalKind(_ endpoint: NWEndpoint, saved: NWEndpoint) -> ConnectionJournal.EndpointKind {
@@ -6492,11 +6525,16 @@ public class NetworkManager: ObservableObject {
             }
         }
         let fingerprint = trustedHostFingerprintStore.load(endpoint: saved)
+        if let pin, fingerprint != pin { return }
+        let pinnedCast = fingerprint != nil && role == .primary && !connectionHandoffInProgress &&
+            WifiReconnectTargetPolicy.isCasting(endpoint: saved)
         let endpoints = role == .secondaryRemote ? [saved] : (fingerprint.map { reconnectEndpoints(saved: saved, fingerprint: $0, journalKnown: { knownRoutes = Set($0) }) } ?? [saved])
         let routes = endpoints.compactMap { endpoint in
             WifiReconnectTargetPolicy.target(from: endpoint).map { ($0, endpoint) }
         }
         if routes.allSatisfy({ triedWifiReconnectTargets.contains($0.0) }) {
+            guard pin == nil else { return }
+            if pinnedCast { fullCastingCycle = true }
             triedWifiReconnectTargets.removeAll()
         }
         guard let (target, endpoint) = routes.first(where: { !triedWifiReconnectTargets.contains($0.0) }) else {
@@ -6510,7 +6548,11 @@ public class NetworkManager: ObservableObject {
             return
         }
         #endif
-        connectOnQueue(to: endpoint, expectedFingerprint: fingerprint, journalKind: journalKind(endpoint, saved: saved))
+        let limit = pinnedCast ? TrustedReconnectPolicy.castingSetupLimit(firstCycle: !fullCastingCycle,
+            tailnet: WifiReconnectTargetPolicy.isTailnet(endpoint),
+            hasNext: routes.contains { !triedWifiReconnectTargets.contains($0.0) }) : nil
+        connectOnQueue(to: endpoint, expectedFingerprint: fingerprint, journalKind: journalKind(endpoint, saved: saved),
+                       savedCastingLimit: limit)
     }
 
     private func reconnectEndpoints(saved: NWEndpoint, fingerprint: String, journalKnown: ([NWEndpoint]) -> Void) -> [NWEndpoint] {
@@ -10463,6 +10505,7 @@ public class NetworkManager: ObservableObject {
             with: capabilities)
         DispatchQueue.main.async { [weak self] in
             self?.displayCapabilities = capabilities
+            self?.endRemoteOffer = nil
             self?.displayConfigurationFailureReason = nil
         }
         guard let orientation = observedInterfaceOrientation else { return }
@@ -10497,7 +10540,8 @@ public class NetworkManager: ObservableObject {
 
     private func requestDisplayConfiguration(
         preference: DisplayPreference,
-        interfaceOrientation: ClientDisplayOrientation
+        interfaceOrientation: ClientDisplayOrientation,
+        endingRemoteAfter refusal: UInt32? = nil
     ) {
         guard capabilities.allowsCasting else { return }
         dispatchPrecondition(condition: .onQueue(networkQueue))
@@ -10516,16 +10560,12 @@ public class NetworkManager: ObservableObject {
         let proposed = reconciledPreference.makeRequest(
             interfaceOrientation: interfaceOrientation,
             requestId: 0)
-        guard let request = displayRequestGate.begin(proposed) else { return }
+        guard let request = displayRequestGate.begin(proposed, endingRemoteAfter: refusal) else { return }
         if connectionHandoffInProgress, connectionSwitch.pending != nil {
             trackConnectionDisplayRequestOnQueue(request.requestId)
         }
         releasePresentedSourceOnQueue()
         pendingDisplayPreference = reconciledPreference
-        DispatchQueue.main.async { [weak self] in
-            self?.isDisplayConfigurationPending = true
-            self?.displayConfigurationFailureReason = nil
-        }
         sendDisplayConfigurationRequest(request)
     }
 
@@ -10573,8 +10613,16 @@ public class NetworkManager: ObservableObject {
             recordUsbLifecycleDiagnostic(
                 "[USB_RECONNECT_DISPLAY] generation=\(connectionGeneration) desiredOrientation=\(request.orientation)")
         }
+        let flags = displayRequestGate.takeRequestFlags()
+        let endingRemote = flags & DisplayConfigurationRequest.endRemoteFlag != 0
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.pendingDisplay = (endingRemote, self.displayOverlayFailure)
+            self.endRemoteOffer = nil
+            if !endingRemote { self.displayConfigurationFailureReason = nil }
+        }
         sendWireMessage(type: .displayConfigurationRequest, payload: request.encode(),
-            sequence: request.requestId, flags: DisplayConfigurationRequest.detailedFailureFlag) { [weak self] error in
+            sequence: request.requestId, flags: flags) { [weak self] error in
                 guard let self, self.displayRotationDiagnostic?.request.requestId == request.requestId else { return }
                 guard error == nil else {
                     self.finishDisplayRotationDiagnostic(outcome: "send_failed")
@@ -10698,7 +10746,8 @@ public class NetworkManager: ObservableObject {
         DispatchQueue.main.async { [weak self] in
             self?.displayPreference = appliedPreference
             self?.effectiveDisplayState = ready
-            self?.isDisplayConfigurationPending = false
+            self?.pendingDisplay = nil
+            self?.endRemoteOffer = nil
             self?.displayConfigurationFailureReason = nil
         }
     }
@@ -10713,7 +10762,8 @@ public class NetworkManager: ObservableObject {
         if displayRotationDiagnostic?.request.requestId == failure.requestId {
             finishDisplayRotationDiagnostic(outcome: "rejected")
         }
-        let nextRequest = displayRequestGate.reject(failure)
+        let nextRequest = displayRequestGate.reject(failure, capabilities: connectionAdvertisement)
+        let offer = displayRequestGate.endRemoteOffer
         if let nextRequest,
            let latestPreference = latestDisplayPreference {
             if connectionHandoffInProgress {
@@ -10731,7 +10781,8 @@ public class NetworkManager: ObservableObject {
         // Retain the failed startup preference for an explicit Retry until the session resets.
         pendingDisplayPreference = nil
         DispatchQueue.main.async { [weak self] in
-            self?.isDisplayConfigurationPending = false
+            self?.pendingDisplay = nil
+            self?.endRemoteOffer = offer
             self?.displayConfigurationFailureReason = failure.reason
         }
     }
@@ -10753,7 +10804,8 @@ public class NetworkManager: ObservableObject {
         DispatchQueue.main.async { [weak self] in
             self?.displayCapabilities = nil
             self?.effectiveDisplayState = nil
-            self?.isDisplayConfigurationPending = false
+            self?.pendingDisplay = nil
+            self?.endRemoteOffer = nil
             self?.displayConfigurationFailureReason = nil
         }
     }
@@ -11131,6 +11183,7 @@ public class NetworkManager: ObservableObject {
         reconnectEnabled = false
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
+        if targetOnQueue != nil { clearTargetOnQueue(nil) }
         recordRemoteDisconnect("host_ended")
         teardownCurrentSession()
         setState(.disconnected(reason: ConnectScreenStatus.hostEndedMessage))
@@ -11148,6 +11201,7 @@ public class NetworkManager: ObservableObject {
         if activeTransportKind == .wifi, !remoteInputConnection, committedTransportGeneration == connectionGeneration,
            !adaptiveMediaUnsettled, reconnectAttempt == 0 || manualReconnectHealthy {
             triedWifiReconnectTargets.removeAll()
+            fullCastingCycle = false
         }
         if manualReconnectHealthy, !adaptiveMediaUnsettled { reconnectAttempt = 0 }
         pairedControlGeneration = nil; trustedProofGeneration = nil; connectionAdvertisement = 0
@@ -11944,6 +11998,7 @@ public class NetworkManager: ObservableObject {
         if case .authFailed = newState { resetAutoAcceptOnQueue() }
         if newState == .streaming {
             triedWifiReconnectTargets.removeAll()
+            fullCastingCycle = false
             publishAutoReconnectAttempt(0)
         }
         let endedTransport = focusTransport ?? connectionGeneration
@@ -13410,6 +13465,10 @@ public class NetworkManager: ObservableObject {
     }
     #if targetEnvironment(simulator)
     var reconnectRouteForTesting: ((NWEndpoint, String?) -> Void)?
+
+    func retrySavedRouteForTesting() {
+        networkQueue.sync { connectSavedWifiOnQueue() }
+    }
 
     func installTrustedHostStoresForTesting(credentials: any TrustedHostCredentialBacking,
                                           pins: any TrustedHostCredentialBacking) {

@@ -313,6 +313,10 @@ enum RemoteAccessRefusal: String {
 }
 
 enum TrustedReconnectPolicy {
+    static func castingSetupLimit(firstCycle: Bool, tailnet: Bool, hasNext: Bool) -> TimeInterval {
+        firstCycle && !tailnet && hasNext ? 2.5 : 8
+    }
+
     private static let delays: [TimeInterval] = [0, 0.25, 1, 2, 5]
 
     static func busyDelay(forAttempt attempt: Int) -> TimeInterval? {

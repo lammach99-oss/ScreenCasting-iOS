@@ -53,6 +53,7 @@ struct DisplayMode: Hashable {
 }
 
 struct DisplayCapabilities: Equatable {
+    static let endRemoteFlag: UInt16 = 0x0010
     static let encodedSize = 52
 
     let modes: [DisplayMode]
@@ -124,6 +125,7 @@ struct DisplayCapabilities: Equatable {
 
 struct DisplayConfigurationRequest: Equatable {
     static let detailedFailureFlag: UInt16 = 0x0001
+    static let endRemoteFlag: UInt16 = 0x0002
 
     let width: UInt32
     let height: UInt32
@@ -272,7 +274,18 @@ struct DisplayRequestGate {
 
     var isInputSuppressed: Bool { pending != nil }
 
-    mutating func begin(_ requested: DisplayConfigurationRequest) -> DisplayConfigurationRequest? {
+    private(set) var endRemoteOffer: UInt32?
+    private var endRemoteRequested = false
+
+    mutating func takeRequestFlags() -> UInt16 {
+        defer { endRemoteRequested = false }
+        return DisplayConfigurationRequest.detailedFailureFlag |
+            (endRemoteRequested ? DisplayConfigurationRequest.endRemoteFlag : 0)
+    }
+
+    mutating func begin(_ requested: DisplayConfigurationRequest,
+                        endingRemoteAfter refusal: UInt32? = nil) -> DisplayConfigurationRequest? {
+        if let refusal, refusal != endRemoteOffer { return nil }
         let candidate = DisplayConfigurationRequest(
             width: requested.width,
             height: requested.height,
@@ -285,7 +298,9 @@ struct DisplayRequestGate {
             latestDesired = nil
             return nil
         }
-        return issue(candidate)
+        let request = issue(candidate)
+        endRemoteRequested = refusal != nil
+        return request
     }
 
     mutating func accept(_ ready: DisplayReady) -> DisplayConfigurationRequest? {
@@ -304,9 +319,14 @@ struct DisplayRequestGate {
         return issue(latestDesired)
     }
 
-    mutating func reject(_ failed: DisplayConfigurationFailed) -> DisplayConfigurationRequest? {
+    mutating func reject(_ failed: DisplayConfigurationFailed,
+                         capabilities: UInt16 = 0) -> DisplayConfigurationRequest? {
         guard let pending, pending.requestId == failed.requestId else { return nil }
         self.pending = nil
+        if effective == nil, failed.reason == .remoteControlOwnsScreen,
+           capabilities & DisplayCapabilities.endRemoteFlag != 0 {
+            endRemoteOffer = failed.requestId
+        }
         // Retry only a newer desired mode, never the rejected request itself.
         guard let latestDesired, !sameConfiguration(latestDesired, pending) else {
             self.latestDesired = nil
@@ -316,6 +336,8 @@ struct DisplayRequestGate {
     }
 
     mutating func reset() {
+        endRemoteOffer = nil
+        endRemoteRequested = false
         pending = nil
         effective = nil
         latestDesired = nil
@@ -344,6 +366,8 @@ struct DisplayRequestGate {
     private mutating func issue(
         _ candidate: DisplayConfigurationRequest
     ) -> DisplayConfigurationRequest {
+        endRemoteOffer = nil
+        endRemoteRequested = false
         nextRequestId &+= 1
         if nextRequestId == 0 { nextRequestId = 1 }
         let issued = DisplayConfigurationRequest(

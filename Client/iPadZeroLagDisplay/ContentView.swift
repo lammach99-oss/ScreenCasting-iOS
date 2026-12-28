@@ -668,40 +668,92 @@ struct DashboardPCDisplay: Equatable {
         @ObservedObject var networkManager: NetworkManager
         @State private var stopCheck: NetworkManager.TransferStopCheck?
 
+        private var pending: Bool { networkManager.isDisplayConfigurationPending }
+        private let starting = "Starting cast…"
+
         var body: some View {
             if networkManager.connectionState == .streaming, !networkManager.isRemoteControlSession,
-               networkManager.effectiveDisplayState == nil, let reason = networkManager.displayConfigurationFailureReason {
-                VStack(spacing: 16) {
-                    Text(reason.message).font(.headline).multilineTextAlignment(.center)
-                    if reason == .applyFailed {
-                        Text("For Extend, check Display settings on the PC, then tap Retry. You can also select Mirror on the PC.")
-                            .font(.subheadline)
-                            .foregroundStyle(Color.inkSecondary)
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    HStack {
-                        Button("Disconnect") {
-                            let check = networkManager.transferStopCheck()
-                            if check.message == nil { networkManager.stop() }
-                            else { stopCheck = check }
-                        }
-                        .confirmationDialog("Disconnect from your PC?", isPresented: Binding(
-                            get: { stopCheck != nil }, set: { if !$0 { stopCheck = nil } }),
-                            titleVisibility: .visible, presenting: stopCheck) { _ in
-                                Button("Disconnect", role: .destructive) { networkManager.stop() }
-                            } message: { check in Text(check.message ?? "") }
-                        Button("Retry") { networkManager.retryInitialDisplayConfiguration() }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
+               networkManager.effectiveDisplayState == nil, let reason = networkManager.displayOverlayFailure {
+                ViewThatFits(in: .vertical) {
+                    card(reason).fixedSize(horizontal: false, vertical: true)
+                    ScrollView { card(reason) }
                 }
-                .padding()
                 .frame(maxWidth: 420)
                 .background(Color.inkSurface, in: RoundedRectangle(cornerRadius: 14))
                 .foregroundStyle(Color.inkText)
+                .tint(Color.inkAccent)
+                .environment(\.colorScheme, .dark)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
                 .padding()
+                // Outside ViewThatFits: its alternatives would present the same dialog twice.
+                .confirmationDialog("Disconnect from your PC?", isPresented: Binding(
+                    get: { stopCheck != nil }, set: { if !$0 { stopCheck = nil } }),
+                    titleVisibility: .visible, presenting: stopCheck) { _ in
+                        Button("Disconnect", role: .destructive) { networkManager.stop() }
+                    } message: { check in Text(check.message ?? "") }
+                .onDisappear { stopCheck = nil }
+                .onChange(of: pending) { _, active in
+                    if active { UIAccessibility.post(notification: .announcement, argument: starting) }
+                }
             }
+        }
+
+        private func card(_ reason: DisplayConfigurationFailureReason) -> some View {
+            VStack(spacing: 16) {
+                Text(networkManager.displayConfigurationFailureMessage ?? reason.message)
+                    .font(.headline)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                if reason == .applyFailed {
+                    Text("For Extend, check Display settings on the PC, then tap Retry. You can also select Mirror on the PC.")
+                        .font(.subheadline)
+                        .foregroundStyle(Color.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 8) {
+                    Group { if pending { ProgressView() } else { Color.clear.frame(width: 20, height: 20) } }
+                        .accessibilityHidden(true)
+                    Text(starting).font(.subheadline).foregroundStyle(Color.inkSecondary)
+                }
+                .opacity(pending ? 1 : 0)
+                .accessibilityHidden(!pending)
+                ViewThatFits(in: .horizontal) {
+                    HStack { actions }
+                    VStack(spacing: 10) { actions }
+                }
+                .controlSize(.large)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            .multilineTextAlignment(.center)
+            .padding()
+        }
+
+        @ViewBuilder private var actions: some View {
+            let offer = networkManager.endRemoteOffer
+            let canEnd = offer != nil || networkManager.isEndRemotePending
+            let retry = Button { networkManager.retryInitialDisplayConfiguration() } label: {
+                Text("Retry").foregroundStyle(pending ? Color.inkSecondary : canEnd ? Color.inkAccent : Color.inkOnAccent)
+            }
+                .disabled(pending)
+                .accessibilityHint(canEnd ? "Checks again without ending the other session." : "")
+            if canEnd {
+                Button {
+                    guard let refusal = offer else { return }
+                    networkManager.retryInitialDisplayConfiguration(endingRemoteAfter: refusal)
+                } label: { Text("End other session and cast").foregroundStyle(pending ? Color.inkSecondary : Color.inkOnAccent) }
+                .buttonStyle(.borderedProminent)
+                .disabled(pending)
+                .accessibilityHint("Disconnects the other device and starts casting here.")
+                retry.buttonStyle(.bordered)
+            } else {
+                retry.buttonStyle(.borderedProminent)
+            }
+            Button("Disconnect") {
+                let check = networkManager.transferStopCheck()
+                if check.message == nil { networkManager.stop() }
+                else { stopCheck = check }
+            }
+            .buttonStyle(.bordered)
         }
     }
 

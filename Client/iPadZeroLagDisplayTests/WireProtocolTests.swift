@@ -1553,14 +1553,15 @@ final class VirtualDisplayRotationRecoveryTests: XCTestCase {
             }
         }
 
-        func beginDisplayConfiguration(accept: Bool = true) {
+        func beginDisplayConfiguration(accept: Bool = true, flags: UInt16 = 0) {
             var capabilities = Data(count: DisplayCapabilities.encodedSize)
             capabilities[0] = 1
             capabilities[1] = 1
             capabilities.storeLittleEndian(UInt32(2388), at: 4)
             capabilities.storeLittleEndian(UInt32(1668), at: 8)
             capabilities.storeLittleEndian(UInt16(120), at: 12)
-            control(.displayCapabilities, capabilities)
+            if flags == 0 { control(.displayCapabilities, capabilities) }
+            else { manager.receiveIdentityWireForTesting(type: .displayCapabilities, payload: capabilities, flags: flags) }
             request(.landscape)
             if accept { ready(.landscape, id: 1) }
         }
@@ -1891,6 +1892,49 @@ final class VirtualDisplayRotationRecoveryTests: XCTestCase {
         XCTAssertNil(DisplayConfigurationFailed.decode(Data([1, 255])))
     }
 
+    @MainActor func testEndOtherSessionAndCastClearsOfferWhilePending() async throws {
+        let manager = NetworkManager()
+        defer { manager.stopForTesting() }
+        let feed = Feed(manager)
+        manager.beginTransferWriterForTesting()
+        manager.useAutomaticOrientationForTesting()
+        manager.updateInterfaceOrientation(.landscape)
+        var flags: [UInt16] = []
+        manager.networkQueueForTesting.sync {
+            manager.controlSendForAudioTesting = { packet, completion in
+                if packet.count >= WireProtocol.headerSize, packet[5] == WireMessageType.displayConfigurationRequest.rawValue {
+                    flags.append(packet.loadLittleEndian(UInt16.self, at: 6))
+                }
+                completion(nil)
+            }
+        }
+        feed.beginDisplayConfiguration(accept: false, flags: 0x0010)
+        feed.control(.displayConfigurationFailed, Data([1, 3, 0, 0, 1, 0, 0, 0]))
+        try await awaitFixtureCondition("End offered") { manager.endRemoteOffer == 1 }
+        XCTAssertEqual(manager.displayConfigurationFailureMessage,
+                       "Another device is controlling this PC. End that session to cast here.")
+        manager.retryInitialDisplayConfiguration(endingRemoteAfter: 1)
+        try await awaitFixtureCondition("End pending") { manager.isDisplayConfigurationPending }
+        XCTAssertNil(manager.endRemoteOffer)
+        XCTAssertTrue(manager.isEndRemotePending)
+        XCTAssertEqual(manager.displayConfigurationFailureReason, DisplayConfigurationFailureReason.remoteControlOwnsScreen)
+        feed.control(.displayConfigurationFailed, Data([1, 3, 0, 0, 2, 0, 0, 0]))
+        try await awaitFixtureCondition("End offered again") { manager.endRemoteOffer == 2 }
+        manager.retryInitialDisplayConfiguration()
+        try await awaitFixtureCondition("plain retry") { manager.isDisplayConfigurationPending }
+        XCTAssertEqual(manager.displayOverlayFailure, DisplayConfigurationFailureReason.remoteControlOwnsScreen)
+        XCTAssertNil(manager.endRemoteOffer)
+        XCTAssertFalse(manager.isEndRemotePending)
+        feed.control(.displayConfigurationFailed, Data([1, 3, 0, 0, 3, 0, 0, 0]))
+        try await awaitFixtureCondition("new offer") { manager.endRemoteOffer == 3 }
+        manager.updateInterfaceOrientation(.portrait)
+        manager.runOrientationDebounceForTesting()
+        try await awaitFixtureCondition("rotation") { manager.isDisplayConfigurationPending }
+        XCTAssertNil(manager.endRemoteOffer)
+        XCTAssertFalse(manager.isEndRemotePending)
+        manager.networkQueueForTesting.sync { XCTAssertEqual(flags, [1, 3, 1, 1]) }
+    }
+
     @MainActor func testDisplayStartupRefusalsPublishRecoveryInstructions() async throws {
         let cases: [(UInt8, String)] = [
             (3, "End the Remote control session on the PC, then try casting again."),
@@ -1930,6 +1974,7 @@ final class VirtualDisplayRotationRecoveryTests: XCTestCase {
             manager.isDisplayConfigurationPending && manager.displayConfigurationFailureMessage == nil
         }
         XCTAssertNil(manager.displayConfigurationFailureReason)
+        XCTAssertEqual(manager.displayOverlayFailure, DisplayConfigurationFailureReason.applyFailed)
         feed.ready(.landscape, id: 2)
         try await awaitFixtureCondition("retried display ready") { manager.effectiveDisplayState != nil }
     }

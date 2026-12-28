@@ -1700,10 +1700,129 @@ final class PairingReconnectRegressionTests: XCTestCase {
             attempted.append(endpoint)
         }
         fixture.network.reconnectLastPC()
-        fixture.network.reconnectLastPC()
-        fixture.network.networkQueueForTesting.sync {}
+        fixture.network.retrySavedRouteForTesting()
         XCTAssertEqual(attempted, [bonjour, manual])
         XCTAssertEqual(WifiReconnectTargetStore.load(defaults: defaults)?.endpoint, manual)
+    }
+
+    @MainActor func testCastingTimeoutAdvancesWithoutDisconnectThenUsesFullCycle() async throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network
+        network.dialForTesting = nil
+        let serviceRoute = service(UUID().uuidString)
+        let lan = NWEndpoint.hostPort(host: .ipv4(.loopback), port: 27015)
+        let other = service(UUID().uuidString)
+        let pin = fixture.pair(lan, identity: 1).fingerprint
+        fixture.pair(serviceRoute, identity: 1)
+        try fixture.saveTarget(lan)
+        network.updateDiscoveredWifiEndpoints([serviceRoute, other])
+        var sockets: [NWConnection] = []
+        var timers: [(TimeInterval, DispatchWorkItem)] = []
+        var cancellations: [NWConnection] = []
+        network.wifiSocketForTesting = (start: { socket, expected in
+            XCTAssertEqual(expected, pin)
+            sockets.append(socket)
+        }, cancel: { cancellations.append($0) })
+        network.scheduleConnectionWorkForTesting = { timers.append(($0, $1)) }
+        var disconnected = false
+        let subscription = network.$connectionState.sink { if case .disconnected = $0 { disconnected = true } }
+        defer { subscription.cancel() }
+        network.reconnectLastPC()
+        network.networkQueueForTesting.sync {}
+        func fire(_ expected: TimeInterval) throws {
+            XCTAssertEqual(timers.count, 1)
+            let (limit, work) = try XCTUnwrap(timers.first)
+            XCTAssertEqual(limit, expected)
+            timers.removeFirst()
+            network.networkQueueForTesting.sync { work.perform() }
+        }
+        for route in [serviceRoute, lan] {
+            let socket = try XCTUnwrap(sockets.last)
+            XCTAssertEqual(socket.endpoint, route)
+            let callback = try XCTUnwrap(socket.stateUpdateHandler)
+            try fire(2.5)
+            XCTAssertTrue(cancellations.last === socket)
+            network.networkQueueForTesting.sync { callback(.cancelled) }
+        }
+        await drainMainQueue()
+        XCTAssertFalse(disconnected)
+        XCTAssertEqual(sockets.map { $0.endpoint }, [serviceRoute, lan, other])
+        let last = try XCTUnwrap(sockets.last?.stateUpdateHandler)
+        try fire(8)
+        network.networkQueueForTesting.sync { last(.cancelled) }
+        try fire(0)
+        XCTAssertEqual(sockets.last?.endpoint, serviceRoute)
+        XCTAssertEqual(timers.first?.0, 8)
+
+        let failed = try XCTUnwrap(sockets.last?.stateUpdateHandler)
+        network.networkQueueForTesting.sync { failed(.failed(.posix(.ECONNRESET))) }
+        timers.removeAll()
+        network.reconnectLastPC()
+        network.networkQueueForTesting.sync {}
+        XCTAssertEqual(sockets.last?.endpoint, serviceRoute)
+        XCTAssertEqual(timers.first?.0, 2.5)
+        network.stopForTesting()
+        timers.removeAll()
+        network.retrySavedRouteForTesting()
+        XCTAssertEqual(sockets.last?.endpoint, serviceRoute)
+        XCTAssertEqual(timers.first?.0, 2.5)
+    }
+
+    func testFirstPickUnpinnedSavedAndRemoteKeepFullSetupLimit() throws {
+        for choice in ["picked", "unpinned", "remote"] {
+            let (fixture, cleanup) = try videoFixture()
+            defer { cleanup() }
+            let network = fixture.network
+            network.dialForTesting = nil
+            let selected = choice == "remote" ? videoEndpoint : service(UUID().uuidString)
+            if choice != "unpinned" { fixture.pair(selected, identity: 1) }
+            fixture.pair(.hostPort(host: .ipv4(.loopback), port: 27015), identity: 1)
+            try fixture.saveTarget(selected)
+            var limits: [TimeInterval] = []
+            network.wifiSocketForTesting = (start: { _, _ in }, cancel: { _ in })
+            network.scheduleConnectionWorkForTesting = { delay, _ in limits.append(delay) }
+            if choice == "picked" { network.connect(to: selected) }
+            else { network.reconnectLastPC() }
+            network.networkQueueForTesting.sync {}
+            XCTAssertEqual(limits, [8])
+        }
+    }
+
+    func testRejectedCastingRouteRetriesWithTheSamePin() throws {
+        for pinFailure in [false, true] {
+            let (fixture, cleanup) = try videoFixture()
+            defer { cleanup() }
+            let network = fixture.network
+            network.dialForTesting = nil
+            let route = service(UUID().uuidString)
+            let lan = NWEndpoint.hostPort(host: .ipv4(.loopback), port: 27015)
+            let pin = fixture.pair(lan, identity: 1).fingerprint
+            fixture.pair(route, identity: 1)
+            try fixture.saveTarget(lan)
+            var sockets: [NWConnection] = []
+            var timers: [DispatchWorkItem] = []
+            network.wifiSocketForTesting = (start: { socket, expected in
+                XCTAssertEqual(expected, pin)
+                sockets.append(socket)
+            }, cancel: { _ in })
+            network.scheduleConnectionWorkForTesting = { _, work in timers.append(work) }
+            network.reconnectLastPC()
+            network.networkQueueForTesting.sync {}
+            let deadline = try XCTUnwrap(timers.first)
+            timers.removeAll()
+            let callback = try XCTUnwrap(sockets.first?.stateUpdateHandler)
+            let verify = try XCTUnwrap(network.verifyWifiFingerprintForTesting)
+            network.networkQueueForTesting.sync {
+                if pinFailure { verify(UUID().uuidString) { XCTAssertFalse($0) } }
+                callback(.failed(pinFailure ? .posix(.ECONNRESET) : .tls(-9806)))
+                deadline.perform()
+            }
+            XCTAssertEqual(timers.count, 1)
+            let retry = try XCTUnwrap(timers.first)
+            network.networkQueueForTesting.sync { retry.perform() }
+            XCTAssertEqual(sockets.map { $0.endpoint }, [route, lan])
+        }
     }
 
     func testCastingReconnectRanksAllSameIdentityRoutesForEverySavedAddressKind() throws {
@@ -1728,8 +1847,8 @@ final class PairingReconnectRegressionTests: XCTestCase {
                 XCTAssertEqual(fingerprint, credential.fingerprint)
                 attempts.append(endpoint)
             }
-            for _ in expected { fixture.network.reconnectLastPC() }
-            fixture.network.networkQueueForTesting.sync {}
+            fixture.network.reconnectLastPC()
+            for _ in expected.dropFirst() { fixture.network.retrySavedRouteForTesting() }
             XCTAssertEqual(attempts.first, bonjour)
             XCTAssertEqual(Set(attempts.dropFirst().prefix(2)), Set([lan, ipv6]))
             XCTAssertEqual(Set(attempts.suffix(2)), Set([dns, tail]))
@@ -1769,8 +1888,7 @@ final class PairingReconnectRegressionTests: XCTestCase {
             attempted.append(endpoint)
         }
         fixture.network.reconnectLastPC()
-        fixture.network.reconnectLastPC()
-        fixture.network.networkQueueForTesting.sync {}
+        fixture.network.retrySavedRouteForTesting()
         XCTAssertEqual(attempted, [dns, manual])
     }
 
@@ -1791,8 +1909,7 @@ final class PairingReconnectRegressionTests: XCTestCase {
         }
         fixture.network.reconnectLastPC()
         fixture.network.updateDiscoveredWifiEndpoints([other, newRoute])
-        fixture.network.reconnectLastPC()
-        fixture.network.networkQueueForTesting.sync {}
+        fixture.network.retrySavedRouteForTesting()
         XCTAssertEqual(attempted, [manual, newRoute])
     }
 
@@ -2918,6 +3035,17 @@ final class WifiTransportNegotiationTests: XCTestCase {
 }
 
 final class TrustedReconnectPolicyTests: XCTestCase {
+    func testCastingSetupDeadlineOnlyShortensFirstCycleWithAnotherRoute() {
+        for first in [true, false] {
+            for tailnet in [true, false] {
+                for more in [true, false] {
+                    let limit = TrustedReconnectPolicy.castingSetupLimit(firstCycle: first, tailnet: tailnet, hasNext: more)
+                    XCTAssertEqual(limit, first && more && !tailnet ? 2.5 : 8)
+                }
+            }
+        }
+    }
+
     func testRemoteRefusalsOnlyRetryTransientScreenContention() {
         XCTAssertEqual(RemoteAccessRefusal(rawValue: "This PC is casting. Stop casting on the PC to control it remotely.")?.retry, false)
         XCTAssertEqual(RemoteAccessRefusal(rawValue: "Remote control is off.")?.retry, false)
