@@ -64,6 +64,8 @@ struct Tunnel {
 }
 
 pub(super) fn parse_key(bytes: &[u8]) -> Result<RpPairingFile> {
+    // Bound depth and expanded objects before the library builds the record.
+    crate::image::manifest(bytes).map_err(|_| Error::PairingFile)?;
     let record = RpPairingFile::from_bytes(bytes).map_err(|_| Error::PairingFile)?;
     if record.e_private_key.verifying_key() != record.e_public_key {
         return Err(Error::PairingFile);
@@ -71,20 +73,38 @@ pub(super) fn parse_key(bytes: &[u8]) -> Result<RpPairingFile> {
     Ok(record)
 }
 
-impl Tunnel {
-    async fn network(worker: &Worker, host: String, port: u16, key: Zeroizing<Vec<u8>>) -> Result<Self> {
-        let mut record = parse_key(&key)?;
-        drop(key);
+pub(super) async fn verified(host: String, port: u16, key: Zeroizing<Vec<u8>>, probe: bool)
+    -> Result<(RemotePairingClient<RpPairingSocket<TcpStream>>, std::net::SocketAddr)>
+{
+    let mut record = parse_key(&key)?;
+    drop(key);
+    // Only a valid greeting ends the candidate search. Verification runs once.
+    let greeting = async {
         let socket = timeout(Duration::from_secs(8), TcpStream::connect((host.as_str(), port)))
             .await.map_err(|_| Error::Unreachable)?.map_err(|_| Error::Unreachable)?;
-        let mut peer = socket.peer_addr().map_err(|_| Error::Unreachable)?;
+        let peer = socket.peer_addr().map_err(|_| Error::Unreachable)?;
         let mut rpc = RemotePairingClient::new(RpPairingSocket::new(socket), "IPhoneDirect");
-        rpc.attempt_pair_verify().await.map_err(|e| device(e, Error::NotThisDevice))?;
-        rpc.validate_pairing(&mut record).await.map_err(|e| device(e, Error::NotThisDevice))?;
-        drop(record);
+        rpc.attempt_pair_verify().await.map_err(|e| {
+            if probe { Error::Unreachable } else { device(e, Error::NotThisDevice) }
+        })?;
+        Ok((rpc, peer))
+    };
+    let (mut rpc, peer) = if probe {
+        // Closed ports refuse at once. Leave a known address time for name lookup on slow Wi-Fi.
+        timeout(Duration::from_secs(4), greeting).await.map_err(|_| Error::Unreachable)??
+    } else {
+        greeting.await?
+    };
+    rpc.validate_pairing(&mut record).await.map_err(|e| device(e, Error::NotThisDevice))?;
+    Ok((rpc, peer))
+}
+
+impl Tunnel {
+    async fn network(worker: &Worker, host: String, port: u16, key: Zeroizing<Vec<u8>>, probe: bool) -> Result<Self> {
+        let (mut rpc, mut peer) = verified(host, port, key, probe).await?;
         peer.set_port(rpc.create_tcp_listener().await.map_err(|e| device(e, Error::Lost))?);
         let data = timeout(Duration::from_secs(5), TcpStream::connect(peer))
-            .await.map_err(|_| Error::Unreachable)?.map_err(|_| Error::Unreachable)?;
+            .await.map_err(|_| Error::Lost)?.map_err(|_| Error::Lost)?;
         data.set_nodelay(true).map_err(|_| Error::Lost)?;
         let (lifetime, closed) = oneshot::channel();
         let data = DataSocket { stream: data, _lifetime: lifetime, owner: worker.shared.clone() };
@@ -114,7 +134,7 @@ pub(super) async fn run(
     let mut tunnel = tokio::select! {
         biased;
         _ = shared.cancelled() => return Ok(()),
-        result = timeout(Duration::from_secs(25), Tunnel::network(worker, host, port, key)) =>
+        result = timeout(Duration::from_secs(25), Tunnel::network(worker, host, port, key, files.is_none())) =>
             result.map_err(|_| Error::Lost)??,
     };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
@@ -145,4 +165,34 @@ pub(super) async fn run(
     }).await;
     drop(tunnel.control);
     result
+}
+
+#[tokio::test]
+async fn unrelated_listeners_are_retryable_before_verification() {
+    use tokio::{io::AsyncWriteExt, net::TcpListener};
+    let mut record = RpPairingFile::generate("test");
+    record.peer_identifier = Some("test".into());
+    record.peer_public_key = Some(record.e_public_key);
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut failures = Vec::new();
+    for response in [Some(&b"invalid message"[..]), Some(&[][..]), None] {
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            if let Some(bytes) = response {
+                socket.write_all(bytes).await.unwrap();
+                drop(socket);
+            }
+            std::future::pending::<()>().await;
+        };
+        let attempt = verified(address.ip().to_string(), address.port(), Zeroizing::new(record.to_bytes()), true);
+        let result = timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                r = attempt => r,
+                _ = server => unreachable!(),
+            }
+        }).await;
+        failures.push(result.ok().and_then(Result::err));
+    }
+    assert_eq!(failures, [Some(Error::Unreachable); 3]);
 }

@@ -4,7 +4,30 @@ import XCTest
 final class SettingsViewTests: XCTestCase {
     func testPhoneSettingsOnlyOfferRemotePreferences() {
         XCTAssertEqual(PhoneSettingsSection.allCases.map(\.rawValue),
-                       ["Connection", "Clipboard", "Trusted PCs", "Advanced"])
+                       ["Connection", "Control from iPad", "Clipboard", "Trusted PCs", "Advanced"])
+    }
+
+    func testIPhoneControlHelpCopyCoversStepsAndMissingDeveloperOption() {
+        XCTAssertEqual(IPhoneDirectHelpContent.navigationTitle, "Control from iPad")
+        XCTAssertEqual(IPhoneDirectHelpContent.entryTitle, "Let an iPad control this iPhone")
+        XCTAssertEqual(IPhoneDirectHelpContent.settingsSectionTitle, "Control from iPad")
+        XCTAssertEqual(IPhoneDirectHelpContent.settingsSubtitle, "Setup steps for this iPhone")
+        XCTAssertEqual(IPhoneDirectHelpContent.lanCardSubtitle, "View setup steps")
+        XCTAssertEqual(IPhoneDirectHelpContent.prerequisites, ["iOS 27 or later", "Same Wi-Fi as your iPad"])
+        XCTAssertEqual(IPhoneDirectHelpContent.pairSteps.count, 4)
+        XCTAssertEqual(IPhoneDirectHelpContent.pairSteps.first,
+                       "On your iPad, open this app, tap Set up on the iPhone card, then Start pairing.")
+        XCTAssertEqual(IPhoneDirectHelpContent.pairFooter,
+                       "The code appears on the iPad after the iPhone asks for it.")
+        XCTAssertEqual(IPhoneDirectHelpContent.missingOptionHeader, "If you don't see it")
+        XCTAssertTrue(IPhoneDirectHelpContent.missingOptionBody.contains("Developer Mode"))
+        XCTAssertTrue(IPhoneDirectHelpContent.missingOptionBody.contains("Developer page"))
+        XCTAssertTrue(IPhoneDirectHelpContent.missingOptionBody.contains("computer with a cable"))
+        XCTAssertTrue(IPhoneDirectHelpContent.missingOptionBody.contains("Trust"))
+        let allText = IPhoneDirectHelpContent.allText.joined(separator: "\n").lowercased()
+        for forbidden in ["app-prefs:", "prefs:"] {
+            XCTAssertFalse(allText.contains(forbidden), forbidden)
+        }
     }
 
     func testTroubleshootingPCSettingsValue() {

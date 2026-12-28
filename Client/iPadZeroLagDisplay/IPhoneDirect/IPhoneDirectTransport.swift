@@ -73,6 +73,7 @@ final class IPhoneCallbacks: @unchecked Sendable {
     }
 
     func state(_ state: Int32, error: Int32) {
+        if state == 5 || state == 6 { lock.withLock { queue.loss() } }
         DispatchQueue.main.async { self.onState(state, error) }
     }
 
@@ -186,11 +187,13 @@ final class IPhoneCallbacks: @unchecked Sendable {
 
     private var handle: Handle?
 
-    init?(host: String, port: UInt16, key: Data, image: IPhoneImage? = nil, callbacks: IPhoneCallbacks) {
+    init?(host: String, port: UInt16, key: Data, image: IPhoneImage? = nil,
+          verifyOnly: Bool = false, callbacks: IPhoneCallbacks) {
         var bridge = callbacks.bridge()
         let pointer = host.withCString { name in
             key.withUnsafeBytes { (data: UnsafeRawBufferPointer) in
                 let bytes = data.bindMemory(to: UInt8.self).baseAddress
+                if verifyOnly { return ipd_pair_verify(name, port, bytes, data.count, &bridge) }
                 if let image {
                     return image.withImage { ipd_mount(name, port, bytes, data.count, $0, &bridge) }
                 }

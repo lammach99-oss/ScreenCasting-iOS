@@ -165,7 +165,9 @@ fn maps_device_errors_without_returning_text() {
         let err = IdeviceError::CoreDevice(CoreDeviceError::DeviceError(message.into()));
         assert_eq!(device(err, Error::Video), expected);
     }
-    assert_eq!(device(IdeviceError::ServiceNotFound, Error::Lost), Error::DeveloperImage);
+    assert_eq!(device(IdeviceError::ServiceNotFound, Error::Lost), Error::Lost);
+    assert_eq!(device(IdeviceError::DeveloperModeNotEnabled, Error::Lost), Error::DeveloperMode);
+    assert_eq!(device(IdeviceError::ImageNotMounted, Error::Lost), Error::DeveloperImage);
 }
 
 #[tokio::test]
@@ -314,7 +316,7 @@ fn keyframe_alone_does_not_enable_input_when_hid_fails() {
     resume.send(()).unwrap();
     let event = next(&rx);
     ipd_close(handle);
-    assert_eq!(event, (id, 3, Error::DeveloperImage as i32));
+    assert_eq!(event, (id, 3, Error::Lost as i32));
     assert_eq!(stats.touch_queue_peak, 0);
 }
 
@@ -418,4 +420,80 @@ fn mount_rejects_wrong_pin_before_connecting() {
         assert!(rx.try_recv().is_err());
         assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
+}
+
+#[test]
+fn image_accepts_only_matching_digests_in_one_identity() {
+    use plist::{Value, plist};
+    use sha2::{Digest, Sha384};
+    let dmg = Value::Data(Sha384::digest(b"image").to_vec());
+    let trust = Value::Data(Sha384::digest(b"cache").to_vec());
+    let identity = |a: Value, b: Value| plist!({"Manifest": {
+        "PersonalizedDMG": {"Digest": a}, "LoadableTrustCache": {"Digest": b}
+    }});
+    let wrong = Value::Data(vec![0; 48]);
+    let check = |bytes: &[u8]| unsafe {
+        ipd_check_image(&image_view([b"image", b"cache", bytes]))
+    };
+    let valid = identity(dmg.clone(), trust.clone());
+    for (ids, expected) in [
+        (plist!([{}, valid]), 0),
+        (plist!([identity(dmg.clone(), wrong.clone()), identity(wrong.clone(), trust.clone())]), 11),
+        (plist!([identity(Value::from("data"), trust.clone())]), 11),
+        (plist!([identity(dmg, Value::from(1))]), 11),
+        (plist!([{"Manifest": {"LoadableTrustCache": {"Digest": trust}}}]), 11),
+        (plist!({"Manifest": {}}), 11),
+        (plist!([{"Manifest": false}]), 11),
+    ] {
+        let manifest = plist!({"BuildIdentities": ids});
+        let mut xml = vec![];
+        manifest.to_writer_xml(&mut xml).unwrap();
+        assert_eq!(check(&xml), expected);
+        assert_eq!(check(&xml[..xml.len() - 5]), 11);
+        let mut binary = vec![];
+        manifest.to_writer_binary(&mut binary).unwrap();
+        assert_eq!(check(&binary), expected);
+        assert_eq!(check(&binary[..binary.len() - 5]), 11);
+    }
+}
+
+#[test]
+fn image_bounds_sizes_before_copy_and_rejects_deep_or_expanding_plists() {
+    let view = image_view([&[1]; 3]);
+    for oversized in [
+        IPDImage { image_length: 64 * 1024 * 1024 + 1, ..view },
+        IPDImage { trust_cache_length: 64 * 1024 + 1, ..view },
+        IPDImage { build_manifest_length: 4 * 1024 * 1024 + 1, ..view },
+    ] {
+        assert_eq!(unsafe { ipd_check_image(&oversized) }, 11);
+    }
+    let deep = format!("<plist>{}{}</plist>", "<array>".repeat(30000), "</array>".repeat(30000));
+    let mut binary = b"bplist00".to_vec();
+    let mut offsets = vec![];
+    for i in 0..30 {
+        offsets.push(binary.len() as u8);
+        binary.extend([0xa2, i + 1, i + 1]);
+    }
+    offsets.push(binary.len() as u8);
+    binary.push(9);
+    let table = binary.len() as u64;
+    binary.extend(offsets);
+    binary.extend([0, 0, 0, 0, 0, 0, 1, 1]);
+    for n in [31, 0, table] { binary.extend(n.to_be_bytes()); }
+    for bytes in [deep.as_bytes(), &binary] {
+        assert_eq!(unsafe { ipd_check_image(&image_view([b"a", b"b", bytes])) }, 11);
+    }
+}
+
+#[test]
+fn local_developer_image_if_supplied() {
+    let Some(root) = std::env::var_os("IPD_DDI") else { return };
+    let files = ["Image.dmg", "Image.dmg.trustcache", "BuildManifest.plist"]
+        .map(|name| std::fs::read(std::path::Path::new(&root).join(name)).unwrap());
+    assert_eq!(image::check(&files), Ok(()));
+    let parsed = image::manifest(&files[2]).unwrap();
+    let mut binary = vec![];
+    plist::Value::Dictionary(parsed).to_writer_binary(&mut binary).unwrap();
+    assert_eq!(unsafe { ipd_check_image(&image_view([&files[0], &files[1], &binary])) }, 0);
+    assert_eq!(unsafe { ipd_check_image(&image_view(files.each_ref().map(Vec::as_slice))) }, 0);
 }

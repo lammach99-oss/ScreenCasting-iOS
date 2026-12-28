@@ -96,15 +96,38 @@ enum Miss {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Case {
     Expired, Already, ModeOff, Locked, PasswordProtected, ModeError, Lost, Stored, Sign(Miss),
-    Refused, Unconfirmed,
+    Refused, Unconfirmed, WrongIdentity, ChangedDigest,
     CancelSigning, CancelUpload, CancelMount, DropDuringSigning, LockedMount, ModeDisabled,
 }
 
-fn assets() -> image::Files {
-    let manifest = r#"<plist version="1.0"><dict><key>BuildIdentities</key><array><dict>
-        <key>ApBoardID</key><integer>1</integer><key>ApChipID</key><integer>2</integer>
-        <key>Manifest</key><dict/></dict></array></dict></plist>"#;
-    [vec![7; 8192], vec![8; 23], manifest.as_bytes().to_vec()]
+fn assets(case: Case) -> image::Files {
+    use sha2::{Digest, Sha384};
+    let image = vec![7; 8192];
+    let cache = vec![8; 23];
+    let dmg = Value::Data(Sha384::digest(&image).to_vec());
+    let trust = Value::Data(Sha384::digest(&cache).to_vec());
+    let identity = |board: i32, digest: Value, rules: Vec<Value>| plist::plist!({
+        "ApBoardID": board, "ApChipID": 2,
+        "Manifest": {
+            "PersonalizedDMG": {"Info": {}, "Trusted": true, "Digest": digest},
+            "LoadableTrustCache": {
+                "Info": {"RestoreRequestRules": Value::Array(rules)},
+                "Trusted": true, "Digest": trust.clone()
+            }
+        }
+    });
+    let wrong = Value::Data(vec![0; 48]);
+    let selected = match case {
+        Case::WrongIdentity => identity(1, wrong, vec![]),
+        Case::ChangedDigest => identity(1, dmg.clone(), vec![
+            plist::plist!({"Conditions": {}, "Actions": {"Digest": wrong}})
+        ]),
+        _ => identity(1, dmg.clone(), vec![]),
+    };
+    let manifest = plist::plist!({"BuildIdentities": [identity(3, dmg, vec![]), selected]});
+    let mut bytes = vec![];
+    manifest.to_writer_xml(&mut bytes).unwrap();
+    [image, cache, bytes]
 }
 
 impl Phone {
@@ -146,7 +169,7 @@ impl Phone {
                 reply(&mut peer, "Error", code).await;
                 return;
             }
-            Sign(_) | Refused | CancelSigning | DropDuringSigning => {
+            Sign(_) | Refused | CancelSigning | DropDuringSigning | WrongIdentity | ChangedDigest => {
                 match case {
                     Sign(Miss::Described) => reply_fields(&mut peer, Dictionary::from_iter([
                         ("Error", Value::from("InternalError")),
@@ -168,6 +191,7 @@ impl Phone {
                 reply(&mut peer, "PersonalizationIdentifiers", ids).await;
                 request(&mut peer, "Command", "QueryNonce").await;
                 reply(&mut peer, "PersonalizationNonce", Value::Data(vec![1; 32])).await;
+                if matches!(case, WrongIdentity | ChangedDigest) { return; }
                 signing.await.unwrap();
                 if !matches!(case, Sign(_)) { return; }
             }
@@ -227,6 +251,11 @@ async fn scenario(case: Case, expected: i32) {
             assert!(request.remove("ApChipID") == Some(Value::from(2)));
             assert!(request.remove("ApBoardID") == Some(Value::from(1)));
             assert!(request.remove("ApNonce") == Some(Value::Data(vec![1; 32])));
+            use sha2::{Digest, Sha384};
+            for (name, data) in [("PersonalizedDMG", vec![7; 8192]), ("LoadableTrustCache", vec![8; 23])] {
+                let component = request.remove(name).unwrap().into_dictionary().unwrap();
+                assert_eq!(component["Digest"], Value::Data(Sha384::digest(data).to_vec()));
+            }
             started.send(()).expect("unexpected signing");
             match case {
                 Sign(_) => Ok(Value::Dictionary(Dictionary::from_iter([
@@ -239,7 +268,7 @@ async fn scenario(case: Case, expected: i32) {
         };
         let now = tokio::time::Instant::now();
         let deadline = if case == Expired { now - Duration::from_secs(1) } else { now + Duration::from_secs(120) };
-        mount::run(worker, &mut Provider(tx), &mut discovery(), assets(), &mut closed, deadline, send).await
+        mount::run(worker, &mut Provider(tx), &mut discovery(), assets(case), &mut closed, deadline, send).await
     }));
     let (id, phase, error) = next(&rx);
     assert_eq!((phase, error), (0, 0));
@@ -309,4 +338,57 @@ async fn close_interrupts_signing_upload_and_mount_and_fences_callbacks() {
 async fn preserves_device_errors_during_mount() {
     scenario(Case::LockedMount, 6).await;
     scenario(Case::ModeDisabled, 13).await;
+}
+
+#[tokio::test]
+async fn rejects_wrong_phone_identity_or_rewritten_digest_before_signing() {
+    for case in [Case::WrongIdentity, Case::ChangedDigest] {
+        assert_eq!(image::check(&assets(case)), Ok(()));
+        scenario(case, 11).await;
+    }
+}
+
+#[tokio::test]
+async fn absent_stream_services_require_an_image_only_after_lookup() {
+    for (enabled, present, expected) in [
+        (false, false, Error::DeveloperMode),
+        (true, true, Error::Lost),
+        (true, false, Error::DeveloperImage),
+    ] {
+        let (tx, ports) = tokio::sync::mpsc::unbounded_channel();
+        let mut phone = Phone { ports, held: None };
+        let mut provider = Provider(tx);
+        let mut rsd = discovery();
+        let peer = async {
+            let mut socket = phone.open("ProductVersion").await;
+            request(&mut socket, "Command", "QueryDeveloperModeStatus").await;
+            reply(&mut socket, "DeveloperModeStatus", enabled).await;
+            if enabled { phone.lookup(present).await; }
+        };
+        let (result, _) = tokio::join!(stream::check_services(&mut provider, &mut rsd), peer);
+        assert_eq!(result, Err(expected));
+    }
+}
+
+#[tokio::test]
+async fn malformed_lookup_does_not_trigger_automatic_preparation() {
+    for fields in [
+        plist::plist!({"Status": "Failed"}),
+        plist::plist!({"ImagePresent": true, "ImageSignature": []}),
+    ] {
+        let (tx, ports) = tokio::sync::mpsc::unbounded_channel();
+        let mut phone = Phone { ports, held: None };
+        let mut provider = Provider(tx);
+        let mut rsd = discovery();
+        let peer = async {
+            let mut socket = phone.open("ProductVersion").await;
+            request(&mut socket, "Command", "QueryDeveloperModeStatus").await;
+            reply(&mut socket, "DeveloperModeStatus", true).await;
+            let mut socket = phone.open("ProductVersion").await;
+            request(&mut socket, "Command", "LookupImage").await;
+            reply_fields(&mut socket, fields.into_dictionary().unwrap()).await;
+        };
+        let (result, _) = tokio::join!(stream::check_services(&mut provider, &mut rsd), peer);
+        assert_eq!(result, Err(Error::Lost));
+    }
 }

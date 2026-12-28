@@ -26,15 +26,15 @@ struct IPhoneKeyStore {
 
         var message: String {
             switch self {
-            case .invalid: return "This isn’t a valid iPhone key. Choose the pairing file (.plist, up to 16 KB)."
-            case .olderTool: return "This key was made by an older tool. Create a new one on the PC."
-            case .unavailable: return "The iPhone key couldn’t be read. Unlock this iPad and try again."
+            case .invalid: return "This pairing can’t be used. Pair your iPhone again, or choose another pairing file."
+            case .olderTool: return "This pairing was made by an older tool. Pair your iPhone again."
+            case .unavailable: return "The saved pairing couldn’t be read. Unlock this iPad and try again."
             }
         }
     }
 
     static func reminder(removed: Bool) -> String {
-        let result = removed ? "The iPhone key was saved." : "The iPhone key was saved. Delete the original file."
+        let result = removed ? "The pairing was saved." : "The pairing was saved. Delete the original file."
         return result + " You must delete any copies in Received files, Files or iCloud."
     }
 
@@ -90,6 +90,15 @@ struct IPhoneKeyStore {
         guard status == errSecSuccess, let data else { throw Failure.unavailable }
         try validate(data)
         return data
+    }
+
+    func savePaired(_ data: Data) throws {
+        guard data.count <= Self.limit,
+              let value = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+              let fields = value as? [String: Any],
+              (fields["alt_irk"] as? Data)?.count == 16,
+              (fields["host_alt_irk"] as? Data)?.count == 16 else { throw Failure.invalid }
+        try save(data)
     }
 
     func save(_ data: Data) throws {
@@ -148,6 +157,7 @@ struct IPhoneKeyStore {
 
 struct IPhoneKeyStatus {
     private var revision: UInt64 = 0
+    private(set) var stored = false
     private(set) var present = false
     private(set) var changing = false
 
@@ -158,7 +168,15 @@ struct IPhoneKeyStatus {
 
     mutating func applyRead(_ ticket: UInt64, present: Bool) -> Bool {
         guard revision == ticket, !changing else { return false }
+        stored = present
         self.present = present
+        return true
+    }
+
+    mutating func applyRead(_ ticket: UInt64, failure: IPhoneKeyStore.Failure?) -> Bool {
+        guard revision == ticket, !changing else { return false }
+        stored = failure != nil // An unreadable key may still be there, so ask before replacing it.
+        present = false
         return true
     }
 
@@ -168,6 +186,7 @@ struct IPhoneKeyStatus {
     }
 
     mutating func changed(present: Bool) {
+        stored = present
         self.present = present
         changing = false
     }

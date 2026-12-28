@@ -137,11 +137,9 @@ import SwiftUI
         ForEach(PhoneSettingsSection.allCases, id: \.self) { section in
             switch section {
             case .quality:
-                Section("Connection") {
-                    IdleTimeoutSettings()
-                    PhoneConnectionQuality(network: networkManager)
-                    SecurityScreenPreference(network: networkManager)
-                }
+                PhoneConnectionSection(network: networkManager)
+            case .controlFromIPad:
+                IPhoneDirectHelpSettingsSection()
             case .clipboard:
                 ClipboardSection(manager: networkManager, pasteboard: networkManager.remoteClipboardPasteboard,
                                  isTransferPresented: $isTransferPresented, showsFiles: false)
@@ -968,8 +966,20 @@ private extension Notification.Name {
     static let phoneClientLogsChanged = Notification.Name("ScreenCasting.phone.clientLogsChanged")
 }
 
+@MainActor private struct PhoneConnectionSection: View {
+    let network: NetworkManager
+
+    var body: some View {
+        Section("Connection") {
+            IdleTimeoutSettings()
+            PhoneConnectionQuality(network: network)
+            SecurityScreenPreference(network: network)
+        }
+    }
+}
+
 enum PhoneSettingsSection: String, CaseIterable {
-    case quality = "Connection", clipboard = "Clipboard", trusted = "Trusted PCs", diagnostics = "Advanced"
+    case quality = "Connection", controlFromIPad = "Control from iPad", clipboard = "Clipboard", trusted = "Trusted PCs", diagnostics = "Advanced"
 }
 
 extension ClientDeviceCapabilities {

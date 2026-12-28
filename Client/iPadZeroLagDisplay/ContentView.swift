@@ -2660,6 +2660,9 @@ struct SecureDesktopCover: View {
                             }
                             addPCButton
                         }
+                        if route == .lan && canChooseHost {
+                            IPhoneDirectHelpCard()
+                        }
                     }
                     .padding(16)
                 }

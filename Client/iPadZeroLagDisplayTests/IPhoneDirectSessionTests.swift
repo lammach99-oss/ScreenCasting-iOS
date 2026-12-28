@@ -11,6 +11,7 @@ import XCTest
     var hosts: [String] = []
     var mounts: [UInt16] = []
     var mountHost: String?
+    var imageAvailable = true
     var closeFinished: (@MainActor () -> Void)?
     var buttons: [IPhoneButton] = []
     var touches: [IPhoneTouch.Event] = []
@@ -25,11 +26,15 @@ import XCTest
     var deadlines: [@MainActor () -> Void] = []
 
     func makeSession(load: @escaping @MainActor () async throws -> Data? = { Data([0]) },
+                     defaults: UserDefaults? = nil,
                      display: IPhoneDisplay? = nil,
                      loadImage: @escaping IPhoneDirectSession.LoadImage = {
                          IPhoneImage(image: Data([1]), trustCache: Data([2]), buildManifest: Data([3]))
                      }) -> IPhoneDirectSession {
-        IPhoneDirectSession(loadKey: load, display: display, loadImage: loadImage, mount: { [self] host, port, _, _, sink in
+        IPhoneDirectSession(loadKey: load, defaults: defaults, display: display, loadImage: { [self] in
+            guard imageAvailable else { throw IPhoneImageStore.Failure.invalid }
+            return try await loadImage()
+        }, mount: { [self] host, port, _, _, sink in
             mounts.append(port)
             mountHost = host
             callbacks = sink
@@ -61,6 +66,11 @@ import XCTest
     func state(_ state: Int32, error: Int32 = 0) async {
         callbacks?.state(state, error: error)
         await drainCallbacks()
+    }
+
+    func finishImageClose(_ session: IPhoneDirectSession) async {
+        closeFinished?()
+        for _ in 0..<100 where session.phase == .betweenAttempts { await Task.yield() }
     }
 
     func drainCallbacks() async {
@@ -249,13 +259,21 @@ final class IPhoneDirectSessionTests: XCTestCase {
         await fake.state(1)
         let key = try IPhoneTestVideo.unit()
         XCTAssertTrue(display.show(key, time: 1))
+        XCTAssertTrue(session.hasPicture)
+        XCTAssertFalse(display.send(.down, at: display.center, video: window.bounds.size))
+        XCTAssertTrue(fake.touches.isEmpty)
         await fake.state(5)
         XCTAssertEqual(session.phase, .startingVideo)
         await fake.state(2)
         let center = CGPoint(x: 160, y: 240)
         now = 1
         XCTAssertFalse(display.send(.down, at: center, video: window.bounds.size))
+        try output.replaceImage()
         XCTAssertTrue(display.show(key, time: 2))
+        XCTAssertFalse(display.send(.down, at: center, video: window.bounds.size))
+        try output.replaceImage()
+        display.setNeedsLayout()
+        display.layoutIfNeeded()
         XCTAssertTrue(display.send(.down, at: center, video: window.bounds.size))
         await fake.state(5)
         now = 1.5
@@ -265,15 +283,24 @@ final class IPhoneDirectSessionTests: XCTestCase {
         XCTAssertTrue(display.send(.move, at: center, video: window.bounds.size))
         XCTAssertTrue(display.send(.up, at: center, video: window.bounds.size))
         XCTAssertFalse(display.send(.down, at: center, video: window.bounds.size))
-        XCTAssertEqual(display.refusedTouches, 2)
+        XCTAssertEqual(display.refusedTouches, 3)
+        output.onEnqueue = { try? output.replaceImage() }
         XCTAssertTrue(display.show(key, time: 4))
+        output.onEnqueue = nil
         XCTAssertTrue(display.send(.down, at: center, video: window.bounds.size))
         XCTAssertTrue(display.send(.up, at: center, video: window.bounds.size))
-        XCTAssertEqual(fake.touches.map(\.phase), [.down, .move, .up, .down, .up])
+        await fake.state(6)
+        XCTAssertFalse(display.send(.down, at: center, video: window.bounds.size))
+        output.onEnqueue = { try? output.replaceImage() }
+        XCTAssertTrue(display.show(key, time: 5))
+        output.onEnqueue = nil
+        XCTAssertTrue(display.send(.down, at: center, video: window.bounds.size))
+        XCTAssertTrue(display.send(.up, at: center, video: window.bounds.size))
+        XCTAssertEqual(fake.touches.map(\.phase), [.down, .move, .up, .down, .up, .down, .up])
         XCTAssertEqual(session.phase, .streaming)
         XCTAssertTrue(session.hasPicture)
         XCTAssertEqual(fake.requests, 0)
-        XCTAssertTrue(fake.deadlines.isEmpty)
+        XCTAssertEqual(fake.deadlines.count, 3)
         XCTAssertEqual(display.recoveries, 0)
     }
 
@@ -562,6 +589,12 @@ final class IPhoneDirectSessionTests: XCTestCase {
     }
 
     @MainActor func testDecodeFailureBetweenDequeueAndDeliveryRejectsStaleKeyframe() async throws {
+        try await checkInFlightLoss(state: nil)
+        try await checkInFlightLoss(state: 5)
+        try await checkInFlightLoss(state: 6)
+    }
+
+    @MainActor private func checkInFlightLoss(state: Int32?) async throws {
         let display = IPhoneDisplay(frame: .zero)
         let delivered = expectation(description: "Delta after the replacement keyframe")
         let key = try IPhoneTestVideo.frame()
@@ -583,7 +616,8 @@ final class IPhoneDirectSessionTests: XCTestCase {
             return IPhoneHEVC.parse(frame.bytes, keyframe: frame.keyframe)
         })
         display.onFailure = {
-            sink.discardDependencies()
+            if let state { sink.state(state, error: 0) }
+            else { sink.discardDependencies() }
             sink.frame(IPhoneFrame(bytes: delta.bytes, keyframe: false, time: 2))
             sink.frame(IPhoneFrame(bytes: key.bytes, keyframe: true, time: 3))
             sink.frame(IPhoneFrame(bytes: delta.bytes, keyframe: false, time: 4))
@@ -718,6 +752,29 @@ final class IPhoneDirectSessionTests: XCTestCase {
         fake.closeFinished?()
     }
 
+    @MainActor func testReconnectRemembersOnlyWorkingPortAndPrefersLiveMatch() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let fake = FakeIPhoneConnection()
+        let session = fake.makeSession(defaults: defaults)
+        let target = try XCTUnwrap(IPhoneAddress.typed(UUID().uuidString))
+        await session.connect(target, allowed: { true })
+        await fake.state(3, error: 3)
+        fake.closeFinished?()
+        XCTAssertNil(fake.makeSession(defaults: defaults).previous)
+        await fake.state(2)
+        session.disconnect()
+        fake.closeFinished?()
+        let restored = fake.makeSession(defaults: defaults)
+        XCTAssertEqual(restored.previous?.ports, [49153])
+        XCTAssertEqual(restored.previous?.host, target.host)
+        let current = IPhoneAddress.bonjour(host: UUID().uuidString, port: 50001)
+        XCTAssertEqual(restored.reconnectTarget(current: current), current)
+        restored.forgetTarget()
+        XCTAssertNil(fake.makeSession(defaults: defaults).previous)
+    }
+
     @MainActor func testOnlyUnreachableRetriesAndOnlyAfterClose() async throws {
         let fake = FakeIPhoneConnection()
         let session = fake.makeSession()
@@ -738,7 +795,7 @@ final class IPhoneDirectSessionTests: XCTestCase {
         XCTAssertEqual(session.message, IPhoneFailure.unreachable.message)
     }
 
-    @MainActor func testPreparationRequiresTapAndReopensOnlyAnsweringPortOnceAfterClose() async throws {
+    @MainActor func testAutomaticPreparationReopensOnlyAnsweringPortOnceAfterClose() async throws {
         let fake = FakeIPhoneConnection()
         let session = fake.makeSession()
         await session.prepareAndConnect(allowed: { true })
@@ -747,11 +804,11 @@ final class IPhoneDirectSessionTests: XCTestCase {
         await fake.state(3, error: 3)
         fake.closeFinished?()
         await fake.state(3, error: 5)
-        fake.closeFinished?()
-        XCTAssertTrue(session.needsImage)
+        XCTAssertEqual(session.phase, .betweenAttempts)
         XCTAssertTrue(fake.mounts.isEmpty)
-        await session.prepareAndConnect(allowed: { true })
-        await session.prepareAndConnect(allowed: { true })
+        await fake.finishImageClose(session)
+        XCTAssertFalse(session.needsImage)
+        XCTAssertEqual(session.phase, .preparing)
         XCTAssertEqual(fake.mounts, [49153])
         XCTAssertEqual(fake.mountHost, "host")
         await fake.state(0)
@@ -777,10 +834,171 @@ final class IPhoneDirectSessionTests: XCTestCase {
         XCTAssertEqual(fake.ports.count, 3)
     }
 
+    @MainActor func testNextUserConnectionCanPrepareAgainAndStream() async throws {
+        let fake = FakeIPhoneConnection()
+        let session = fake.makeSession()
+        let address = try XCTUnwrap(IPhoneAddress.typed(UUID().uuidString))
+        for attempt in 1...2 {
+            await session.connect(address, allowed: { true })
+            await fake.state(3, error: 5)
+            await fake.finishImageClose(session)
+            XCTAssertEqual(fake.mounts.count, attempt)
+            await fake.state(3)
+            fake.closeFinished?()
+            if attempt == 1 {
+                await fake.state(3, error: 5)
+                await fake.finishImageClose(session)
+                XCTAssertEqual(fake.mounts.count, 1)
+                XCTAssertTrue(session.needsImage)
+                XCTAssertEqual(session.phase, .idle)
+            }
+        }
+        await fake.state(2)
+        XCTAssertEqual(session.phase, .streaming)
+        XCTAssertNil(session.message)
+        XCTAssertFalse(session.needsImage)
+        session.disconnect()
+        fake.closeFinished?()
+    }
+
+    @MainActor func testAutomaticPreparationFailureWaitsForManualRetry() async throws {
+        for failure in [IPhoneFailure.locked, .developerMode, .signing, .lost] {
+            let fake = FakeIPhoneConnection()
+            let session = fake.makeSession()
+            await session.connect(try XCTUnwrap(IPhoneAddress.typed(UUID().uuidString)), allowed: { true })
+            await fake.state(3, error: 5)
+            await fake.finishImageClose(session)
+            await fake.state(3, error: failure.rawValue)
+            await fake.finishImageClose(session)
+            XCTAssertEqual(session.phase, .idle)
+            XCTAssertEqual(session.message, failure.message)
+            XCTAssertTrue(session.needsImage)
+            XCTAssertEqual(fake.mounts, [49152])
+            XCTAssertEqual(fake.ports, [49152])
+            await session.prepareAndConnect(allowed: { true })
+            XCTAssertEqual(fake.mounts, [49152, 49152])
+            session.disconnect()
+            fake.closeFinished?()
+        }
+    }
+
+    @MainActor func testCancelledAutomaticLoadStopsWithoutAnOffer() async throws {
+        let fake = FakeIPhoneConnection()
+        let session = fake.makeSession(loadImage: { throw CancellationError() })
+        await session.connect(try XCTUnwrap(IPhoneAddress.typed(UUID().uuidString)), allowed: { true })
+        await fake.state(3, error: 5)
+        await fake.finishImageClose(session)
+        XCTAssertTrue(fake.mounts.isEmpty)
+        XCTAssertEqual(session.phase, .idle)
+        XCTAssertFalse(session.needsImage)
+        XCTAssertNil(session.message)
+    }
+
+    @MainActor func testMissingOrUnreadableImageKeepsOriginalOffer() async throws {
+        for failure in [IPhoneImageStore.Failure.invalid, .unavailable] {
+            let fake = FakeIPhoneConnection()
+            var reads = 0
+            let session = fake.makeSession(loadImage: { reads += 1; throw failure })
+            await session.connect(try XCTUnwrap(IPhoneAddress.typed(UUID().uuidString)), allowed: { true })
+            await fake.state(3, error: 5)
+            await fake.finishImageClose(session)
+            XCTAssertEqual(reads, 1)
+            XCTAssertTrue(fake.mounts.isEmpty)
+            XCTAssertEqual(session.phase, .idle)
+            XCTAssertTrue(session.needsImage)
+            XCTAssertEqual(session.message, IPhoneFailure.developerImage.message)
+        }
+    }
+
+    @MainActor func testDisconnectOrAdmissionLostDuringAutomaticCloseOrMount() async throws {
+        for disconnect in [true, false] {
+            for mounting in [true, false] {
+                let fake = FakeIPhoneConnection()
+                var allowed = true
+                let session = fake.makeSession()
+                await session.connect(try XCTUnwrap(IPhoneAddress.typed(UUID().uuidString)), allowed: { allowed })
+                await fake.state(3, error: 5)
+                if mounting { await fake.finishImageClose(session) }
+                if disconnect { session.disconnect() } else { allowed = false }
+                if mounting { await fake.state(3) }
+                await fake.finishImageClose(session)
+                XCTAssertEqual(fake.mounts.count, mounting ? 1 : 0)
+                XCTAssertEqual(fake.ports, [49152])
+                XCTAssertEqual(session.phase, .idle)
+                XCTAssertFalse(session.needsImage)
+                XCTAssertNil(session.message)
+            }
+        }
+    }
+
+    @MainActor func testShortLossOfAdmissionDuringVideoKeepsTheSession() async throws {
+        let fake = FakeIPhoneConnection()
+        var allowed = true
+        let session = fake.makeSession()
+        await session.connect(try XCTUnwrap(IPhoneAddress.typed(UUID().uuidString)), allowed: { allowed })
+        await fake.state(1)
+        await fake.state(2)
+        allowed = false
+        await fake.state(5)
+        XCTAssertEqual(session.phase, .streaming)
+        XCTAssertEqual(fake.ports, [49152])
+    }
+
+    @MainActor func testAdmissionDeniedWhenCloseCompletesCannotResumeLater() async throws {
+        let fake = FakeIPhoneConnection()
+        var allowed = true
+        let session = fake.makeSession()
+        await session.connect(try XCTUnwrap(IPhoneAddress.typed(UUID().uuidString)), allowed: { allowed })
+        await fake.state(3, error: 5)
+        allowed = false
+        fake.closeFinished?()
+        allowed = true
+        await fake.drainCallbacks()
+        XCTAssertEqual(session.phase, .idle)
+        XCTAssertTrue(fake.mounts.isEmpty)
+        XCTAssertNil(session.message)
+    }
+
+    @MainActor func testDisconnectOrAdmissionLostDuringAutomaticLoadBlocksMount() async throws {
+        for disconnect in [true, false] {
+            let fake = FakeIPhoneConnection()
+            var allowed = true
+            var resume: CheckedContinuation<IPhoneImage, Never>?
+            let reading = expectation(description: "Loading image")
+            let finished = expectation(description: "Image returned")
+            let session = fake.makeSession(loadImage: {
+                let files: IPhoneImage = await withCheckedContinuation { resume = $0; reading.fulfill() }
+                XCTAssertEqual(Task.isCancelled, disconnect)
+                finished.fulfill()
+                return files
+            })
+            let address = try XCTUnwrap(IPhoneAddress.typed(UUID().uuidString))
+            await session.connect(address, allowed: { allowed })
+            await fake.state(3, error: 5)
+            fake.closeFinished?()
+            await fulfillment(of: [reading], timeout: 2)
+            let suspended = try XCTUnwrap(resume)
+            if disconnect {
+                session.disconnect()
+                await session.connect(address, allowed: { true })
+            } else { allowed = false }
+            suspended.resume(returning: IPhoneImage(image: Data([1]), trustCache: Data([2]), buildManifest: Data([3])))
+            await fulfillment(of: [finished], timeout: 2)
+            XCTAssertTrue(fake.mounts.isEmpty)
+            XCTAssertEqual(session.phase, disconnect ? .connecting : .idle)
+            XCTAssertFalse(session.needsImage)
+            XCTAssertNil(session.message)
+            session.disconnect()
+            fake.closeFinished?()
+        }
+    }
+
     @MainActor private func offerPreparation(_ session: IPhoneDirectSession, _ fake: FakeIPhoneConnection) async throws {
+        fake.imageAvailable = false
         await session.connect(try XCTUnwrap(IPhoneAddress.typed("host")), allowed: { true })
         await fake.state(3, error: 5)
-        fake.closeFinished?()
+        await fake.finishImageClose(session)
+        fake.imageAvailable = true
         XCTAssertTrue(session.needsImage)
     }
 
@@ -796,7 +1014,7 @@ final class IPhoneDirectSessionTests: XCTestCase {
                 await session.connect(try XCTUnwrap(IPhoneAddress.typed("host")), allowed: { true })
                 await fake.state(3, error: 3)
             }
-            XCTAssertEqual(session.phase.announcement, "Connecting to iPhone…")
+            XCTAssertEqual(session.phase.announcement, "Connecting to your iPhone…")
             XCTAssertTrue(session.phase.canCancel)
             session.disconnect()
             XCTAssertEqual(session.phase, .closing)
@@ -895,13 +1113,13 @@ final class IPhoneDirectSessionTests: XCTestCase {
 
     @MainActor func testMountErrorsNeverTryAnotherPort() async throws {
         let messages: [Int32: String] = [
-            3: "The iPhone didn’t respond. Check the address and your Wi-Fi or Tailscale connection.",
+            3: "The iPhone didn’t respond. Check that both devices are on the same Wi-Fi, or check the address.",
             6: "The iPhone is locked. Unlock it and reconnect.",
             9: IPhoneFailure.lost.message,
             10: IPhoneFailure.internalError.message,
-            11: "These aren’t the developer image files this app accepts. Copy them from your PC again.",
-            12: "Apple’s signing server didn’t accept the request. Check the iPad’s internet connection and try again.",
-            13: "Developer Mode is off. Turn it on in Settings > Privacy & Security on the iPhone."
+            11: "These developer image files are invalid or don’t match this iPhone. Choose another developer image folder.",
+            12: "Apple didn’t confirm the setup. Check the iPad’s internet connection and try again.",
+            13: "Developer Mode is off. On the iPhone, turn it on in Settings > Privacy & Security > Developer Mode, then restart it."
         ]
         for (code, message) in messages {
             let fake = FakeIPhoneConnection()
@@ -925,8 +1143,10 @@ final class IPhoneDirectSessionTests: XCTestCase {
         await session.connect(try XCTUnwrap(IPhoneAddress.typed("host")), allowed: { true })
         await fake.state(3, error: 3)
         fake.closeFinished?()
+        fake.imageAvailable = false
         await fake.state(3, error: 5)
-        fake.closeFinished?()
+        await fake.finishImageClose(session)
+        fake.imageAvailable = true
         for code: Int32 in [3, 6, 9, 10, 12, 13] {
             let count = fake.mounts.count
             await session.prepareAndConnect(allowed: { true })
@@ -1025,8 +1245,9 @@ final class IPhoneDirectSessionTests: XCTestCase {
         ])
         for code: Int32 in 1...14 {
             await session.connect(try XCTUnwrap(IPhoneAddress.typed("host:50000")), allowed: { true })
+            fake.imageAvailable = false
             await fake.state(3, error: code)
-            fake.closeFinished?()
+            await fake.finishImageClose(session)
             XCTAssertEqual(fake.events.last, "iphone_direct state=ended error=\(code == 14 ? 10 : code)")
         }
     }
@@ -1077,8 +1298,9 @@ final class IPhoneDirectSessionTests: XCTestCase {
         let address = try XCTUnwrap(IPhoneAddress.bonjour(host: "phone.local.", port: 49152))
         for code: Int32 in 0...14 {
             await session.connect(address, allowed: { true })
+            fake.imageAvailable = false
             await fake.state(3, error: code)
-            fake.closeFinished?()
+            await fake.finishImageClose(session)
             let expected = code == 14 ? IPhoneFailure.internalError : IPhoneFailure(rawValue: code)
             XCTAssertEqual(session.message, expected?.message)
             XCTAssertEqual(session.phase, .idle)
@@ -1093,7 +1315,24 @@ final class IPhoneDirectSessionTests: XCTestCase {
         for status in [IPhoneImageStatus.checking, .adding, .removing] {
             XCTAssertNil(status.action(needed: true))
         }
-        XCTAssertEqual(IPhoneDirectSession.Phase.preparing.announcement, "Preparing iPhone…")
+        XCTAssertEqual(IPhoneDirectSession.Phase.preparing.announcement, "Setting up your iPhone. Keep it unlocked.")
+    }
+
+    func testPairingOffersReplacementForAnyUsableImageAndRemovesOnlySavedFiles() {
+        for status in [IPhoneImageStatus.builtIn, .saved, .savedWithBuiltIn, .fallback] {
+            XCTAssertTrue(status.canReplace)
+            XCTAssertNil(status.action(needed: false))
+            XCTAssertEqual(status.action(needed: true), .prepare)
+            XCTAssertEqual(status.canRemove, status != .builtIn)
+        }
+        for status in [IPhoneImageStatus.checking, .adding, .removing, .invalid, .missing] {
+            XCTAssertFalse(status.canReplace)
+            XCTAssertEqual(status.canRemove, status == .invalid)
+        }
+        for status in [IPhoneImageStatus.savedWithBuiltIn, .fallback] {
+            XCTAssertTrue(status.removalMessage.contains("built-in"))
+        }
+        XCTAssertFalse(IPhoneImageStatus.saved.removalMessage.contains("built-in"))
     }
 
     @MainActor func testEditingAddressClearsPreparationOffer() async throws {

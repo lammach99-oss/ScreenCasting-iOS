@@ -27,7 +27,9 @@ struct IPhoneImage: Sendable {
 
 // Serialize imports, removals and reads, including those from a reopened setup sheet.
 actor IPhoneImageStore {
-    static let shared = IPhoneImageStore()
+    static let shared = IPhoneImageStore(
+        bundled: Bundle.main.resourceURL?.appendingPathComponent("IPhoneDeveloperImage", isDirectory: true)
+    )
     enum Failure: Error { case invalid, unavailable }
 
     private enum Part: String, CaseIterable {
@@ -37,9 +39,9 @@ actor IPhoneImageStore {
 
         var limit: Int {
             switch self {
-            case .image: return 19_533_824
-            case .cache: return 2_048
-            case .manifest: return 801_024
+            case .image: return 64 * 1024 * 1024
+            case .cache: return 64 * 1024
+            case .manifest: return 4 * 1024 * 1024
             }
         }
 
@@ -53,16 +55,18 @@ actor IPhoneImageStore {
     }
 
     private let root: URL?
+    private let bundled: URL?
     private let check: (IPhoneImage) -> Bool
     private let manager = FileManager.default
     private var directory: URL {
         (root ?? URL.applicationSupportDirectory).appendingPathComponent("IPhoneDeveloperImage", isDirectory: true)
     }
 
-    init(root: URL? = nil, check: @escaping (IPhoneImage) -> Bool = { files in
+    init(root: URL? = nil, bundled: URL? = nil, check: @escaping (IPhoneImage) -> Bool = { files in
         files.withImage { ipd_check_image($0) == 0 }
     }) {
         self.root = root
+        self.bundled = bundled
         self.check = check
     }
 
@@ -70,13 +74,24 @@ actor IPhoneImageStore {
         manager.fileExists(atPath: directory.path)
     }
 
-    func isSaved() -> Bool {
-        (try? load()) != nil
+    private func validated(_ folder: URL?) -> IPhoneImage? {
+        guard let folder, let files = try? Self.read(folder, mapped: true), check(files) else { return nil }
+        return files
+    }
+
+    func status() -> IPhoneImageStatus {
+        let hasBuiltIn = validated(bundled) != nil
+        guard isStored() else { return hasBuiltIn ? .builtIn : .missing }
+        if validated(directory) != nil { return hasBuiltIn ? .savedWithBuiltIn : .saved }
+        if hasBuiltIn { return .fallback }
+        return .invalid
     }
 
     func load() throws -> IPhoneImage {
-        let files = try Self.read(directory, mapped: true)
-        guard check(files) else { throw Failure.invalid }
+        try Task.checkCancellation()
+        if let files = validated(directory) { return files }
+        try Task.checkCancellation()
+        guard let files = validated(bundled) else { throw Failure.invalid }
         return files
     }
 
@@ -114,7 +129,7 @@ actor IPhoneImageStore {
     func importFolder(_ folder: URL) throws {
         let scoped = folder.startAccessingSecurityScopedResource()
         defer { if scoped { folder.stopAccessingSecurityScopedResource() } }
-        guard folder.resolvingSymlinksInPath() != directory.resolvingSymlinksInPath() else {
+        guard folder.resolvingSymlinksInPath().path != directory.resolvingSymlinksInPath().path else {
             throw Failure.invalid
         }
         let coordinator = NSFileCoordinator(filePresenter: nil)

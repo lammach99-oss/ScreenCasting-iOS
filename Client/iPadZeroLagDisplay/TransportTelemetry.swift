@@ -491,6 +491,7 @@ final class ConnectionJournal {
         case appState(StaticString)
         case iPhoneDirect(StaticString)
         case iPhoneDirectStats(IPhoneDirectStats)
+        case iPhonePairing(IPhonePairingStats)
         case udpLane(RemoteUdpLane.JournalState, RemoteUdpLane.Reason)
         case phoneReceive(PhoneReceive)
 
@@ -564,6 +565,9 @@ final class ConnectionJournal {
             case .phoneReceive(let receipt): return "remote_rx event=\(receipt.name) \(receipt.details)"
             case .appState(let state): return "app_state state=\(state)"
             case .iPhoneDirect(let line): return "\(line)"
+            case .iPhonePairing(let s):
+                return "iphone_pairing ready=\(s.ready) accepted=\(s.accepted) step=\(s.step) result=\(s.result)" +
+                    " missing=\(s.missing) wrong=\(s.wrong) verification=\(s.verification) seconds=\(s.seconds)"
             case .iPhoneDirectStats(let s):
                 return "iphone_direct_stats frames=\(s.frames) dropped_frames=\(s.droppedFrames)" +
                     " missing_packets=\(s.missingPackets) touch_queue_peak=\(s.touchQueuePeak)" +

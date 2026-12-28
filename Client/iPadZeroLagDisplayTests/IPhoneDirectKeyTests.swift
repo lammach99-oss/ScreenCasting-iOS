@@ -19,6 +19,30 @@ final class IPhoneDirectKeyTests: XCTestCase {
         return try PropertyListSerialization.data(fromPropertyList: values, format: .binary, options: 0)
     }
 
+    func testPairedRecordUpdatesOnlyAfterValidationWithExistingProtection() throws {
+        var existing = try plist()
+        let old = existing
+        let store = IPhoneKeyStore(client: IPhoneKeychain(
+            read: { _ in (errSecSuccess, existing) },
+            add: { _ in errSecDuplicateItem },
+            update: { query, values in
+                XCTAssertEqual(query[kSecAttrSynchronizable as String] as? Bool, false)
+                XCTAssertEqual(values[kSecAttrAccessible as String] as? String,
+                               kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String)
+                existing = values[kSecValueData as String] as! Data
+                return errSecSuccess
+            }, delete: { _ in XCTFail(); return errSecParam }
+        ))
+        for fields in [["host_alt_irk": Data(count: 16)], ["alt_irk": Data(count: 16)],
+                       ["alt_irk": Data(count: 16), "host_alt_irk": Data(count: 15)]] {
+            XCTAssertThrowsError(try store.savePaired(plist(changes: fields)))
+            XCTAssertTrue(existing == old)
+        }
+        let candidate = try plist(changes: ["alt_irk": Data(count: 16), "host_alt_irk": Data(count: 16)])
+        try store.savePaired(candidate)
+        XCTAssertTrue(try store.load() == candidate)
+    }
+
     func testValidationRejectsMissingMalformedAndOversizedKeys() throws {
         XCTAssertTrue(IPhoneKeyStore().valid(try plist()))
         let invalid = try [
@@ -127,6 +151,27 @@ final class IPhoneDirectKeyTests: XCTestCase {
         XCTAssertFalse(try store.importFile(file))
         XCTAssertEqual(checks, 2)
         XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testUnusableStoredKeyCanBeRemovedWithoutAllowingConnection() throws {
+        for bytes in [Data(), try plist(missing: ["peer_identifier"])] {
+            let store = IPhoneKeyStore(client: IPhoneKeychain(
+                read: { _ in (errSecSuccess, bytes) }, add: { _ in errSecParam },
+                update: { _, _ in errSecParam }, delete: { _ in errSecParam }
+            ))
+            var state = IPhoneKeyStatus()
+            let ticket = state.beginRead()
+            XCTAssertThrowsError(try store.load()) { error in
+                XCTAssertTrue(state.applyRead(ticket, failure: error as? IPhoneKeyStore.Failure))
+            }
+            XCTAssertTrue(state.stored)
+            XCTAssertFalse(state.present)
+            let next = state.beginRead()
+            XCTAssertTrue(state.applyRead(next, present: false))
+            XCTAssertFalse(state.stored)
+            XCTAssertFalse(state.applyRead(ticket, failure: .invalid))
+            XCTAssertFalse(state.stored)
+        }
     }
 
     func testOldReadCannotOverwriteImportOrRemoval() {

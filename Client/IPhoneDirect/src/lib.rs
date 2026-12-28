@@ -1,6 +1,8 @@
 //! C entry points, serialized callbacks and transport lifetime.
 mod input;
 mod announcement;
+mod pairing;
+pub use pairing::*;
 mod image;
 mod mount;
 mod rtp;
@@ -50,7 +52,8 @@ fn device(error: IdeviceError, fallback: Error) -> Error {
     use IdeviceError::*;
     match error {
         DeviceLocked => Error::Locked,
-        ImageNotMounted | ServiceNotFound | DeveloperModeNotEnabled => Error::DeveloperImage,
+        ImageNotMounted => Error::DeveloperImage,
+        DeveloperModeNotEnabled => Error::DeveloperMode,
         InvalidHostID | RemotePairing(_) => Error::NotThisDevice,
         Socket(_) | NoEstablishedConnection | SessionInactive => Error::Lost,
         CoreDevice(CoreDeviceError::DeviceError(detail)) | UnexpectedResponse(detail) => {
@@ -100,6 +103,13 @@ pub struct IPDCallbacks {
 unsafe impl Send for IPDCallbacks {}
 
 pub enum IPDSession {}
+
+static UNCONFIRMED_RELEASES: AtomicUsize = AtomicUsize::new(0);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ipd_unconfirmed_releases() -> usize {
+    UNCONFIRMED_RELEASES.load(SeqCst)
+}
 
 // Opaque IDs are never dereferenced or reused. Late calls cannot alias a new
 // session, and racing close/input calls retain their own Arc until they return.
@@ -278,7 +288,7 @@ pub unsafe extern "C" fn ipd_check_key(key: *const u8, len: usize) -> i32 {
 pub unsafe extern "C" fn ipd_open(
     host: *const c_char, port: u16, key: *const u8, len: usize, callbacks: *const IPDCallbacks,
 ) -> *mut IPDSession {
-    unsafe { start(host, port, key, len, None, callbacks) }
+    unsafe { start(host, port, key, len, None, false, callbacks) }
 }
 
 /// # Safety
@@ -289,12 +299,22 @@ pub unsafe extern "C" fn ipd_mount(
     host: *const c_char, port: u16, key: *const u8, len: usize,
     image: *const IPDImage, callbacks: *const IPDCallbacks,
 ) -> *mut IPDSession {
-    unsafe { start(host, port, key, len, Some(image), callbacks) }
+    unsafe { start(host, port, key, len, Some(image), false, callbacks) }
+}
+
+/// # Safety
+/// Same buffer and callback lifetime requirements as ipd_open.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ipd_pair_verify(
+    host: *const c_char, port: u16, key: *const u8, len: usize, callbacks: *const IPDCallbacks,
+) -> *mut IPDSession {
+    if len > 16 * 1024 { return ptr::null_mut(); }
+    unsafe { start(host, port, key, len, None, true, callbacks) }
 }
 
 unsafe fn start(
     host: *const c_char, port: u16, key: *const u8, len: usize,
-    image: Option<*const IPDImage>, callbacks: *const IPDCallbacks,
+    image: Option<*const IPDImage>, verify_only: bool, callbacks: *const IPDCallbacks,
 ) -> *mut IPDSession {
     guarded(|| {
         if host.is_null() || port == 0 || key.is_null() || len == 0 || len > isize::MAX as usize
@@ -321,6 +341,14 @@ unsafe fn start(
         let host = host.to_owned();
         let key = zeroize::Zeroizing::new(unsafe { std::slice::from_raw_parts(key, len) }.to_vec());
         spawn(cb, async move |worker| {
+            if verify_only {
+                return tokio::select! {
+                    biased;
+                    _ = worker.shared.cancelled() => Ok(()),
+                    result = tokio::time::timeout(Duration::from_secs(15), tunnel::verified(host, port, key, false)) =>
+                        result.map_err(|_| Error::Lost)?.map(|_| ()),
+                };
+            }
             let files = files.transpose()?;
             if let Some(files) = &files {
                 image::check(files)?;

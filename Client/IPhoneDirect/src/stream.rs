@@ -42,16 +42,17 @@ impl StreamState {
         display: &mut Display,
         params: idevice::xpc::Dictionary,
     ) -> std::result::Result<plist::Value, IdeviceError> {
-        // Cancellation leaves an uncorrelated reply outstanding on this connection.
-        *self = Self::Pending;
+        // Only accepted media warrants stopAll. A pending second start
+        // leaves an uncorrelated reply, so cleanup needs a fresh connection.
+        let accepted = matches!(self, Self::Active);
+        if accepted { *self = Self::Pending; }
         let result = display.start_media_stream(params).await;
-        *self = match &result {
-            Ok(_) => Self::Active,
-            // stop_media_stream sends stopAll, including other controllers' streams.
+        match &result {
+            Ok(_) => *self = Self::Active,
             Err(IdeviceError::CoreDevice(CoreDeviceError::DeviceError(_))
-                | IdeviceError::DeviceLocked) => Self::Idle,
-            Err(_) => Self::Pending,
-        };
+                | IdeviceError::DeviceLocked) if accepted => *self = Self::Active,
+            Err(_) => {}
+        }
         result
     }
 
@@ -153,10 +154,19 @@ impl Watch {
         self.waiting_since = None;
     }
 
+    fn last_activity(&self, report: Option<Instant>) -> Instant {
+        report.unwrap_or(self.last_packet).max(self.last_packet)
+    }
+
+    // A still screen may send nothing for a while. The probe after three
+    // seconds asks for a picture first, so only a dead link blocks touches.
+    fn silence_deadline(&self, report: Option<Instant>) -> Instant {
+        self.last_activity(report) + 5 * SECOND
+    }
+
     fn probe(&self, now: Instant, report: Option<Instant>) -> bool {
-        let last = report.unwrap_or(self.last_packet).max(self.last_packet);
         self.waiting_since.is_some_and(|start| now >= start + SECOND)
-            || now >= last + 10 * SECOND
+            || now >= self.last_activity(report) + 3 * SECOND
     }
 
     fn stalled(&self, now: Instant, report: Option<Instant>) -> bool {
@@ -235,6 +245,7 @@ impl Session {
         let mut audio = Sequence::default();
         let mut video = Video::default();
         let mut watch = Watch::new(self.started);
+        let mut last_audio = None;
         let mut timing = PictureTiming::default();
         let mut tick = interval_at(self.started + SECOND, SECOND);
         let mut requests = KeyframeRequests::default();
@@ -264,7 +275,15 @@ impl Session {
                     report = false;
                 }
             }
+            let activity = self.video_feedback.last_report()
+                .max(self.audio_feedback.last_report()).max(last_audio);
             tokio::select! {
+                _ = tokio::time::sleep_until(watch.silence_deadline(activity)), if video.synced => {
+                    video.silence();
+                    timing.lost = Some(self.started.elapsed());
+                    worker.state(6);
+                    requests.pending = true;
+                }
                 _ = shared.requested.notified() => {
                     requests.pending |= shared.take_request();
                 }
@@ -274,16 +293,17 @@ impl Session {
                 _ = tick.tick() => {
                     tick.reset();
                     let now = Instant::now();
-                    if watch.stalled(now, self.video_feedback.last_report()) {
+                    if watch.stalled(now, activity) {
                         return Err(Error::Video);
                     }
                     report = true;
                     requests.pending |= shared.take_request() || !video.synced
-                        || watch.probe(now, self.video_feedback.last_report());
+                        || watch.probe(now, activity);
                 }
                 dg = self.audio.recv() => {
                     let dg = dg.map_err(|_| Error::Lost)?;
                     if let Some(packet) = self.audio_feedback.parse(&dg.data) {
+                        last_audio = Some(Instant::now());
                         audio.observe(packet.sequence_number);
                     }
                 }
@@ -291,6 +311,7 @@ impl Session {
                     let dg = dg.map_err(|_| Error::Lost)?;
                     let Some(packet) = self.video_feedback.parse(&dg.data) else { continue };
                     let now = Instant::now();
+                    watch.last_packet = now;
                     let previous = video.seq.expected;
                     let frame = worker.receive_video(&mut video, packet, &mut timing, now - self.started);
                     if frame.as_ref().is_some_and(|f| f.key) {
@@ -354,6 +375,21 @@ pub(super) async fn pump<R: ReadWrite>(
     }
 }
 
+pub(super) async fn check_services(
+    provider: &mut impl idevice::provider::RsdProvider, rsd: &mut RsdHandshake,
+) -> Result<()> {
+    use idevice::core_device::hid::{IndigoHidClient, UniversalHidServiceClient};
+    let required = [
+        Display::rsd_service_name(),
+        UniversalHidServiceClient::<Box<dyn ReadWrite>>::rsd_service_name(),
+        IndigoHidClient::<Box<dyn ReadWrite>>::rsd_service_name(),
+    ];
+    if required.iter().any(|name| !rsd.services.contains_key(name.as_ref())) {
+        return crate::mount::missing_service(provider, rsd).await;
+    }
+    Ok(())
+}
+
 pub(super) async fn run(
     worker: &Worker,
     adapter: &mut AdapterHandle,
@@ -363,8 +399,10 @@ pub(super) async fn run(
     let mut display = tokio::select! {
         biased;
         _ = shared.cancelled() => return Ok(()),
-        r = timeout(10 * SECOND, Display::connect_rsd(adapter, rsd)) =>
-            r.map_err(|_| Error::Lost)?.map_err(|e| device(e, Error::DeveloperImage))?,
+        r = timeout(10 * SECOND, async {
+            check_services(adapter, rsd).await?;
+            Display::connect_rsd(adapter, rsd).await.map_err(|e| device(e, Error::Lost))
+        }) => r.map_err(|_| Error::Lost)??,
     };
     let mut state = StreamState::Idle;
     let mut hid = None;
@@ -383,7 +421,8 @@ pub(super) async fn run(
     // through both release attempts, even on timeout, failure or panic.
     shared.streaming.store(false, SeqCst);
     if let Some(mut hid) = hid {
-        hid.release(shared).await;
+        let missed = hid.release(shared).await;
+        crate::UNCONFIRMED_RELEASES.fetch_add(missed, SeqCst);
     }
     let reconnect = async {
         Display::connect_rsd(adapter, rsd).await.map_err(|e| device(e, Error::Lost))
@@ -419,17 +458,18 @@ mod control_tests {
     }
 
     #[tokio::test]
-    async fn stale_start_reply_cannot_acknowledge_stop() {
+    async fn unconfirmed_start_never_stops_another_stream() {
         let (mut display, mut old) = connection().await;
         let mut state = StreamState::Idle;
         let pending = state.request(&mut display, Default::default());
         assert!(timeout(Duration::from_millis(10), pending).await.is_err());
         reply(&mut old, "CoreDevice.output", empty()).await;
 
-        let (fresh, mut peer) = connection().await;
-        reply(&mut peer, "CoreDevice.error", Value::from("refused")).await;
-        let stop = state.stop(display, async { Ok(fresh) });
-        assert_eq!(timeout(SECOND, stop).await.unwrap(), Err(Error::Lost));
+        let stop = state.stop(display, async { panic!("unconfirmed start must not reconnect") });
+        assert_eq!(timeout(SECOND, stop).await.unwrap(), Ok(()));
+        let mut sent = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut old, &mut sent).await.unwrap();
+        assert!(!sent.windows(7).any(|part| part == b"stopAll"));
     }
 
     #[tokio::test]
@@ -464,15 +504,16 @@ mod control_tests {
         }
         reply(&mut peer, "CoreDevice.error", Value::from("refused")).await;
         assert!(state.request(&mut display, Default::default()).await.is_err());
-        reply(&mut peer, "CoreDevice.error", Value::from("unexpected stop")).await;
+        reply(&mut peer, "CoreDevice.output", empty()).await;
+        reply(&mut peer, "CoreDevice.output", empty()).await;
         assert_eq!(state.stop(display, async { panic!("unexpected reconnect") }).await, Ok(()));
         let mut sent = Vec::new();
         tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut sent).await.unwrap();
-        assert!(!sent.windows(7).any(|part| part == b"stopAll"));
+        assert_eq!(sent.windows(7).any(|part| part == b"stopAll"), audio_started);
     }
 
     #[tokio::test]
-    async fn refused_start_never_sends_stop_all() {
+    async fn refused_start_stops_only_previously_accepted_audio() {
         check_refusal(false).await;
         check_refusal(true).await;
     }
@@ -587,6 +628,19 @@ fn fast_requests_share_one_deadline_and_keyframes_clear_deferred_work() {
     requests.pending |= shared.take_request();
     assert!(!requests.due(at(999)));
     assert!(requests.due(at(1000)));
+}
+
+#[test]
+fn quiet_link_probes_after_three_seconds_but_reports_keep_it_alive() {
+    let start = Instant::now();
+    let mut watch = Watch::new(start);
+    watch.complete(start);
+    assert!(!watch.probe(start + Duration::from_millis(2999), None));
+    assert!(watch.probe(start + 3 * SECOND, None));
+    assert!(!watch.probe(start + 3 * SECOND, Some(start + SECOND)));
+    // The probe runs on a one second tick and needs time for an answer.
+    assert_eq!(watch.silence_deadline(None), start + 5 * SECOND);
+    assert_eq!(watch.silence_deadline(Some(start + SECOND)), start + 6 * SECOND);
 }
 
 #[test]

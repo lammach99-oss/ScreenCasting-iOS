@@ -73,7 +73,7 @@ final class IPhoneDirectImageStoreTests: XCTestCase {
         }
     }
 
-    func testRejectsSymlinkDirectoryAndOversizeBeforeCheckingPins() async throws {
+    func testRejectsSymlinkDirectoryAndOversizeBeforeValidation() async throws {
         let store = IPhoneImageStore(root: root, check: { _ in
             XCTFail("Unexpected validation")
             return true
@@ -87,7 +87,7 @@ final class IPhoneDirectImageStoreTests: XCTestCase {
         try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
         try await assertRejected(store)
         try FileManager.default.removeItem(at: file)
-        try Data(repeating: 2, count: 2049).write(to: file)
+        try Data(repeating: 2, count: 65_537).write(to: file)
         try await assertRejected(store)
     }
 
@@ -116,6 +116,85 @@ final class IPhoneDirectImageStoreTests: XCTestCase {
         XCTAssertEqual(replacement.image, Data([4]))
         XCTAssertEqual(replacement.trustCache, Data([5]))
         XCTAssertEqual(replacement.buildManifest, Data([6]))
+    }
+
+    func testBundledImageSurvivesReplacementDamageAndRemoval() async throws {
+        try writeFiles()
+        let bundle = root.appendingPathComponent("Bundle")
+        try FileManager.default.moveItem(at: source, to: bundle)
+        let store = IPhoneImageStore(root: root, bundled: bundle, check: { files in
+            Self.accepts(files) || files.image == Data([4])
+        })
+        var status = await store.status()
+        XCTAssertEqual(status, .builtIn)
+        XCTAssertFalse(status.canRemove)
+        XCTAssertEqual(status.action(needed: true), .prepare)
+        try await store.remove()
+        let original = try await store.load()
+        XCTAssertTrue(Self.accepts(original))
+
+        try writeFiles(start: 4)
+        try await store.importFolder(source)
+        let replacement = try await store.load()
+        XCTAssertEqual(replacement.image, Data([4]))
+        status = await store.status()
+        XCTAssertEqual(status, .savedWithBuiltIn)
+        XCTAssertTrue(status.canRemove)
+        do {
+            try await store.importFolder(saved)
+            XCTFail("Imported the store’s own folder")
+        } catch IPhoneImageStore.Failure.invalid {}
+
+        try Data([9]).write(to: saved.appendingPathComponent(names[0]))
+        let fallback = try await store.load()
+        XCTAssertTrue(Self.accepts(fallback))
+        status = await store.status()
+        XCTAssertEqual(status, .fallback)
+        XCTAssertTrue(status.canRemove)
+        XCTAssertEqual(status.action(needed: true), .prepare)
+        try await store.remove()
+        status = await store.status()
+        XCTAssertEqual(status, .builtIn)
+        let afterRemoval = try await store.load()
+        XCTAssertTrue(Self.accepts(afterRemoval))
+    }
+
+    func testInvalidBundleAloneIsMissingAndDoesNotBlockSavedImage() async throws {
+        try writeFiles(start: 4)
+        let bundle = root.appendingPathComponent("Bundle")
+        try FileManager.default.moveItem(at: source, to: bundle)
+        let store = IPhoneImageStore(root: root, bundled: bundle, check: Self.accepts)
+        var status = await store.status()
+        XCTAssertEqual(status, .missing)
+        XCTAssertFalse(status.canRemove)
+        do {
+            _ = try await store.load()
+            XCTFail("Damaged bundle accepted")
+        } catch IPhoneImageStore.Failure.invalid {}
+        try writeFiles()
+        try await store.importFolder(source)
+        status = await store.status()
+        XCTAssertEqual(status, .saved)
+        let files = try await store.load()
+        XCTAssertTrue(Self.accepts(files))
+    }
+
+    func testLargerFilesAndEachSizeLimit() async throws {
+        let store = IPhoneImageStore(root: root, check: { _ in true })
+        try writeFiles()
+        for (name, count) in zip(names, [19_533_825, 65_536, 4_194_304]) {
+            let file = try FileHandle(forWritingTo: source.appendingPathComponent(name))
+            try file.truncate(atOffset: UInt64(count))
+            try file.close()
+        }
+        try await store.importFolder(source)
+        for (name, limit) in zip(names, [67_108_864, 65_536, 4_194_304]) {
+            try writeFiles()
+            let file = try FileHandle(forWritingTo: source.appendingPathComponent(name))
+            try file.truncate(atOffset: UInt64(limit + 1))
+            try file.close()
+            try await assertRejected(store)
+        }
     }
 
     func testFailedStagingLeavesOriginalsUntouched() async throws {

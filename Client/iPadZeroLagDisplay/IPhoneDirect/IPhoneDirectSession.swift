@@ -17,11 +17,11 @@ enum IPhoneFailure: Int32 {
         case .argument:
             return "The connection details are invalid. Check the address and try again."
         case .pairingFile:
-            return "The iPhone key is missing or incomplete. Add a valid iPhone key."
+            return "The saved pairing can’t be used. Pair your iPhone again."
         case .unreachable:
-            return "The iPhone didn’t respond. Check the address and your Wi-Fi or Tailscale connection."
+            return "The iPhone didn’t respond. Check that both devices are on the same Wi-Fi, or check the address."
         case .otherDevice:
-            return "This may be another Apple device. Choose the iPhone that matches your key."
+            return "This may be another Apple device, or your iPhone no longer accepts this pairing. Choose the iPhone you paired, or pair again."
         case .developerImage:
             return "This iPhone needs Apple’s developer image. Prepare it to continue."
         case .locked:
@@ -35,11 +35,11 @@ enum IPhoneFailure: Int32 {
         case .internalError:
             return "The iPhone connection couldn’t start. Reopen the app and try again."
         case .imageFiles:
-            return "These aren’t the developer image files this app accepts. Copy them from your PC again."
+            return "These developer image files are invalid or don’t match this iPhone. Choose another developer image folder."
         case .signing:
-            return "Apple’s signing server didn’t accept the request. Check the iPad’s internet connection and try again."
+            return "Apple didn’t confirm the setup. Check the iPad’s internet connection and try again."
         case .developerMode:
-            return "Developer Mode is off. Turn it on in Settings > Privacy & Security on the iPhone."
+            return "Developer Mode is off. On the iPhone, turn it on in Settings > Privacy & Security > Developer Mode, then restart it."
         }
     }
 }
@@ -98,7 +98,7 @@ enum IPhoneAdmission {
 
     static let shared = IPhoneDirectSession(loadKey: {
         try await Task.detached { try IPhoneKeyStore().load() }.value
-    }, loadImage: {
+    }, defaults: .standard, loadImage: {
         try await IPhoneImageStore.shared.load()
     }, mount: {
         NativeIPhoneConnection(host: $0, port: $1, key: $2, image: $3, callbacks: $4)
@@ -119,7 +119,18 @@ enum IPhoneAdmission {
     }
     @Published private(set) var hasPicture = false
     @Published private(set) var message: String?
-    @Published private(set) var previous: IPhoneAddress?
+    private static let targetKey = "iphoneDirect.lastTarget"
+    private let defaults: UserDefaults?
+    private var attempt: IPhoneAddress?
+    @Published private var working: IPhoneAddress?
+    var previous: IPhoneAddress? {
+        reconnectTarget(current: IPhoneDiscovery.active?.matchedAddress)
+    }
+
+    func reconnectTarget(current: IPhoneAddress?) -> IPhoneAddress? {
+        guard let working else { return needsImage ? attempt : nil }
+        return current ?? working
+    }
     @Published private var preparationPort: UInt16?
     var needsImage: Bool { preparationPort != nil }
     let display: IPhoneDisplay
@@ -141,13 +152,17 @@ enum IPhoneAdmission {
     private var allowed: (@MainActor () -> Bool)?
     private var pendingPorts: ArraySlice<UInt16> = []
     private var pendingKey: Data?
+    private var mayPrepare = false
+    private var imageTask: Task<Void, Never>?
 
-    init(loadKey: @escaping @MainActor () async throws -> Data?, display: IPhoneDisplay? = nil,
+    init(loadKey: @escaping @MainActor () async throws -> Data?, defaults: UserDefaults? = nil,
+         display: IPhoneDisplay? = nil,
          loadImage: @escaping LoadImage, mount: @escaping Mount,
          schedule: @escaping Schedule = { delay, fire in
              DispatchQueue.main.asyncAfter(deadline: .now() + delay) { fire() }
          }, record: @escaping IPhoneJournal.Record = { _ in },
          recordStats: @escaping IPhoneJournal.RecordStats = { _ in }, open: @escaping Open) {
+        self.defaults = defaults
         self.recordStats = recordStats
         self.record = record
         self.loadKey = loadKey
@@ -156,6 +171,11 @@ enum IPhoneAdmission {
         self.open = open
         self.schedule = schedule
         self.display = display ?? IPhoneDisplay(frame: .zero)
+        if let saved = defaults?.dictionary(forKey: Self.targetKey),
+           let host = saved["address"] as? String, let port = saved["port"] as? Int {
+            working = IPhoneAddress.bonjour(host: host, port: port)
+        }
+        self.display.inputEnabled = false
         self.display.onFailure = { [weak self] in
             guard let self, self.callbacks != nil else { return }
             self.callbacks?.discardDependencies()
@@ -188,7 +208,9 @@ enum IPhoneAdmission {
     }
 
     func forgetTarget() {
-        previous = nil
+        defaults?.removeObject(forKey: Self.targetKey)
+        working = nil
+        attempt = nil
         clearMessage()
     }
 
@@ -197,8 +219,8 @@ enum IPhoneAdmission {
     }
 
     func prepareAndConnect(allowed: @escaping @MainActor () -> Bool) async {
-        guard let previous, let preparationPort else { return }
-        await start(previous, prepareOn: preparationPort, allowed: allowed)
+        guard let attempt, let preparationPort else { return }
+        await start(attempt, prepareOn: preparationPort, allowed: allowed)
     }
 
     private func start(_ address: IPhoneAddress, prepareOn port: UInt16?,
@@ -206,8 +228,9 @@ enum IPhoneAdmission {
         guard phase == .idle, allowed(), !Task.isCancelled else { return }
         clearMessage()
         phase = port == nil ? .connecting : .preparing
-        previous = address
+        attempt = address
         self.allowed = allowed
+        mayPrepare = port == nil
         pendingPorts = (port.map { [$0] } ?? address.ports)[...]
         let ticket = UUID()
         generation = ticket
@@ -219,6 +242,7 @@ enum IPhoneAdmission {
             pendingKey = key
         } catch {
             guard generation == ticket else { return }
+            guard !Task.isCancelled, !(error is CancellationError), allowed() else { finish(nil); return }
             finish(.pairingFile)
             if let failure = error as? IPhoneKeyStore.Failure { message = failure.message }
             return
@@ -231,12 +255,40 @@ enum IPhoneAdmission {
             openNext(image: image)
         } catch {
             guard generation == ticket else { return }
+            guard !Task.isCancelled, !(error is CancellationError), allowed() else { finish(nil); return }
             finish(.imageFiles)
         }
     }
 
+    private func prepareAutomatically(on port: UInt16, ticket: UUID) {
+        imageTask = Task { [weak self] in
+            guard let self, self.generation == ticket else { return }
+            guard !Task.isCancelled, self.allowed?() == true else {
+                self.imageTask = nil
+                self.finish(nil)
+                return
+            }
+            do {
+                let image = try await self.loadImage()
+                guard self.generation == ticket else { return }
+                self.imageTask = nil
+                guard !Task.isCancelled else { self.finish(nil); return }
+                self.openNext(image: image)
+            } catch {
+                guard self.generation == ticket else { return }
+                self.imageTask = nil
+                guard !Task.isCancelled, !(error is CancellationError), self.allowed?() == true else {
+                    self.finish(nil)
+                    return
+                }
+                self.preparationPort = port
+                self.finish(.developerImage)
+            }
+        }
+    }
+
     private func openNext(image: IPhoneImage? = nil) {
-        guard allowed?() == true, let address = previous, let key = pendingKey,
+        guard allowed?() == true, let address = attempt, let key = pendingKey,
               let port = pendingPorts.popFirst() else { finish(nil); return }
         phase = image == nil ? .connecting : .preparing
         let ticket = UUID()
@@ -261,8 +313,15 @@ enum IPhoneAdmission {
     }
 
     private func changed(_ state: Int32, error: Int32, port: UInt16) {
+        // Once video runs, a short loss of focus (Control Center) must not end the session.
+        guard phase == .startingVideo || phase == .streaming || allowed?() == true else { disconnect(); return }
         if state == 3 {
             let failure: IPhoneFailure? = error == 0 ? nil : (IPhoneFailure(rawValue: error) ?? .internalError)
+            if failure == .developerImage, mayPrepare, pendingKey != nil {
+                mayPrepare = false
+                finish(failure, preparePort: port)
+                return
+            }
             if failure == .developerImage ||
                 (phase == .preparing && IPhoneFailure(rawValue: error)?.canRetryPreparation == true) {
                 preparationPort = port
@@ -282,15 +341,21 @@ enum IPhoneAdmission {
             pendingKey = nil
             pendingPorts = []
             phase = .streaming
+            display.inputEnabled = true
             if !streamed {
+                if let attempt {
+                    working = attempt.using(port: port)
+                    defaults?.set(["address": attempt.host, "port": Int(port)], forKey: Self.targetKey)
+                }
                 streamed = true
                 scheduleStats()
             }
             if deferredRequest { requestKeyframe() }
             else if !hasPicture { watchPicture() }
-        case 5 where phase == .startingVideo || phase == .streaming:
-            // Rust already requested a keyframe. Older queued frames can still decode.
-            display.markPictureStale()
+        case 5, 6:
+            guard phase == .startingVideo || phase == .streaming else { finish(.internalError); return }
+            // Rust already requested a keyframe.
+            display.markPictureStale(immediate: state == 6)
         default: finish(.internalError)
         }
     }
@@ -362,11 +427,15 @@ enum IPhoneAdmission {
         pendingPorts = []
         preparationPort = nil
         // Keep the generation until close completes. A new connection must wait.
-        if phase == .betweenAttempts { phase = .closing }
+        if imageTask != nil {
+            imageTask?.cancel()
+            imageTask = nil
+            finish(nil)
+        } else if phase == .betweenAttempts { phase = .closing }
         else if phase != .closing { finish(nil) }
     }
 
-    private func finish(_ error: IPhoneFailure?, mountedPort: UInt16? = nil) {
+    private func finish(_ error: IPhoneFailure?, mountedPort: UInt16? = nil, preparePort: UInt16? = nil) {
         // ipd_close can itself deliver ENDED/OK. Invalidate the sink first.
         let ticket = UUID()
         generation = ticket
@@ -377,16 +446,18 @@ enum IPhoneAdmission {
         }
         callbacks?.stop()
         callbacks = nil
+        display.inputEnabled = false
         display.reset()
         hasPicture = false
         deadline = nil
         requests = 0
         deferredRequest = false
-        if let mountedPort { pendingPorts = [mountedPort] }
-        let retry = mountedPort != nil || (phase != .preparing && error == .unreachable && !pendingPorts.isEmpty)
+        if let port = mountedPort ?? preparePort { pendingPorts = [port] }
+        let retry = mountedPort != nil || preparePort != nil ||
+            (phase != .preparing && error == .unreachable && !pendingPorts.isEmpty)
         if !retry {
             message = error?.message
-            if error == .otherDevice { previous = nil }
+            if preparationPort == nil { attempt = nil }
             pendingKey = nil
             pendingPorts = []
             allowed = nil
@@ -396,8 +467,11 @@ enum IPhoneAdmission {
         phase = retry ? .betweenAttempts : .closing
         connection.close { [weak self] in
             guard let self, self.generation == ticket, self.phase == .closing || self.phase == .betweenAttempts else { return }
-            if self.phase == .betweenAttempts { self.openNext() }
-            else { self.phase = .idle }
+            guard self.phase == .betweenAttempts else { self.phase = .idle; return }
+            if let preparePort {
+                guard self.allowed?() == true else { self.finish(nil); return }
+                self.prepareAutomatically(on: preparePort, ticket: ticket)
+            } else { self.openNext() }
         }
     }
 }

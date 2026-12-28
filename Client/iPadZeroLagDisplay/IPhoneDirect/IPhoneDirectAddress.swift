@@ -29,6 +29,10 @@ struct IPhoneAddress: Equatable {
         return Self(host: address.host, ports: [port], discovered: false)
     }
 
+    func using(port: UInt16) -> Self {
+        Self(host: host, ports: [port], discovered: discovered)
+    }
+
     static func bonjour(host: String, port: Int) -> Self? {
         guard let port = UInt16(exactly: port), port > 0, !host.isEmpty, !host.utf8.contains(0) else { return nil }
         return Self(host: host, ports: [port], discovered: true)
@@ -51,6 +55,8 @@ struct IPhoneAddress: Equatable {
 
     private struct Service {
         let source: NetService
+        let order: UInt64
+        var retries = 0
         var address: IPhoneAddress?
         var match: Int32?
     }
@@ -63,18 +69,28 @@ struct IPhoneAddress: Equatable {
     private let record: IPhoneJournal.Record
     @Published private(set) var results: [Result] = [] {
         didSet {
+            if !results.isEmpty { nothingFoundYet = false }
             let matched = results.first?.id == .paired
             guard matched != (oldValue.first?.id == .paired) else { return }
             record(matched ? "iphone_nearby matched=1" : "iphone_nearby matched=0")
         }
     }
+    private(set) static weak var active: IPhoneDiscovery?
+    var matchedAddress: IPhoneAddress? {
+        guard grace == nil, results.first?.id == .paired else { return nil }
+        return results.first?.address
+    }
+
     @Published private(set) var unavailable = false
+    @Published private(set) var nothingFoundYet = false
+    private var order: UInt64 = 0
+    private var retrying: [Service] = []
     private var browser: NetServiceBrowser?
     private var key: Data?
     // Keep announcement order so a late resolution cannot promote an older name.
     private var services: [Service] = []
     private let limit = 16
-    private var waiting: [NetService] = []
+    private var waiting: [Service] = []
     private var nextNumber = 1
     private var grace: UUID?
 
@@ -128,14 +144,20 @@ struct IPhoneAddress: Equatable {
     func start(key: Data?) {
         stop()
         guard let key else { return }
+        Self.active = self
         self.key = key
         let browser = NetServiceBrowser()
         self.browser = browser
         browser.delegate = self
         search(browser)
+        schedule(10) { [weak self, weak browser] in
+            guard let self, let browser, self.browser === browser, self.results.isEmpty else { return }
+            self.nothingFoundYet = true
+        }
     }
 
     func stop() {
+        if Self.active === self { Self.active = nil }
         key = nil
         grace = nil
         browser?.delegate = nil
@@ -144,6 +166,9 @@ struct IPhoneAddress: Equatable {
         for service in services { stopService(service.source) }
         services.removeAll()
         waiting.removeAll()
+        retrying.removeAll()
+        order = 0
+        nothingFoundYet = false
         results.removeAll()
         unavailable = false
         nextNumber = 1
@@ -171,6 +196,9 @@ struct IPhoneAddress: Equatable {
         if let other = services.firstIndex(where: { $0.address != nil && $0.match == 0 }) {
             return other
         }
+        if let legacy = services.firstIndex(where: { $0.address != nil && $0.match == -1 }) {
+            return legacy
+        }
         let matches = services.indices.filter { services[$0].address != nil && services[$0].match == 1 }
         return matches.count > 1 ? matches.first : nil
     }
@@ -179,12 +207,15 @@ struct IPhoneAddress: Equatable {
         while !waiting.isEmpty {
             if services.count == limit {
                 guard let index = replacementIndex() else { return }
-                stopService(services.remove(at: index).source)
+                let removed = services.remove(at: index)
+                stopService(removed.source)
+                if removed.match == -1 { refresh() }
             }
             let service = waiting.removeFirst()
-            services.append(Service(source: service))
-            service.delegate = self
-            resolve(service)
+            let index = services.firstIndex { $0.order > service.order } ?? services.endIndex
+            services.insert(service, at: index)
+            service.source.delegate = self
+            resolve(service.source)
         }
     }
 
@@ -192,9 +223,11 @@ struct IPhoneAddress: Equatable {
         MainActor.assumeIsolated {
             guard self.browser === browser,
                   !services.contains(where: { sameName($0.source, service) }),
-                  !waiting.contains(where: { sameName($0, service) }) else { return }
+                  !retrying.contains(where: { sameName($0.source, service) }),
+                  !waiting.contains(where: { sameName($0.source, service) }) else { return }
             if waiting.count == limit { waiting.removeFirst() }
-            waiting.append(service)
+            order &+= 1
+            waiting.append(Service(source: service, order: order))
             startWaiting()
         }
     }
@@ -202,7 +235,8 @@ struct IPhoneAddress: Equatable {
     nonisolated func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
         MainActor.assumeIsolated {
             guard self.browser === browser else { return }
-            waiting.removeAll { sameName($0, service) }
+            retrying.removeAll { sameName($0.source, service) }
+            waiting.removeAll { sameName($0.source, service) }
             guard let index = services.firstIndex(where: { sameName($0.source, service) }) else { return }
             let removed = services.remove(at: index)
             stopService(removed.source)
@@ -214,9 +248,20 @@ struct IPhoneAddress: Equatable {
     private func resolutionFailed(_ sender: NetService) {
         guard let index = services.firstIndex(where: { $0.source === sender }),
               services[index].address == nil else { return }
-        services.remove(at: index)
+        var failed = services.remove(at: index)
         stopService(sender)
         startWaiting()
+        guard failed.retries < 2, retrying.count < limit else { return }
+        failed.retries += 1
+        retrying.append(failed)
+        schedule(1) { [weak self, weak sender] in
+            guard let self, let sender,
+                  let index = self.retrying.firstIndex(where: { $0.source === sender }) else { return }
+            let retry = self.retrying.remove(at: index)
+            guard self.waiting.count < self.limit else { return }
+            self.waiting.append(retry)
+            self.startWaiting()
+        }
     }
 
     nonisolated func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {

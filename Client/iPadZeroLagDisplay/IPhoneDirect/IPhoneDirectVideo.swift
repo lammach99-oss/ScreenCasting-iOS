@@ -36,6 +36,12 @@ struct IPhoneFrameQueue {
         queuedBytes += size
     }
 
+    // A loss invalidates even independent frames already queued or parsing.
+    mutating func loss() {
+        recover()
+        request = false
+    }
+
     mutating func recover(requestKeyframe: Bool = true) {
         revision &+= 1
         request = requestKeyframe

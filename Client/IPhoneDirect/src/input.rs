@@ -7,8 +7,11 @@ use idevice::{
     },
     rsd::RsdHandshake, tcp::handle::AdapterHandle,
 };
-use std::{collections::VecDeque, sync::atomic::Ordering::SeqCst};
-use tokio::time::{Duration, Instant, sleep, sleep_until, timeout};
+use std::{
+    collections::VecDeque, io, pin::Pin, sync::{Arc, Mutex, atomic::Ordering::SeqCst},
+    task::{Context, Poll},
+};
+use tokio::time::{Duration, Instant, sleep_until, timeout};
 
 type Point = (u16, u16);
 const LIMIT: usize = 256;
@@ -84,11 +87,89 @@ impl Shared {
     }
 }
 
+// The XPC client owns the stream. Keep access for a final ordered HTTP/2
+// round trip after all HID writes stop. jktcp flush alone can leave bytes queued.
+#[derive(Clone, Debug)]
+struct Channel(Arc<Mutex<Box<dyn ReadWrite>>>);
+
+impl tokio::io::AsyncRead for Channel {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>,
+                 buf: &mut tokio::io::ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut *lock(&self.0)).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for Channel {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>,
+                  data: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut *lock(&self.0)).poll_write(cx, data)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>)
+        -> Poll<io::Result<()>> {
+        Pin::new(&mut *lock(&self.0)).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>)
+        -> Poll<io::Result<()>> {
+        Pin::new(&mut *lock(&self.0)).poll_shutdown(cx)
+    }
+}
+
+#[derive(Default)]
+struct Drain {
+    channel: Option<Channel>,
+    written: bool,
+}
+
+impl Drain {
+    fn wrap(&mut self, socket: impl ReadWrite + 'static) -> Channel {
+        let channel = Channel(Arc::new(Mutex::new(Box::new(socket))));
+        self.channel = Some(channel.clone());
+        channel
+    }
+
+    async fn connect<T: RsdService>(&mut self, adapter: &mut AdapterHandle, rsd: &RsdHandshake)
+        -> std::result::Result<T, idevice::IdeviceError> {
+        let service = rsd.services.get(T::rsd_service_name().as_ref())
+            .ok_or(idevice::IdeviceError::ServiceNotFound)?;
+        let channel = self.wrap(adapter.connect(service.port).await?);
+        T::from_stream(Box::new(channel)).await
+    }
+
+    async fn confirm(&mut self) -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if !self.written { return Ok(()); }
+        let channel = self.channel.as_mut().ok_or(Error::Lost)?;
+        let mut ping = [0; 17];
+        ping[2] = 8;
+        ping[3] = 6;
+        ping[9..].copy_from_slice(&uuid::Uuid::new_v4().as_bytes()[..8]);
+        channel.write_all(&ping).await.map_err(|_| Error::Lost)?;
+        channel.flush().await.map_err(|_| Error::Lost)?;
+        ping[4] = 1; // ACK
+        // XPC may already have consumed part of the preceding frame.
+        let mut bytes = [0; 4096];
+        let mut keep = 0;
+        loop {
+            let n = channel.read(&mut bytes[keep..]).await.map_err(|_| Error::Lost)?;
+            if n == 0 { return Err(Error::Lost); }
+            let end = keep + n;
+            if memchr::memmem::find(&bytes[..end], &ping).is_some() { return Ok(()); }
+            keep = end.min(ping.len() - 1);
+            bytes.copy_within(end - keep..end, 0);
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
 pub(super) struct Hid<R: ReadWrite> {
     screen: UniversalHidServiceClient<R>,
     buttons: IndigoHidClient<R>,
     contact: Option<Point>,
     pressed: Option<u64>,
+    touch: Drain,
+    button: Drain,
 }
 
 // Time one HID command, including failed or cancelled writes. Button holds
@@ -112,25 +193,39 @@ async fn write(
 impl<R: ReadWrite> Hid<R> {
     async fn release_touch(&mut self, shared: &Shared, at: Point) -> Result<()> {
         write(shared, self.screen.send_touchscreen(RELEASE, at.0, at.1, None)).await?;
+        self.touch.written = true;
         self.contact = None;
         Ok(())
     }
 
     async fn release_button(&mut self, shared: &Shared, usage: u64) -> Result<()> {
         write(shared, self.buttons.send_button(0x0c, usage, ButtonState::Up)).await?;
+        self.button.written = true;
         self.pressed = None;
         Ok(())
     }
 
     // Record attempted presses before polling the write. A cancelled write
     // may have reached the peer. Give each release its own deadline.
-    pub(super) async fn release(&mut self, shared: &Shared) {
-        if let Some(usage) = self.pressed {
-            let _ = timeout(WRITE, protect(self.release_button(shared, usage))).await;
-        }
-        if let Some(point) = self.contact {
-            let _ = timeout(WRITE, protect(self.release_touch(shared, point))).await;
-        }
+    pub(super) async fn release(&mut self, shared: &Shared) -> usize {
+        let button = timeout(WRITE, protect(async {
+            if let Some(usage) = self.pressed {
+                write(shared, self.buttons.send_button(0x0c, usage, ButtonState::Up)).await?;
+                self.pressed = None;
+                self.button.written = true;
+            }
+            self.button.confirm().await
+        }));
+        let touch = timeout(WRITE, protect(async {
+            if let Some((x, y)) = self.contact {
+                write(shared, self.screen.send_touchscreen(RELEASE, x, y, None)).await?;
+                self.contact = None;
+                self.touch.written = true;
+            }
+            self.touch.confirm().await
+        }));
+        let (button, touch) = tokio::join!(Box::pin(button), Box::pin(touch));
+        [button, touch].iter().filter(|r| !matches!(r, Ok(Ok(())))).count()
     }
 
     async fn send(&mut self, shared: &Shared, event: Event) -> Result<()> {
@@ -148,11 +243,9 @@ impl<R: ReadWrite> Hid<R> {
                 Ok(())
             }
             Event::Button(button) => {
-                let (usage, millis) = [(0x40, 80), (0x30, 200), (0xe9, 80), (0xea, 80)][button as usize];
+                let usage = [0x40, 0x30, 0xe9, 0xea][button as usize];
                 self.pressed = Some(usage);
-                write(shared, self.buttons.send_button(0x0c, usage, ButtonState::Down)).await?;
-                sleep(Duration::from_millis(millis)).await;
-                self.release_button(shared, usage).await
+                write(shared, self.buttons.send_button(0x0c, usage, ButtonState::Down)).await
             }
         }
     }
@@ -165,20 +258,42 @@ pub(super) async fn connect(
 ) -> Result<Hid<Box<dyn ReadWrite>>> {
     sleep_until(warm).await;
     timeout(Duration::from_secs(5), async {
-        let screen = UniversalHidServiceClient::connect_rsd(adapter, rsd).await?;
-        let buttons = IndigoHidClient::connect_rsd(adapter, rsd).await?;
-        Ok::<_, idevice::IdeviceError>(Hid { screen, buttons, contact: None, pressed: None })
-    }).await.map_err(|_| Error::Lost)?.map_err(|e| device(e, Error::DeveloperImage))
+        let mut touch = Drain::default();
+        let mut button = Drain::default();
+        let screen = touch.connect(adapter, rsd).await?;
+        let buttons = button.connect(adapter, rsd).await?;
+        Ok::<_, idevice::IdeviceError>(Hid { screen, buttons, contact: None, pressed: None, touch, button })
+    }).await.map_err(|_| Error::Lost)?.map_err(|e| device(e, Error::Lost))
 }
 
 pub(super) async fn run<R: ReadWrite>(shared: &Shared, hid: &mut Hid<R>) -> Result<()> {
+    let mut release_at = Instant::now();
     loop {
-        let event = lock(&shared.queue).0.pop_front();
+        if let Some(usage) = hid.pressed && Instant::now() >= release_at {
+            timeout(Duration::from_secs(1), hid.release_button(shared, usage)).await.map_err(|_| Error::Lost)??;
+        }
+        let event = {
+            let mut queue = lock(&shared.queue);
+            if hid.pressed.is_some() {
+                // Keep buttons in order while touch events continue on their own channel.
+                queue.0.iter().position(|e| !matches!(e, Event::Button(_)))
+                    .and_then(|index| queue.0.remove(index))
+            } else { queue.0.pop_front() }
+        };
         if let Some(event) = event {
+            let hold = match event {
+                Event::Button(1) => Some(200),
+                Event::Button(_) => Some(80),
+                _ => None,
+            };
             timeout(Duration::from_secs(1), hid.send(shared, event)).await.map_err(|_| Error::Lost)??;
+            if let Some(ms) = hold { release_at = Instant::now() + Duration::from_millis(ms); }
             tokio::task::yield_now().await;
         } else {
-            shared.ready.notified().await;
+            tokio::select! {
+                _ = shared.ready.notified() => {}
+                _ = sleep_until(release_at), if hid.pressed.is_some() => {}
+            }
         }
     }
 }
@@ -216,11 +331,10 @@ mod tests {
     use super::*;
     use tokio::sync::Notify;
     use idevice::xpc::{RemoteXpcClient, XPCMessage};
-    use std::{io, pin::Pin, sync::{Arc, Mutex}, task::{Context, Poll}};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, duplex};
 
     #[derive(Debug)]
-    enum Fault { FailMove, StallMove, CancelTap }
+    enum Fault { None, FailMove, StallMove, CancelTap }
 
     #[derive(Debug)]
     struct Wire {
@@ -242,6 +356,7 @@ mod tests {
                 let mut states = self.states.lock().unwrap();
                 if report[3] == CONTACT && !states.is_empty() {
                     match self.fault {
+                        Fault::None => {}
                         Fault::FailMove => return Poll::Ready(Err(io::Error::other("write failed"))),
                         Fault::StallMove => return Poll::Pending,
                         Fault::CancelTap => unreachable!(),
@@ -278,6 +393,7 @@ mod tests {
             buttons: IndigoHidClient::new(RemoteXpcClient::new(wire()).await.unwrap()),
             contact: None,
             pressed: None,
+            touch: Drain::default(), button: Drain::default(),
         };
         hid.send(&shared, Event::Down((1, 2))).await.unwrap();
         if tap {
@@ -293,6 +409,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn close_waits_for_prior_up_and_counts_a_blocked_release() {
+        use tokio::io::AsyncWriteExt;
+        for acknowledge in [true, false] {
+            let shared = Shared::default();
+            let (socket, mut peer) = duplex(8192);
+            let (button, _other) = duplex(8192);
+            let mut touch = Drain::default();
+            let mut buttons = Drain::default();
+            let mut hid = Hid {
+                screen: UniversalHidServiceClient::new(RemoteXpcClient::new(touch.wrap(socket)).await.unwrap()),
+                buttons: IndigoHidClient::new(RemoteXpcClient::new(buttons.wrap(button)).await.unwrap()),
+                contact: None, pressed: None, touch, button: buttons,
+            };
+            hid.send(&shared, Event::Down((1, 2))).await.unwrap();
+            if acknowledge { hid.send(&shared, Event::Up((1, 2))).await.unwrap(); }
+            let release = hid.release(&shared);
+            tokio::pin!(release);
+            assert!(timeout(Duration::from_millis(10), &mut release).await.is_err());
+            let mut bytes = [0; 8192];
+            let n = peer.read(&mut bytes).await.unwrap();
+            let ping = &mut bytes[n - 17..n];
+            assert_eq!(&ping[..9], &[0, 0, 8, 6, 0, 0, 0, 0, 0]);
+            if acknowledge {
+                ping[4] = 1;
+                peer.write_all(&ping[..8]).await.unwrap();
+                peer.write_all(&ping[8..]).await.unwrap();
+            }
+            assert_eq!(timeout(Duration::from_secs(1), release).await.unwrap(), usize::from(!acknowledge));
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_button_ack_does_not_hold_touch_release() {
+        let shared = Shared::default();
+        let (socket, mut peer) = duplex(8192);
+        let (button, _other) = duplex(8192);
+        let mut touch = Drain::default();
+        let mut buttons = Drain::default();
+        let mut hid = Hid {
+            screen: UniversalHidServiceClient::new(RemoteXpcClient::new(touch.wrap(socket)).await.unwrap()),
+            buttons: IndigoHidClient::new(RemoteXpcClient::new(buttons.wrap(button)).await.unwrap()),
+            contact: Some((1, 2)), pressed: Some(0x30), touch, button: buttons,
+        };
+        let mut preface = [0; 24];
+        peer.read_exact(&mut preface).await.unwrap();
+        let release = hid.release(&shared);
+        tokio::pin!(release);
+        tokio::select! {
+            _ = &mut release => panic!("expected pending drain"),
+            r = timeout(Duration::from_millis(100), peer.read_u8()) => { r.unwrap().unwrap(); }
+        }
+        drop(peer);
+        assert_eq!(release.await, 2);
+    }
+
+    #[tokio::test]
     async fn write_failure_mid_drag_releases() {
         check_release(Fault::FailMove).await;
     }
@@ -300,6 +472,32 @@ mod tests {
     #[tokio::test]
     async fn timeout_mid_drag_releases() {
         check_release(Fault::StallMove).await;
+    }
+
+    #[tokio::test]
+    async fn queued_buttons_do_not_delay_touch_edges_or_replay_old_moves() {
+        let shared = Shared::default();
+        shared.streaming.store(true, SeqCst);
+        let states = Arc::new(Mutex::new(Vec::new()));
+        let wire = || Wire {
+            fault: Fault::None, states: states.clone(), cancel: Arc::new(Notify::new()),
+        };
+        let mut hid = Hid {
+            screen: UniversalHidServiceClient::new(RemoteXpcClient::new(wire()).await.unwrap()),
+            buttons: IndigoHidClient::new(RemoteXpcClient::new(wire()).await.unwrap()),
+            contact: None, pressed: None, touch: Drain::default(), button: Drain::default(),
+        };
+        use Event::*;
+        for event in [Button(1), Button(0), Down((1,1)), Move((2,2)), Move((3,3)), Up((4,4))] {
+            shared.enqueue(event);
+        }
+        tokio::select! {
+            _ = run(&shared, &mut hid) => panic!("unexpected end"),
+            _ = async { for _ in 0..16 { tokio::task::yield_now().await; } } => {}
+        }
+        assert_eq!(*lock(&states), [CONTACT, CONTACT, RELEASE]);
+        assert!(hid.pressed.is_some());
+        assert_eq!(lock(&shared.queue).0, [Button(0)]);
     }
 
     #[tokio::test]
@@ -312,6 +510,7 @@ mod tests {
             screen: UniversalHidServiceClient::new(RemoteXpcClient::new(touch).await.unwrap()),
             contact: None,
             pressed: None,
+            touch: Drain::default(), button: Drain::default(),
         };
         hid.send(&shared, Event::Button(1)).await.unwrap();
         assert!(lock(&shared.stats).max_touch_write_ms < 200);
@@ -327,10 +526,13 @@ mod tests {
             screen: UniversalHidServiceClient::new(RemoteXpcClient::new(touch).await.unwrap()),
             contact: None,
             pressed: None,
+            touch: Drain::default(), button: Drain::default(),
         };
+        shared.streaming.store(true, SeqCst);
+        shared.enqueue(Event::Button(0));
         tokio::select! {
             biased;
-            _ = hid.send(&shared, Event::Button(0)) => panic!("expected Home hold"),
+            _ = run(&shared, &mut hid) => panic!("expected Home hold"),
             _ = std::future::ready(()) => {}
         }
         hid.release(&shared).await;
@@ -381,7 +583,7 @@ mod tests {
             tokio::task::yield_now().await;
             assert!(!shared.streaming.load(SeqCst));
             let buttons = IndigoHidClient::new(RemoteXpcClient::new(b).await.unwrap());
-            Ok(Hid { screen, buttons, contact: None, pressed: None })
+            Ok(Hid { screen, buttons, contact: None, pressed: None, touch: Drain::default(), button: Drain::default() })
         };
         let mut hid = None;
         timeout(Duration::from_secs(1), stream::pump(&worker, receive, connect, &mut hid))
@@ -402,6 +604,7 @@ mod tests {
             buttons: IndigoHidClient::new(RemoteXpcClient::new(wire()).await.unwrap()),
             contact: None,
             pressed: None,
+            touch: Drain::default(), button: Drain::default(),
         };
         let shared = Shared::default();
         shared.streaming.store(true, SeqCst);

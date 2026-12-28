@@ -3,6 +3,12 @@ import Network
 @testable import iPadCasting
 
 final class TransportTelemetryTests: XCTestCase {
+    func testPairingJournalHasOnlyNumericFields() {
+        let event = ConnectionJournal.Event.iPhonePairing(IPhonePairingStats(
+            ready: 1, accepted: 2, step: 6, result: 3, missing: 5, wrong: 1, verification: 0, seconds: 12))
+        XCTAssertEqual(event.fields, "iphone_pairing ready=1 accepted=2 step=6 result=3 missing=5 wrong=1 verification=0 seconds=12")
+    }
+
     func testJournalRecordsOnlyCodesAndEndpointKind() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

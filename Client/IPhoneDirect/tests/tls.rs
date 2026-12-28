@@ -8,7 +8,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream
 const PSK: &[u8] = &[17; 32];
 
 #[derive(Clone, Copy, PartialEq)]
-enum Reply { Valid, Wrong, NoCcs, DuplicateCcs, BadLength, SplitHello }
+enum Reply { Tunnel, Truncated, Oversized, Valid, Wrong, NoCcs, DuplicateCcs, BadLength, SplitHello }
 
 // Independent RFC 5246 section 5 P_hash and section 6.2.3.2 CBC records.
 #[derive(Clone, Copy)]
@@ -49,7 +49,11 @@ impl Suite {
     }
 
     fn padded(self, mac_key: &[u8], msg: &[u8]) -> Vec<u8> {
-        let input = [&[0u8; 8][..], &[22, 3, 3, 0, msg.len() as u8], msg].concat();
+        self.record(mac_key, 0, 22, msg)
+    }
+
+    fn record(self, mac_key: &[u8], seq: u64, kind: u8, msg: &[u8]) -> Vec<u8> {
+        let input = [&seq.to_be_bytes()[..], &[kind, 3, 3], &(msg.len() as u16).to_be_bytes(), msg].concat();
         let mut buf = [msg, &self.mac(mac_key, &input, true)].concat();
         let pad = 15 - buf.len() % 16;
         buf.resize(buf.len() + pad + 1, pad as u8);
@@ -119,6 +123,26 @@ async fn server(mut s: DuplexStream, suite: Suite, reply: Reply) -> DuplexStream
         s.write_all(&[20, 3, 3, 0, 1, 1]).await.unwrap();
     }
     send(&mut s, &[&iv[..], &cipher].concat()).await;
+    if matches!(reply, Reply::Tunnel | Reply::Truncated | Reply::Oversized) {
+        read(&mut s, 23).await;
+        let body = br#"{"clientParameters":{"address":""},"serverAddress":"","serverRSDPort":42}"#;
+        let len = if reply == Reply::Oversized { u16::MAX } else { body.len() as u16 };
+        let head = [&b"CDTunnel"[..], &len.to_be_bytes()].concat();
+        let tail = [&body[5..], b"next"].concat();
+        let parts = if reply == Reply::Tunnel {
+            vec![&head[..3], &head[3..9], &head[9..], &body[..5], &tail]
+        } else { vec![&head[..]] };
+        for (i, data) in parts.into_iter().enumerate() {
+            let plain = suite.record(&block[m..2*m], i as u64 + 1, 23, data);
+            let cipher = cbc::Encryptor::<aes::Aes256>::new_from_slices(key, &iv).unwrap()
+                .encrypt_padded_vec_mut::<NoPadding>(&plain);
+            s.write_all(&[23, 3, 3]).await.unwrap();
+            s.write_u16((iv.len() + cipher.len()) as u16).await.unwrap();
+            s.write_all(&iv).await.unwrap();
+            s.write_all(&cipher).await.unwrap();
+        }
+        if reply == Reply::Truncated { s.shutdown().await.unwrap(); }
+    }
     s
 }
 
@@ -197,4 +221,28 @@ async fn pending_and_partial_writes_emit_once_and_shutdown_flushes() {
     // Each application record has a 5-byte header, 16-byte IV and 64 encrypted bytes.
     assert_eq!(wire.len(), 2 * 85);
     for record in wire.chunks_exact(85) { assert_eq!(&record[..5], &[23, 3, 3, 0, 80]); }
+}
+
+#[tokio::test]
+async fn tunnel_reads_fragmented_header_and_body_and_leaves_following_bytes() {
+    use idevice::remote_pairing::connect_tls_psk_tunnel_native;
+    let (client, peer) = duplex(4096);
+    let (tunnel, _) = tokio::join!(connect_tls_psk_tunnel_native(client, PSK), server(peer, Suite(0xaf), Reply::Tunnel));
+    let tunnel = tunnel.unwrap();
+    assert_eq!(tunnel.info.server_rsd_port, 42);
+    let mut tail = [0; 4];
+    tunnel.into_inner().read_exact(&mut tail).await.unwrap();
+    assert_eq!(&tail, b"next");
+}
+
+#[tokio::test]
+async fn tunnel_rejects_truncated_and_oversized_bodies() {
+    use idevice::remote_pairing::connect_tls_psk_tunnel_native;
+    for reply in [Reply::Truncated, Reply::Oversized] {
+        let (client, peer) = duplex(4096);
+        let connect = tokio::time::timeout(std::time::Duration::from_secs(1),
+            connect_tls_psk_tunnel_native(client, PSK));
+        let (result, _) = tokio::join!(connect, server(peer, Suite(0xaf), reply));
+        assert!(matches!(result, Ok(Err(_))));
+    }
 }

@@ -1,5 +1,5 @@
 //! One explicit mount, over the same authenticated RSD tunnel as streaming.
-use crate::{Error, Result, Worker, image::Files};
+use crate::{Error, Result, Worker, image::{self, Files}};
 use idevice::{
     IdeviceError, RsdService, lockdown::LockdownClient, mobile_image_mounter::ImageMounter,
     provider::RsdProvider, rsd::RsdHandshake, tss::TSSRequest,
@@ -57,6 +57,47 @@ async fn mounted(provider: &mut impl RsdProvider, rsd: &mut RsdHandshake) -> Res
     }
 }
 
+pub(super) async fn missing_service(provider: &mut impl RsdProvider, rsd: &mut RsdHandshake) -> Result<()> {
+    let (mut client, _) = open(provider, rsd, "ProductVersion").await?;
+    if !client.query_developer_mode_status().await.map_err(failure)? {
+        return Err(Error::DeveloperMode);
+    }
+    drop(client);
+    // lookup_image also returns NotFound for malformed replies. Only a
+    // confirmed absence should trigger automatic preparation.
+    use idevice::IdeviceService;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut client, _) = open(provider, rsd, "ProductVersion").await?;
+    let socket = client.get_socket().ok_or(Error::Lost)?;
+    let mut bytes = Vec::new();
+    plist::plist!({"Command": "LookupImage", "ImageType": "Personalized"})
+        .to_writer_xml(&mut bytes).map_err(|_| Error::Internal)?;
+    socket.write_u32(bytes.len() as u32).await.map_err(|_| Error::Lost)?;
+    socket.write_all(&bytes).await.map_err(|_| Error::Lost)?;
+    socket.flush().await.map_err(|_| Error::Lost)?;
+    let len = socket.read_u32().await.map_err(|_| Error::Lost)? as usize;
+    if len > 1024 * 1024 { return Err(Error::Lost); }
+    bytes.resize(len, 0);
+    socket.read_exact(&mut bytes).await.map_err(|_| Error::Lost)?;
+    let reply: plist::Dictionary = plist::from_bytes(&bytes).map_err(|_| Error::Lost)?;
+    if let Some(error) = reply.get("Error") {
+        let code = error.as_string().ok_or(Error::Lost)?;
+        return Err(match code {
+            "ImageNotMounted" => Error::DeveloperImage,
+            _ => failure(IdeviceError::UnknownErrorType(code.into())),
+        });
+    }
+    if reply.get("Status").is_some_and(|s| s.as_string() != Some("Complete")) {
+        return Err(Error::Lost);
+    }
+    match (reply.get("ImagePresent"), reply.get("ImageSignature")) {
+        (None | Some(Value::Boolean(false)), Some(Value::Array(list))) if list.is_empty() =>
+            Err(Error::DeveloperImage),
+        (Some(Value::Boolean(false)), None) => Err(Error::DeveloperImage),
+        _ => Err(Error::Lost),
+    }
+}
+
 async fn ticket(request: TSSRequest, send: impl AsyncFnOnce(TSSRequest) -> Reply) -> Result<Vec<u8>> {
     let reply = timeout(Duration::from_secs(20), send(request)).await
         .map_err(|_| Error::Signing)?.map_err(|_| Error::Signing)?;
@@ -76,7 +117,7 @@ async fn install(
         return Err(Error::DeveloperMode);
     }
     let hash = Sha384::digest(&image).to_vec();
-    let signature = match client.query_personalization_manifest("DeveloperDiskImage", hash).await {
+    let signature = match client.query_personalization_manifest("DeveloperDiskImage", hash.clone()).await {
         Ok(signature) if !signature.is_empty() => signature,
         lookup => {
             if let Err(error) = lookup {
@@ -91,8 +132,28 @@ async fn install(
             let (fresh, chip) = open(provider, rsd, "UniqueChipID").await?;
             client = fresh;
             let chip = chip.as_unsigned_integer().ok_or(Error::Internal)?;
-            let manifest = plist::from_bytes(&manifest).map_err(|_| Error::Internal)?;
-            let request = client.personalization_request(&manifest, chip).await.map_err(failure)?;
+            let trust = Sha384::digest(&cache);
+            let mut manifest = image::manifest(&manifest)?;
+            let ids = manifest.get_mut("BuildIdentities").and_then(Value::as_array_mut).ok_or(Error::ImageFiles)?;
+            // Keep board/chip selection intact. Only pass the two checked components to restore rules.
+            for id in ids {
+                if let Some(parts) = id.as_dictionary_mut().and_then(|d| d.get_mut("Manifest"))
+                    .and_then(Value::as_dictionary_mut)
+                {
+                    let valid = image::matches_files(parts, &hash, &trust);
+                    parts.retain(|key, _| valid && matches!(key.as_str(), "PersonalizedDMG" | "LoadableTrustCache"));
+                }
+            }
+            let mut request = client.personalization_request(&manifest, chip).await.map_err(|e| match e {
+                IdeviceError::BadBuildManifest => Error::ImageFiles,
+                _ => failure(e),
+            })?;
+            // Restore rules can change digests after idevice selects the phone's identity.
+            for (name, expected) in [("PersonalizedDMG", hash.as_slice()), ("LoadableTrustCache", &trust[..])] {
+                let entry = request.remove(name).ok_or(Error::ImageFiles)?;
+                if !image::matches_digest(&entry, expected) { return Err(Error::ImageFiles); }
+                request.insert(name, entry);
+            }
             ticket(request, send).await?
         }
     };

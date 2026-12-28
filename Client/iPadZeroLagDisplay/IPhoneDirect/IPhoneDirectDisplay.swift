@@ -112,6 +112,9 @@ struct IPhoneTouch {
 }
 
 @MainActor final class IPhoneDisplay: UIView {
+    var inputEnabled = true {
+        didSet { updateAccessibility() }
+    }
     var onTouch: ((IPhoneTouch.Event) -> Void)?
     var onFailure: (() -> Void)?
     var onPicture: (() -> Void)?
@@ -151,8 +154,12 @@ struct IPhoneTouch {
         isMultipleTouchEnabled = false
         isAccessibilityElement = true
         accessibilityLabel = "iPhone screen"
-        accessibilityHint = "Touch to control the iPhone"
-        accessibilityTraits = [.image, .allowsDirectInteraction]
+        updateAccessibility()
+    }
+
+    private func updateAccessibility() {
+        accessibilityHint = inputEnabled ? "Touch to control the iPhone" : nil
+        accessibilityTraits = inputEnabled ? [.image, .allowsDirectInteraction] : [.image]
     }
 
     required init?(coder: NSCoder) { return nil }
@@ -215,8 +222,11 @@ struct IPhoneTouch {
         pendingSize = .zero
     }
 
-    func markPictureStale() {
-        if staleStart == nil { staleStart = now() }
+    func markPictureStale(immediate: Bool = false) {
+        check?.cancel()
+        check = nil
+        if immediate { staleStart = now() - 1 }
+        else if staleStart == nil { staleStart = now() }
     }
 
     func waitForKeyframe() {
@@ -286,11 +296,10 @@ struct IPhoneTouch {
             pendingSize = size
         }
         guard let output, !flushing, !output.failed, !output.requiresFlush else { return false }
-        let confirm = awaitingKeyframe && unit.keyframe
-        if confirm && recovering { previousImage = output.image ?? previousImage }
+        let confirm = unit.keyframe && (awaitingKeyframe || (staleStart != nil && check == nil))
+        if confirm && (recovering || staleStart != nil) { previousImage = output.image ?? previousImage }
         output.enqueue(sample)
         guard !output.failed, !output.requiresFlush else { return false }
-        if unit.keyframe { staleStart = nil }
         if confirm {
             awaitingKeyframe = false
             onPending?()
@@ -313,7 +322,8 @@ struct IPhoneTouch {
             return
         }
         guard window != nil, !bounds.isEmpty, !flushing,
-              output.ready(recovering: recovering, after: previousImage) else { return }
+              output.ready(recovering: recovering || staleStart != nil, after: previousImage) else { return }
+        staleStart = nil
         recoveryStart = nil
         check?.cancel()
         check = nil
@@ -329,6 +339,7 @@ struct IPhoneTouch {
     @discardableResult
     func send(_ phase: IPhoneTouch.Phase, at point: CGPoint, video: CGSize) -> Bool {
         if phase == .down {
+            guard inputEnabled else { return false }
             let start = [recoveryStart, staleStart].compactMap { $0 }.min()
             let inTime = start.map { now() - $0 < 1 } ?? true
             guard let visible, visible === output?.layer, window != nil, inTime else {

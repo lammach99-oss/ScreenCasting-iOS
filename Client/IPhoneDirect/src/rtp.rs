@@ -154,6 +154,11 @@ pub(super) struct Video {
 }
 
 impl Video {
+    pub fn silence(&mut self) {
+        self.synced = false;
+        self.damaged |= self.in_progress();
+    }
+
     pub fn in_progress(&self) -> bool {
         self.timestamp.is_some()
     }

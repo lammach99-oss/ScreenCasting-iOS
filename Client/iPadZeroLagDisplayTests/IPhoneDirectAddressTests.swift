@@ -83,7 +83,7 @@ final class IPhoneDirectAddressTests: XCTestCase {
         XCTAssertEqual(nearby.discovery.results, [row])
         nearby.discovery.netService(older, didUpdateTXTRecord: Data())
         XCTAssertTrue(nearby.discovery.results.isEmpty)
-        XCTAssertTrue(nearby.timers.isEmpty)
+        XCTAssertEqual(nearby.timers.count, 1)
     }
 
     @MainActor func testLateResolutionAndTXTOfRemovedInstanceAreIgnored() async {
@@ -127,7 +127,7 @@ final class IPhoneDirectAddressTests: XCTestCase {
         let old = nearby.find("old")
         nearby.resolve(old)
         nearby.remove(old)
-        let expire = try XCTUnwrap(nearby.timers.first)
+        let expire = try XCTUnwrap(nearby.timers.last)
         nearby.start(Data([2]))
         nearby.discovery.netServiceBrowser(oldBrowser, didNotSearch: [:])
         nearby.resolve(old)
@@ -139,6 +139,51 @@ final class IPhoneDirectAddressTests: XCTestCase {
         XCTAssertEqual(nearby.discovery.results.count, 1)
         nearby.start(nil)
         XCTAssertTrue(nearby.discovery.results.isEmpty)
+    }
+
+    @MainActor func testRetryLimitAndEmptySearchStillAcceptsResults() throws {
+        let nearby = NearbyFixture()
+        nearby.start()
+        let service = nearby.find(UUID().uuidString)
+        for _ in 0..<2 {
+            nearby.discovery.netService(service, didNotResolve: [:])
+            try XCTUnwrap(nearby.retries.popLast())()
+        }
+        nearby.discovery.netService(service, didNotResolve: [:])
+        XCTAssertTrue(nearby.retries.isEmpty)
+        XCTAssertEqual(nearby.resolves, 3)
+        XCTAssertFalse(nearby.discovery.nothingFoundYet)
+        try XCTUnwrap(nearby.timers.first)()
+        XCTAssertTrue(nearby.discovery.nothingFoundYet)
+        nearby.resolve(nearby.find(UUID().uuidString))
+        XCTAssertFalse(nearby.discovery.nothingFoundYet)
+        XCTAssertEqual(nearby.discovery.results.count, 1)
+    }
+
+    @MainActor func testRetryCannotReplaceANewerMatchedAnnouncement() throws {
+        let nearby = NearbyFixture()
+        nearby.start()
+        let older = nearby.find(UUID().uuidString)
+        nearby.discovery.netService(older, didNotResolve: [:])
+        let newer = nearby.find(UUID().uuidString)
+        nearby.resolve(newer, port: 50002)
+        try XCTUnwrap(nearby.retries.popLast())()
+        nearby.resolve(older, port: 50001)
+        XCTAssertEqual(nearby.discovery.matchedAddress?.ports, [50002])
+        nearby.remove(newer)
+        XCTAssertEqual(nearby.discovery.matchedAddress?.ports, [50001])
+        nearby.remove(older)
+        XCTAssertNil(nearby.discovery.matchedAddress)
+    }
+
+    @MainActor func testLegacyResolutionsGiveWaitingServicesATurn() {
+        let nearby = NearbyFixture()
+        nearby.start(Data([0]))
+        let live = (0..<16).map { _ in nearby.find(UUID().uuidString) }
+        let waiting = nearby.find(UUID().uuidString)
+        nearby.resolve(live[0])
+        XCTAssertNotNil(waiting.delegate)
+        XCTAssertEqual(nearby.resolves, 17)
     }
 
     @MainActor func testLimitCountsLiveServicesAndOnlyBrowseFailureIsUnavailable() async {
@@ -264,6 +309,7 @@ final class IPhoneDirectAddressTests: XCTestCase {
 @MainActor private final class NearbyFixture {
     var browser = NetServiceBrowser()
     var timers: [@MainActor () -> Void] = []
+    var retries: [@MainActor () -> Void] = []
     var resolves = 0
     var events: [String] = []
     lazy var discovery = IPhoneDiscovery(
@@ -274,6 +320,7 @@ final class IPhoneDirectAddressTests: XCTestCase {
             return key == identifier && tag == Data([7]) ? 1 : 0
         },
         schedule: { [weak self] delay, fire in
+            if delay == 1 { self?.retries.append(fire); return }
             XCTAssertEqual(delay, 10)
             self?.timers.append(fire)
         },
