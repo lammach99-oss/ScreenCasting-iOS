@@ -176,10 +176,13 @@
 		1A0700040000000000000008 /* InputBarAccessibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A0700030000000000000008 /* InputBarAccessibilityTests.swift */; };
 		1A0700040000000000000009 /* IPadInputV2Golden.json in Resources */ = {isa = PBXBuildFile; fileRef = 1A0700030000000000000009 /* IPadInputV2Golden.json */; };
 		AC4700010000000000000001 /* ConnectionHealth.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC4700020000000000000001 /* ConnectionHealth.swift */; };
+		AC4900010000000000000001 /* RemoteSettingsExchange.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC4900020000000000000001 /* RemoteSettingsExchange.swift */; };
 		AD2200010000000000000001 /* AdaptiveMediaProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2200020000000000000001 /* AdaptiveMediaProtocol.swift */; };
 		AC4700010000000000000002 /* ConnectionHealthTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC4700020000000000000002 /* ConnectionHealthTests.swift */; };
+		AC4900010000000000000002 /* RemoteSettingsExchangeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC4900020000000000000002 /* RemoteSettingsExchangeTests.swift */; };
 		AD2200010000000000000002 /* AdaptiveMediaTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2200020000000000000002 /* AdaptiveMediaTests.swift */; };
 		AC4700010000000000000003 /* ConnectionHealth.json in Resources */ = {isa = PBXBuildFile; fileRef = AC4700020000000000000003 /* ConnectionHealth.json */; };
+		AC4900010000000000000003 /* RemoteSettings.json in Resources */ = {isa = PBXBuildFile; fileRef = AC4900020000000000000003 /* RemoteSettings.json */; };
 		AD2200010000000000000003 /* AdaptiveMediaV1Golden.json in Resources */ = {isa = PBXBuildFile; fileRef = AD2200020000000000000003 /* AdaptiveMediaV1Golden.json */; };
 		AD2400010000000000000001 /* ds8-casting-tls-golden.json in Resources */ = {isa = PBXBuildFile; fileRef = AD2400020000000000000001 /* ds8-casting-tls-golden.json */; };
 		AD2300010000000000000001 /* RemoteFileProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD2300020000000000000001 /* RemoteFileProtocol.swift */; };
@@ -382,10 +385,13 @@
 		1A0700030000000000000008 /* InputBarAccessibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InputBarAccessibilityTests.swift; sourceTree = "<group>"; };
 		1A0700030000000000000009 /* IPadInputV2Golden.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = Fixtures/IPadInputV2Golden.json; sourceTree = "<group>"; };
 		AC4700020000000000000001 /* ConnectionHealth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionHealth.swift; sourceTree = "<group>"; };
+		AC4900020000000000000001 /* RemoteSettingsExchange.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteControl/RemoteSettingsExchange.swift; sourceTree = "<group>"; };
 		AD2200020000000000000001 /* AdaptiveMediaProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdaptiveMediaProtocol.swift; sourceTree = "<group>"; };
 		AC4700020000000000000002 /* ConnectionHealthTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionHealthTests.swift; sourceTree = "<group>"; };
+		AC4900020000000000000002 /* RemoteSettingsExchangeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSettingsExchangeTests.swift; sourceTree = "<group>"; };
 		AD2200020000000000000002 /* AdaptiveMediaTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdaptiveMediaTests.swift; sourceTree = "<group>"; };
 		AC4700020000000000000003 /* ConnectionHealth.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = Fixtures/ConnectionHealth.json; sourceTree = "<group>"; };
+		AC4900020000000000000003 /* RemoteSettings.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = Fixtures/RemoteSettings.json; sourceTree = "<group>"; };
 		AD2200020000000000000003 /* AdaptiveMediaV1Golden.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = Fixtures/AdaptiveMediaV1Golden.json; sourceTree = "<group>"; };
 		AD2400020000000000000001 /* ds8-casting-tls-golden.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = Fixtures/ds8-casting-tls-golden.json; sourceTree = "<group>"; };
 		AD2300020000000000000001 /* RemoteFileProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteControl/RemoteFileProtocol.swift; sourceTree = "<group>"; };
@@ -435,6 +441,7 @@
 				1A0700030000000000000004 /* IPadInputRouting.swift */,
 				1A0700030000000000000010 /* PencilMouseState.swift */,
 				AC4700020000000000000001 /* ConnectionHealth.swift */,
+				AC4900020000000000000001 /* RemoteSettingsExchange.swift */,
 				AD2200020000000000000001 /* AdaptiveMediaProtocol.swift */,
 				AD2300020000000000000001 /* RemoteFileProtocol.swift */,
 				AD2500020000000000000001 /* RemoteFileAccess.swift */,
@@ -562,9 +569,11 @@
 			children = (
 				1A0700030000000000000009 /* IPadInputV2Golden.json */,
 				AC4700020000000000000003 /* ConnectionHealth.json */,
+				AC4900020000000000000003 /* RemoteSettings.json */,
 				AD2200020000000000000003 /* AdaptiveMediaV1Golden.json */,
 				AD2400020000000000000001 /* ds8-casting-tls-golden.json */,
 				AC4700020000000000000002 /* ConnectionHealthTests.swift */,
+				AC4900020000000000000002 /* RemoteSettingsExchangeTests.swift */,
 				AD2200020000000000000002 /* AdaptiveMediaTests.swift */,
 				C10B00020000000000000006 /* RemoteClipboardTests.swift */,
 				C10B00020000000000000007 /* remote-clipboard-v2.json */,
@@ -726,6 +735,7 @@
 			files = (
 				1A0700040000000000000009 /* IPadInputV2Golden.json in Resources */,
 				AC4700010000000000000003 /* ConnectionHealth.json in Resources */,
+				AC4900010000000000000003 /* RemoteSettings.json in Resources */,
 				AD2200010000000000000003 /* AdaptiveMediaV1Golden.json in Resources */,
 				AD2400010000000000000001 /* ds8-casting-tls-golden.json in Resources */,
 				C10B00010000000000000007 /* remote-clipboard-v2.json in Resources */,
@@ -745,6 +755,7 @@
 				1A0700040000000000000004 /* IPadInputRouting.swift in Sources */,
 				1A0700040000000000000010 /* PencilMouseState.swift in Sources */,
 				AC4700010000000000000001 /* ConnectionHealth.swift in Sources */,
+				AC4900010000000000000001 /* RemoteSettingsExchange.swift in Sources */,
 				AD2200010000000000000001 /* AdaptiveMediaProtocol.swift in Sources */,
 				AD2300010000000000000001 /* RemoteFileProtocol.swift in Sources */,
 				AD2500010000000000000001 /* RemoteFileAccess.swift in Sources */,
@@ -865,6 +876,7 @@
 				1A0700040000000000000007 /* IPadInputV2Tests.swift in Sources */,
 				1A0700040000000000000011 /* PencilMouseTests.swift in Sources */,
 				AC4700010000000000000002 /* ConnectionHealthTests.swift in Sources */,
+				AC4900010000000000000002 /* RemoteSettingsExchangeTests.swift in Sources */,
 				AD2200010000000000000002 /* AdaptiveMediaTests.swift in Sources */,
 				C10B00010000000000000006 /* RemoteClipboardTests.swift in Sources */,
 				AD2300010000000000000004 /* RemoteFeatureCodecTests.swift in Sources */,

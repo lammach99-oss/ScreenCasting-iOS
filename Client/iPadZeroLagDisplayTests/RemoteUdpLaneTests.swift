@@ -1156,10 +1156,15 @@ final class RemoteUdpLaneTests: XCTestCase {
             session.drain()
             network.receiveRemoteMonitorContextForTesting(.init(state: 1, desktop: 1, token: 1,
                 desktopEpoch: 1, left: 0, top: 0, width: 320, height: 192), keyframe: false)
-            network.receiveIdentityWireForTesting(type: .videoConfigV2, payload: avcConfigBytes)
             var scheduled = [(TimeInterval, DispatchWorkItem)]()
-            network.scheduleConnectionWorkForTesting = { scheduled.append(($0, $1)) }
+            var deadlines = [DispatchWorkItem]()
+            network.scheduleConnectionWorkForTesting = { delay, work in
+                if delay == 5 { deadlines.append(work) }
+                else { scheduled.append((delay, work)) }
+            }
+            network.receiveIdentityWireForTesting(type: .videoConfigV2, payload: avcConfigBytes)
             var rejected = try XCTUnwrap(packets(.settingsGet).first)
+            XCTAssertEqual(deadlines.count, 1)
             rejected[2] = TrustedSettingsRejectReason.runtimeApplyFailed.rawValue
             rejected.storeLittleEndian(UInt32(3_000_000), at: 16)
             var unknown = rejected
@@ -1170,6 +1175,8 @@ final class RemoteUdpLaneTests: XCTestCase {
             for count in 1...4 {
                 network.receiveIdentityWireForTesting(type: .settingsRejected, payload: rejected)
                 network.receiveIdentityWireForTesting(type: .settingsRejected, payload: rejected)
+                let deadline = try XCTUnwrap(deadlines.last)
+                network.networkQueueForTesting.sync { deadline.perform() }
                 if restart && count == 1 {
                     network.setDesiredStreamSettings(bitrateMbps: 6, audioEnabled: false, adaptiveBitrateEnabled: false)
                     network.setDesiredStreamSettings(bitrateMbps: 7, audioEnabled: false, adaptiveBitrateEnabled: false)
@@ -1181,8 +1188,15 @@ final class RemoteUdpLaneTests: XCTestCase {
                 let (delay, work) = try XCTUnwrap(scheduled.first)
                 scheduled.removeFirst()
                 XCTAssertEqual(delay, [1.0, 2.0, 4.0][count - 1])
+                let park = !phone && count == 1
+                if park { network.enterFocusMode() }
                 network.networkQueueForTesting.sync { work.perform() }
+                if park {
+                    XCTAssertEqual(packets(.settingsGet).count, count)
+                    network.leaveFocusMode()
+                }
                 XCTAssertEqual(packets(.settingsGet).count, count + 1)
+                XCTAssertEqual(deadlines.count, count + 1)
                 let retry = try XCTUnwrap(packets(.settingsGet).last)
                 XCTAssertNotEqual(retry.loadLittleEndian(UInt32.self, at: 4), rejected.loadLittleEndian(UInt32.self, at: 4))
                 // A retired epoch can reject without any effective bitrate.

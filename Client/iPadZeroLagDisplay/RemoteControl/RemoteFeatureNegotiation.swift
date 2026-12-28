@@ -1,52 +1,5 @@
 import Foundation
 
-// A read belongs to one desktop. Only its own reply can unlock manual updates.
-struct RemoteSettingsRead {
-    var requestID: UInt32?
-    private(set) var ready = false
-    private var failures = 0
-    private var retryID: UInt32?
-    private var pictureRestarted = false
-    var exhausted: Bool { failures >= 4 }
-    var retryDelay: TimeInterval? {
-        guard retryID != nil else { return nil }
-        return TimeInterval(1 << (failures - 1))
-    }
-
-    mutating func reject(_ id: UInt32) -> Bool {
-        guard id == requestID else { return false }
-        requestID = nil
-        ready = false
-        failures += 1
-        retryID = exhausted ? nil : id
-        return true
-    }
-
-    mutating func takeRetry(_ id: UInt32) -> Bool {
-        guard retryID == id, requestID == nil, !ready else { return false }
-        retryID = nil
-        return true
-    }
-
-    /// An edit always starts again. Pictures get one more round, so a PC that keeps refusing is left alone.
-    mutating func restartIfExhausted(edited: Bool) -> Bool {
-        guard exhausted, edited || !pictureRestarted else { return false }
-        retire()
-        pictureRestarted = !edited
-        return true
-    }
-
-    mutating func confirm(_ id: UInt32) -> Bool {
-        guard id == requestID else { return false }
-        requestID = nil
-        retire()
-        ready = true
-        return true
-    }
-
-    mutating func retire() { self = Self() }
-}
-
 public struct RemoteFeaturesMessage: Equatable {
     public let features: UInt64
     public init(features: UInt64) { self.features = features }

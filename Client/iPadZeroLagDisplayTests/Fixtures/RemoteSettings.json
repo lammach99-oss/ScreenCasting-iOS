@@ -1,0 +1,255 @@
+[
+  {"name":"no saved choice","timeline":[
+    {"event":"ready","send":1},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"accepted":true},
+    {"event":"tick","seconds":5,"confirmed":4}
+  ]},
+  {"name":"restore once","saved":32,"timeline":[
+    {"event":"ready","send":1},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"send":2,"update":32,"accepted":true},
+    {"event":"applied","id":2,"generation":5,"mbps":31,"confirmed":5,"accepted":true},
+    {"event":"tick","seconds":5,"confirmed":5}
+  ]},
+  {"name":"four refusals with a picture already available","timeline":[
+    {"event":"ready","send":1},
+    {"event":"picture"},
+    {"event":"refused","id":1,"retry":1},
+    {"event":"tick","seconds":1,"send":2},
+    {"event":"refused","id":2,"retry":2},
+    {"event":"tick","seconds":1},
+    {"event":"tick","seconds":1,"send":3},
+    {"event":"refused","id":3,"retry":4},
+    {"event":"tick","seconds":3},
+    {"event":"tick","seconds":1,"send":4},
+    {"event":"refused","id":4},
+    {"event":"tick","seconds":10}
+  ]},
+  {"name":"lost H.264 read and stale replies","timeline":[
+    {"event":"ready","send":1},
+    {"event":"picture"},
+    {"event":"tick","seconds":4},
+    {"event":"tick","seconds":1,"retry":1},
+    {"event":"tick","seconds":1,"send":2},
+    {"event":"state","id":1,"generation":9,"mbps":40,"accepted":false},
+    {"event":"refused","id":99},
+    {"event":"state","id":2,"generation":4,"mbps":20,"confirmed":4,"accepted":true}
+  ]},
+  {"name":"timeout reads back without resending","timeline":[
+    {"event":"ready","send":1},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"accepted":true},
+    {"event":"edit","mbps":32,"confirmed":4,"send":2,"update":32},
+    {"event":"tick","seconds":4,"confirmed":4},
+    {"event":"tick","seconds":1,"send":3,"windowsConfirmed":4},
+    {"event":"applied","id":2,"generation":8,"mbps":32,"accepted":false,"windowsConfirmed":4},
+    {"event":"state","id":3,"generation":5,"mbps":20,"confirmed":5,"accepted":true},
+    {"event":"tick","seconds":5,"confirmed":5}
+  ]},
+  {"name":"older generation and wrong reply type cannot complete an update","timeline":[
+    {"event":"ready","send":1},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"accepted":true},
+    {"event":"edit","mbps":32,"confirmed":4,"send":2,"update":32},
+    {"event":"applied","id":2,"generation":3,"mbps":32,"confirmed":4,"accepted":false},
+    {"event":"state","id":2,"generation":7,"mbps":27,"confirmed":4,"accepted":false},
+    {"event":"applied","id":2,"generation":5,"mbps":32,"confirmed":5,"accepted":true}
+  ]},
+  {"name":"covered while reading","timeline":[
+    {"event":"ready","send":1},
+    {"event":"cover"},
+    {"event":"tick","seconds":5},
+    {"event":"uncover","send":2},
+    {"event":"state","id":1,"generation":6,"mbps":30,"accepted":false},
+    {"event":"state","id":2,"generation":4,"mbps":20,"confirmed":4,"accepted":true}
+  ]},
+  {"name":"covered while updating","timeline":[
+    {"event":"ready","send":1},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"accepted":true},
+    {"event":"edit","mbps":32,"confirmed":4,"send":2,"update":32},
+    {"event":"cover"},
+    {"event":"applied","id":2,"generation":5,"mbps":32,"accepted":false},
+    {"event":"uncover","send":3},
+    {"event":"state","id":3,"generation":6,"mbps":20,"confirmed":6,"accepted":true},
+    {"event":"tick","seconds":5,"confirmed":6}
+  ]},
+  {"name":"covered during retry wait","timeline":[
+    {"event":"ready","send":1},
+    {"event":"refused","id":1,"retry":1},
+    {"event":"cover"},
+    {"event":"tick","seconds":1},
+    {"event":"uncover","send":2},
+    {"event":"state","id":2,"generation":4,"mbps":20,"confirmed":4,"accepted":true}
+  ]},
+  {"name":"retry due before encoder ready","timeline":[
+    {"event":"ready","send":1},
+    {"event":"refused","id":1,"retry":1},
+    {"event":"unavailable"},
+    {"event":"tick","seconds":1},
+    {"event":"resume","send":2},
+    {"event":"state","id":2,"generation":4,"mbps":20,"confirmed":4,"accepted":true}
+  ]},
+  {"name":"reset cancels pending retry","timeline":[
+    {"event":"ready","send":1},
+    {"event":"refused","id":1,"retry":1},
+    {"event":"reset"},
+    {"event":"tick","seconds":8}
+  ]},
+  {"name":"reset cancels pending update","timeline":[
+    {"event":"ready","send":1},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"accepted":true},
+    {"event":"edit","mbps":32,"confirmed":4,"send":2,"update":32},
+    {"event":"reset"},
+    {"event":"tick","seconds":5}
+  ]},
+  {"name":"HEVC ignores foreign and retired replies","codec":"hevc","timeline":[
+    {"event":"ready","send":1},
+    {"event":"state","id":99,"generation":9,"mbps":28,"accepted":false},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"accepted":true},
+    {"event":"edit","mbps":32,"confirmed":4,"send":2,"update":32},
+    {"event":"state","id":1,"generation":8,"mbps":24,"confirmed":4,"accepted":false},
+    {"event":"applied","id":99,"generation":8,"mbps":24,"confirmed":4,"accepted":false},
+    {"event":"applied","id":2,"generation":5,"mbps":32,"confirmed":5,"accepted":true},
+    {"event":"rejected","id":2,"generation":9,"mbps":40,"confirmed":5,"accepted":false}
+  ]},
+  {"name":"refused edit is not sent again","timeline":[
+    {"event":"ready","send":1},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"accepted":true},
+    {"event":"edit","mbps":32,"confirmed":4,"send":2,"update":32},
+    {"event":"rejected","id":2,"generation":4,"mbps":20,"confirmed":4,"accepted":true},
+    {"event":"tick","seconds":5,"confirmed":4}
+  ]},
+  {"name":"busy edits are refused","app":"windows","reason":"Windows accepts Apply only when it can send immediately.","timeline":[
+    {"event":"ready","send":1},
+    {"event":"edit","mbps":30},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"accepted":true},
+    {"event":"edit","mbps":32,"confirmed":4,"send":2,"update":32},
+    {"event":"edit","mbps":36,"confirmed":4},
+    {"event":"applied","id":2,"generation":5,"mbps":32,"confirmed":5,"accepted":true}
+  ]},
+  {"name":"last edit before confirmation","app":"ipad","reason":"Windows refuses edits until confirmed.","timeline":[
+    {"event":"ready","send":1},
+    {"event":"edit","mbps":30},
+    {"event":"edit","mbps":32},
+    {"event":"state","id":1,"generation":4,"mbps":32,"confirmed":4,"send":2,"update":32,"accepted":true},
+    {"event":"applied","id":2,"generation":5,"mbps":32,"confirmed":5,"accepted":true}
+  ]},
+  {"name":"second edit after apply","app":"ipad","reason":"Windows refuses edits during Apply.","timeline":[
+    {"event":"ready","send":1},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"accepted":true},
+    {"event":"edit","mbps":32,"confirmed":4,"send":2,"update":32},
+    {"event":"edit","mbps":36,"confirmed":4},
+    {"event":"applied","id":2,"generation":5,"mbps":32,"confirmed":5,"send":3,"update":36,"accepted":true}
+  ]},
+  {"name":"second edit after rejection","app":"ipad","reason":"Windows refuses edits during Apply.","timeline":[
+    {"event":"ready","send":1},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"accepted":true},
+    {"event":"edit","mbps":32,"confirmed":4,"send":2,"update":32},
+    {"event":"edit","mbps":36,"confirmed":4},
+    {"event":"rejected","id":2,"generation":4,"mbps":20,"confirmed":4,"send":3,"update":36,"accepted":true}
+  ]},
+  {"name":"second edit after timeout","app":"ipad","reason":"Windows refuses edits during Apply.","timeline":[
+    {"event":"ready","send":1},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"accepted":true},
+    {"event":"edit","mbps":32,"confirmed":4,"send":2,"update":32},
+    {"event":"edit","mbps":36,"confirmed":4},
+    {"event":"tick","seconds":5,"send":3},
+    {"event":"state","id":3,"generation":5,"mbps":32,"confirmed":5,"send":4,"update":36,"accepted":true}
+  ]},
+  {"name":"HEVC timeout and Auto during retry","codec":"hevc","app":"ipad","reason":"Windows waits for encoder readiness on HEVC.","timeline":[
+    {"event":"ready","send":1},
+    {"event":"tick","seconds":5,"retry":1},
+    {"event":"edit","mbps":32},
+    {"event":"auto","policy":"auto","canSendAuto":false},
+    {"event":"tick","seconds":1,"send":2,"canSendAuto":false},
+    {"event":"state","id":2,"generation":4,"mbps":20,"confirmed":4,"accepted":true,"canSendAuto":true}
+  ]},
+  {"name":"writer blocked past the deadline","app":"ipad","reason":"Only the iPad queues a choice before writer admission.","timeline":[
+    {"event":"ready","send":1},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"accepted":true},
+    {"event":"edit","mbps":32,"confirmed":4,"send":2,"update":32,"blocked":true},
+    {"event":"tick","seconds":5,"send":3},
+    {"event":"write","id":2},
+    {"event":"state","id":3,"generation":5,"mbps":20,"confirmed":5,"accepted":true,"send":4,"update":32}
+  ]},
+  {"name":"newer choice replaces a blocked write","app":"ipad","reason":"Windows refuses edits during Apply.","timeline":[
+    {"event":"ready","send":1},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"accepted":true},
+    {"event":"edit","mbps":32,"confirmed":4,"send":2,"update":32,"blocked":true},
+    {"event":"edit","mbps":36,"confirmed":4},
+    {"event":"tick","seconds":5,"send":3},
+    {"event":"state","id":3,"generation":5,"mbps":20,"confirmed":5,"accepted":true,"send":4,"update":36}
+  ]},
+  {"name":"reply while parked","timeline":[
+    {"event":"ready","send":1},
+    {"event":"unavailable"},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"accepted":true},
+    {"event":"tick","seconds":5,"confirmed":4},
+    {"event":"resume","confirmed":4}
+  ]},
+  {"name":"parked update completes before the next edit","app":"ipad","reason":"Windows refuses edits during Apply.","timeline":[
+    {"event":"ready","send":1},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"accepted":true},
+    {"event":"edit","mbps":32,"confirmed":4,"send":2,"update":32},
+    {"event":"unavailable","confirmed":4},
+    {"event":"edit","mbps":36,"confirmed":4},
+    {"event":"applied","id":2,"generation":5,"mbps":32,"confirmed":5,"accepted":true},
+    {"event":"resume","confirmed":5,"send":3,"update":36}
+  ]},
+  {"name":"parked read deadline preserves the retry budget","app":"ipad","reason":"Windows waits for a picture after the retry delay.","timeline":[
+    {"event":"ready","send":1},
+    {"event":"refused","id":1,"retry":1},
+    {"event":"tick","seconds":1,"send":2},
+    {"event":"unavailable"},
+    {"event":"tick","seconds":5},
+    {"event":"state","id":2,"generation":4,"mbps":20,"accepted":false},
+    {"event":"resume","send":3},
+    {"event":"refused","id":3,"retry":2}
+  ]},
+  {"name":"HEVC confirmed baseline survives cover","codec":"hevc","timeline":[
+    {"event":"ready","send":1},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"accepted":true},
+    {"event":"cover","confirmed":4},
+    {"event":"uncover","confirmed":4},
+    {"event":"edit","mbps":32,"confirmed":4,"send":2,"update":32}
+  ]},
+  {"name":"edit pending across cover","app":"ipad","reason":"Windows refuses edits until confirmed.","timeline":[
+    {"event":"ready","send":1},
+    {"event":"edit","mbps":32},
+    {"event":"cover"},
+    {"event":"uncover","send":2},
+    {"event":"state","id":2,"generation":4,"mbps":20,"confirmed":4,"accepted":true,"send":3,"update":32}
+  ]},
+  {"name":"late saved choice after apply and lower generation after reset","app":"ipad","reason":"Windows binds preferences when the client is created.","timeline":[
+    {"event":"ready","send":1},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"accepted":true},
+    {"event":"edit","mbps":32,"confirmed":4,"send":2,"update":32},
+    {"event":"saved","mbps":24,"explicit":true,"confirmed":4},
+    {"event":"applied","id":2,"generation":5,"mbps":32,"confirmed":5,"accepted":true},
+    {"event":"saved","mbps":26,"explicit":true,"confirmed":5},
+    {"event":"reset"},
+    {"event":"saved","mbps":28,"explicit":true},
+    {"event":"ready","send":3},
+    {"event":"state","id":3,"generation":1,"mbps":20,"confirmed":1,"accepted":true,"send":4,"update":28}
+  ]},
+  {"name":"implicit HEVC choice restores a different rate","codec":"hevc","app":"ipad","reason":"Windows has no implicit saved choice.","timeline":[
+    {"event":"saved","mbps":24,"explicit":false},
+    {"event":"ready","send":1},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"accepted":true,"send":2,"update":24}
+  ]},
+  {"name":"implicit H.264 choice leaves the rate alone","app":"ipad","reason":"Windows has no implicit saved choice.","timeline":[
+    {"event":"saved","mbps":24,"explicit":false},
+    {"event":"ready","send":1},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"accepted":true}
+  ]},
+  {"name":"saved Auto unavailable releases a waiting edit","codec":"hevc","app":"ipad","reason":"Windows does not queue edits during discovery.","timeline":[
+    {"event":"ready","send":1,"policy":"waiting"},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"accepted":true},
+    {"event":"edit","mbps":32,"confirmed":4},
+    {"event":"policy","policy":"manual","confirmed":4,"send":2,"update":32}
+  ]},
+  {"name":"Auto discards a waiting edit","codec":"hevc","app":"ipad","reason":"Windows does not queue edits during discovery.","timeline":[
+    {"event":"ready","send":1,"policy":"waiting"},
+    {"event":"state","id":1,"generation":4,"mbps":20,"confirmed":4,"accepted":true},
+    {"event":"edit","mbps":32,"confirmed":4},
+    {"event":"policy","policy":"auto","confirmed":4,"canSendAuto":true},
+    {"event":"policy","policy":"manual","confirmed":4}
+  ]}
+]

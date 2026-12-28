@@ -3977,7 +3977,11 @@ final class ClientStreamSettingsPreferenceTests: XCTestCase {
         network.realtimeAudioPlaybackForTesting = { _ in }
         let peer = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
         defer { network.stopForTesting() }; network.beginTransferWriterForTesting()
-        var payload = Data(count: 24); payload[0] = 1
+        network.requestCurrentSettingsForTesting(generation: peer.generation)
+        await drain(network)
+        let get = try XCTUnwrap(network.networkQueueForTesting.sync { writes.first })
+        XCTAssertEqual(get[5], WireMessageType.settingsGet.rawValue)
+        var payload = Data(get.dropFirst(16))
         payload.storeLittleEndian(UInt64(7), at: 8); payload.storeLittleEndian(UInt32(30_966_432), at: 16)
         network.receiveCaptureTargetWireForTesting(type: .settingsState, payload: payload,
             generation: peer.generation, connection: peer.connection)
@@ -3986,28 +3990,32 @@ final class ClientStreamSettingsPreferenceTests: XCTestCase {
         XCTAssertEqual(network.desiredBitrateMbps, 31)
         XCTAssertTrue(network.desiredAudioEnabled); XCTAssertTrue(network.desiredAdaptiveBitrateEnabled)
         XCTAssertFalse(network.effectiveAudioEnabled); XCTAssertFalse(network.isAdaptiveBitrate)
-        XCTAssertTrue(network.networkQueueForTesting.sync { writes.isEmpty })
-        let result = network.sendDesiredSettingsForTesting()
-        guard case .sent = result else { return XCTFail("Explicit update must use the committed writer") }
-        await drain(network)
-        let updates = network.networkQueueForTesting.sync { writes.filter { $0[5] == WireMessageType.settingsUpdate.rawValue } }
-        XCTAssertEqual(updates.count, 1)
-        let update = try XCTUnwrap(updates.first).subdata(in: 16..<40)
-        XCTAssertEqual(update[1], 0); XCTAssertEqual(update[3], 0)
-        XCTAssertEqual(TrustedSettingsState.decode(update)?.generation, 7)
-        XCTAssertEqual(TrustedSettingsState.decode(update)?.bitrateBps, 31_000_000)
+        XCTAssertEqual(network.networkQueueForTesting.sync { writes.count }, 1)
         for reason: TrustedSettingsRejectReason in [.invalidRequest,.staleGeneration,.runtimeApplyFailed,.invalidBitrate] {
+            let result = network.sendDesiredSettingsForTesting()
+            guard case .sent = result else { return XCTFail("Explicit update must use the committed writer") }
+            await drain(network)
+            let updates = network.networkQueueForTesting.sync { writes.filter { $0[5] == WireMessageType.settingsUpdate.rawValue } }
+            let update = try XCTUnwrap(updates.last).subdata(in: 16..<40)
+            XCTAssertEqual(update[1], 0); XCTAssertEqual(update[3], 0)
+            XCTAssertEqual(TrustedSettingsState.decode(update)?.generation, 7)
+            XCTAssertEqual(TrustedSettingsState.decode(update)?.bitrateBps, 31_000_000)
+            payload.storeLittleEndian(update.loadLittleEndian(UInt32.self, at: 4), at: 4)
             payload[2] = reason.rawValue
             network.receiveCaptureTargetWireForTesting(type: .settingsRejected, payload: payload,
                 generation: peer.generation, connection: peer.connection)
             await drain(network)
             XCTAssertEqual(network.settingsApplyStatus, "Rejected by Host")
             payload[2] = 0
+            payload.storeLittleEndian(UInt64(99), at: 8)
             network.receiveCaptureTargetWireForTesting(type: .settingsState, payload: payload,
                 generation: peer.generation, connection: peer.connection)
             await drain(network)
+            XCTAssertEqual(network.settingsGeneration, 7)
+            XCTAssertEqual(network.settingsApplyStatus, "Rejected by Host")
+            payload.storeLittleEndian(UInt64(7), at: 8)
         }
-        XCTAssertEqual(network.networkQueueForTesting.sync { writes.filter { $0[5] == WireMessageType.settingsUpdate.rawValue }.count }, 1)
+        XCTAssertEqual(network.networkQueueForTesting.sync { writes.filter { $0[5] == WireMessageType.settingsUpdate.rawValue }.count }, 4)
     }
 
     func testUntouchedTailnetPreferenceKeepsHostStartupBitrate() async throws {

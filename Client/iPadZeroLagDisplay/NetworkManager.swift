@@ -1248,10 +1248,7 @@ public class NetworkManager: ObservableObject {
     private var castingPolicyRequest: (id: UInt32, revision: UInt32, expired: Bool)?
     private var retriedStalePolicy = false
     private var qualityOwnsPolicy = false
-    private var remoteManualRestorePending = false
-    private var remoteManualOverride = false
-    private var remoteRead = RemoteSettingsRead()
-    private var remoteManualRequestID: UInt32?
+    private var remoteSettings = RemoteSettingsExchange()
     private let streamSettingsDefaults: UserDefaults
     @Published public private(set) var adaptiveQualityAvailable = false
     @Published public private(set) var autoQualityEnabled = false
@@ -2769,6 +2766,7 @@ public class NetworkManager: ObservableObject {
     private func beginRemoteFeaturesOnQueue(generation: UInt64) {
         guard generation == connectionGeneration, wireAuthenticatedGeneration == generation,
               remoteInputConnection, remoteFeatures.begin(now: connectionControlNow(), offerAVC: offerRemoteAVC) else { return }
+        if remoteFeatures.blocksLegacyControls { handleRemoteSettings(.available(.unavailable)) }
         _ = sendClientPing(force: true, purpose: .telemetry, remoteFeaturesProbe: true)
         scheduleRemoteFeaturesTimeout(generation: generation)
     }
@@ -3061,18 +3059,8 @@ public class NetworkManager: ObservableObject {
     private func publishRemoteSecureDesktopOnQueue() {
         refreshRemoteUdpOnQueue()
         let secure = remoteSecureDesktop, generation = connectionGeneration
-        // A covered desktop can outlast either the read deadline or its retry.
-        let needsHEVCRead = secure.supported && classicRemote && activeVideoCodec == .hevc &&
-            !remoteFeatures.blocksLegacyControls && !remoteRead.ready && !remoteRead.exhausted
-        if remoteFeatures.selectedAVCBitrate || needsHEVCRead {
-            if secure.restrictsFeatures {
-                remoteRead.retire()
-                remoteManualRequestID = nil
-                settingsSyncPolicy.reset()
-                publishRemoteVideoPreference()
-            } else if avcSettingsReady || hevcSettingsReady {
-                requestCurrentSettingsIfNeeded(generation: generation)
-            }
+        if classicRemote, secure.supported || remoteFeatures.selectedAVCBitrate {
+            handleRemoteSettings(.available(remoteSettingsAvailability))
         }
         let publication = remoteSecureDesktopPublicationClock.advance()
         let status: RemoteSecureDesktopState.CoverStatus
@@ -3392,7 +3380,7 @@ public class NetworkManager: ObservableObject {
     private func publishRemoteVideoPreference() {
         let generation = connectionGeneration
         let fixed = fixedRemoteBitrateOnQueue
-        let unconfirmed = remoteFeatures.selectedAVCBitrate && !remoteRead.ready
+        let unconfirmed = remoteFeatures.selectedAVCBitrate && !remoteSettings.confirmed
         DispatchQueue.main.async { [weak self] in
             guard let self, self.connectionGenerationClock.current == generation else { return }
             if self.remoteBitrateUnconfirmed != unconfirmed { self.remoteBitrateUnconfirmed = unconfirmed }
@@ -3713,10 +3701,9 @@ public class NetworkManager: ObservableObject {
         remoteFeatures.lockLegacyVideo()
         publishRemoteVideoPreference()
         publishRemoteAudioOnQueue()
-        guard !remoteFeatures.blocksLegacyControls else { return }
         requestCurrentSettingsIfNeeded(generation: connectionGeneration)
+        guard !remoteFeatures.blocksLegacyControls else { return }
         beginAdaptiveProbeOnQueue()
-        restoreRemoteManualIfReady()
     }
 
     private var awaitingRemoteAVCConfig: Bool {
@@ -3759,6 +3746,7 @@ public class NetworkManager: ObservableObject {
     private func parkRemoteAVCOnQueue() {
         guard remoteFeatures.selectedAVC else { return }
         remoteAVC.park()
+        handleRemoteSettings(.available(.unavailable))
         remoteFeatures.parkAVC()
         publishRemoteInputOnQueue(contextChanged: false)
     }
@@ -3770,6 +3758,7 @@ public class NetworkManager: ObservableObject {
             failRemoteAVCOnQueue()
             return
         }
+        requestCurrentSettingsIfNeeded(generation: connectionGeneration)
         sendVideoFeedback(reportDecodeLoss: true)
     }
 
@@ -4608,18 +4597,18 @@ public class NetworkManager: ObservableObject {
         if remoteFeatures.selectedAVC && type == .videoConfigAckV2 {
             return remoteAVC.startACK(Data(data.dropFirst(WireProtocol.headerSize)))
         }
+        if remoteInputConnection, type == .settingsGet || type == .settingsUpdate {
+            guard data.count == WireProtocol.headerSize + 24 else { return false }
+            let id = data.loadLittleEndian(UInt32.self, at: WireProtocol.headerSize + 4)
+            let message: RemoteSettingsExchange.Ticket = type == .settingsGet ? .read(id) : .update(id)
+            guard remoteSettings.admit(message, when: remoteSettingsAvailability) else {
+                handleRemoteSettings(.dropped(id))
+                return false
+            }
+        }
         if remoteFeatures.blocksLegacyControls {
             switch type {
-            case .settingsGet where avcSettingsReady:
-                guard data.count == WireProtocol.headerSize + 24,
-                      data.loadLittleEndian(UInt32.self, at: WireProtocol.headerSize + 4) == remoteRead.requestID else { return false }
-            case .settingsUpdate where avcSettingsReady && remoteRead.ready: break
-            case .settingsGet:
-                // A late result can reopen the hold while a request waits behind another write.
-                settingsSyncPolicy.reset()
-                remoteRead.requestID = nil
-                return false
-            case .settingsUpdate, .remoteAudioSet: return false
+            case .remoteAudioSet: return false
             case .remoteUdpLane: guard avcLaneReady else { return false }
             default: break
             }
@@ -5000,7 +4989,7 @@ public class NetworkManager: ObservableObject {
     @MainActor var fixedRemoteBitrate: Bool { phoneFixedRemoteBitrate }
 
     private var avcSettingsReady: Bool {
-        remoteFeatures.selectedAVCBitrate && remoteAVC.streaming && !remoteSecureDesktop.restrictsFeatures
+        remoteFeatures.selectedAVCBitrate && remoteAVC.streaming && !focusParked && !remoteSecureDesktop.restrictsFeatures
     }
 
     public func setDesiredStreamSettings(
@@ -5041,11 +5030,8 @@ public class NetworkManager: ObservableObject {
                     self.desiredBitrateMbps = manual.bitrateMbps
                 }
                 // Editing the fallback in Auto does not override host adaptation.
-                guard !self.qualityAutoOptIn || !self.remoteQualityNegotiated else { return }
-                self.remoteManualRestorePending = true
-                self.remoteManualOverride = true
-                self.restartAVCSettingsIfExhausted(edited: true)
-                self.restoreRemoteManualIfReady()
+                guard self.remoteSettingsPolicy != .auto else { return }
+                self.handleRemoteSettings(.edit(manual.bitrateMbps))
                 return
             }
             let policyOnly = desired.canUseQualityPolicy(replacing: self.clientSettingsState.desired,
@@ -5108,13 +5094,18 @@ public class NetworkManager: ObservableObject {
             print("[IPAD][SETTINGS_SEND] result=waiting_for_host reason=\(reason)")
             return result
         }
+        if remoteInputConnection { return handleRemoteSettings(.edit(desired.bitrateMbps)) }
         // Host effective DS2 bitrate/FPS is not a changed saved manual target.
-        if !remoteInputConnection, qualityOwnsPolicy, qualitySession?.current != nil, reason != "user_change" {
+        if qualityOwnsPolicy, qualitySession?.current != nil, reason != "user_change" {
             return .waitingForHost
         }
         let requestID = nextSettingsRequestID
         nextSettingsRequestID &+= 1
-        let generation = clientSettingsState.generation
+        return writeSettingsUpdate(requestID, generation: clientSettingsState.generation, desired: desired, reason: reason)
+    }
+
+    private func writeSettingsUpdate(_ requestID: UInt32, generation: UInt64,
+                                     desired: ClientStreamSettingsPreference, reason: String) -> DesiredSettingsSendResult {
         let payload = ClientSettingsWireCodec.update(requestID: requestID,
             generation: generation, desired: desired, remote: remoteInputConnection)
         let result = DesiredSettingsSendResult.sent(requestID: requestID)
@@ -5133,50 +5124,68 @@ public class NetworkManager: ObservableObject {
         return result
     }
 
-    private var hevcSettingsReady: Bool {
-        classicRemote && activeVideoCodec == .hevc && !remoteFeatures.blocksLegacyControls &&
-            !remoteSecureDesktop.restrictsFeatures
+    private var remoteSettingsAvailability: RemoteSettingsExchange.Availability {
+        guard classicRemote, wireAuthenticatedGeneration == connectionGeneration,
+              committedTransportGeneration == connectionGeneration else { return .unavailable }
+        if remoteSecureDesktop.restrictsFeatures { return .covered }
+        if avcSettingsReady { return .h264 }
+        return activeVideoCodec == .hevc && !remoteFeatures.blocksLegacyControls ? .hevc : .unavailable
     }
 
-    private func retryRemoteRead(_ id: UInt32) {
-        guard remoteRead.reject(id), let delay = remoteRead.retryDelay else { return }
+    private var remoteSettingsPolicy: RemoteSettingsExchange.Policy {
+        if qualityProbe.phase == .waiting || (qualityProbe.phase == .enabled && !remoteQualityNegotiated) {
+            return .waiting
+        }
+        return remoteQualityNegotiated && qualityAutoOptIn && qualitySession?.supportsAuto == true ? .auto : .manual
+    }
+
+    @discardableResult
+    private func handleRemoteSettings(_ event: RemoteSettingsExchange.Event) -> DesiredSettingsSendResult {
+        let confirmed = remoteSettings.confirmed
+        let actions = remoteSettings.handle(event, policy: remoteSettingsPolicy, nextID: &nextSettingsRequestID)
+        if remoteFeatures.selectedAVCBitrate, confirmed != remoteSettings.confirmed { publishRemoteVideoPreference() }
+        return performRemoteSettings(actions)
+    }
+
+    @discardableResult
+    private func performRemoteSettings(_ actions: [RemoteSettingsExchange.Action]) -> DesiredSettingsSendResult {
         let generation = connectionGeneration
-        scheduleConnectionWork(after: delay, execute: DispatchWorkItem { [weak self] in
-            guard let self, self.connectionGeneration == generation,
-                  self.avcSettingsReady || self.hevcSettingsReady, self.remoteRead.takeRetry(id) else { return }
-            self.settingsSyncPolicy.reset()
-            self.requestCurrentSettingsIfNeeded(generation: generation)
-        })
-    }
-
-    private func restartAVCSettingsIfExhausted(edited: Bool) {
-        guard avcSettingsReady || (edited && hevcSettingsReady),
-              remoteRead.restartIfExhausted(edited: edited) else { return }
-        settingsSyncPolicy.reset()
-        requestCurrentSettingsIfNeeded(generation: connectionGeneration)
+        var result = DesiredSettingsSendResult.waitingForHost
+        for action in actions {
+            switch action {
+            case let .read(id):
+                writeSettingsGet(id)
+            case let .update(id, revision, mbps):
+                let desired = ClientStreamSettingsPreference(bitrateMbps: mbps, audioEnabled: false, adaptiveBitrateEnabled: false)
+                result = writeSettingsUpdate(id, generation: revision, desired: desired, reason: "remote_manual_target")
+            case let .schedule(delay, ticket):
+                scheduleConnectionWork(after: delay, execute: DispatchWorkItem { [weak self] in
+                    guard let self, self.connectionGeneration == generation else { return }
+                    self.handleRemoteSettings(.due(ticket))
+                })
+            }
+        }
+        return result
     }
 
     private func requestCurrentSettingsIfNeeded(generation: UInt64) {
         dispatchPrecondition(condition: .onQueue(networkQueue))
-        guard !remoteFeatures.blocksLegacyControls || avcSettingsReady,
-              !remoteInputConnection || (!remoteSecureDesktop.restrictsFeatures && !remoteRead.exhausted && remoteRead.retryDelay == nil),
-              generation == connectionGeneration,
+        guard generation == connectionGeneration,
               wireAuthenticatedGeneration == generation,
-              committedTransportGeneration == generation,
-              settingsSyncPolicy.shouldRequestSettings(
-                committedGeneration: generation) else { return }
+              committedTransportGeneration == generation else { return }
+        if remoteInputConnection {
+            handleRemoteSettings(.available(remoteSettingsAvailability))
+            return
+        }
+        guard !remoteFeatures.blocksLegacyControls,
+              settingsSyncPolicy.shouldRequestSettings(committedGeneration: generation) else { return }
         let requestID = nextSettingsRequestID
         nextSettingsRequestID &+= 1
-        print(
-            "[IPAD][SETTINGS_SYNC_REQUEST] " +
-            "generation=\(generation) request=\(requestID)")
-        if remoteInputConnection { remoteRead.requestID = requestID }
-        if hevcSettingsReady {
-            scheduleConnectionWork(after: 5, execute: DispatchWorkItem { [weak self] in
-                guard let self, self.connectionGeneration == generation, self.hevcSettingsReady else { return }
-                self.retryRemoteRead(requestID)
-            })
-        }
+        writeSettingsGet(requestID)
+    }
+
+    private func writeSettingsGet(_ requestID: UInt32) {
+        print("[IPAD][SETTINGS_SYNC_REQUEST] generation=\(connectionGeneration) request=\(requestID)")
         sendWireMessage(
             type: .settingsGet,
             payload: ClientSettingsWireCodec.get(requestID: requestID),
@@ -6752,11 +6761,13 @@ public class NetworkManager: ObservableObject {
         outcome: ClientSettingsApplyOutcome
     ) {
         let decoded = TrustedSettingsState.decode(payload,
-            remoteReadID: hevcSettingsReady && outcome == .state ? remoteRead.requestID : nil)
-        if remoteFeatures.selectedAVC || hevcSettingsReady {
-            guard !remoteFeatures.selectedAVC || avcSettingsReady, payload.count == 24 else { return }
+            remoteReadID: outcome == .state ? remoteSettings.hevcReadID : nil)
+        let showAVCRate = remoteFeatures.selectedAVCBitrate && !remoteSettings.hasPendingEdit
+        var actions: [RemoteSettingsExchange.Action] = []
+        if remoteInputConnection {
+            guard payload.count == 24 else { return }
             let id = payload.loadLittleEndian(UInt32.self, at: 4)
-            if case .rejected = outcome, id == remoteRead.requestID {
+            if case .rejected = outcome, remoteSettings.isReading(id) {
                 // Between encoders there may be no rate or generation to report.
                 var unavailable = ClientSettingsWireCodec.get(requestID: id)
                 unavailable[2] = TrustedSettingsRejectReason.runtimeApplyFailed.rawValue
@@ -6764,13 +6775,21 @@ public class NetworkManager: ObservableObject {
                     !$0.audioEnabled && !$0.adaptiveBitrateEnabled && $0.rejectionReason != .none &&
                         $0.generation >= clientSettingsState.generation
                 } ?? false) else { return }
-                retryRemoteRead(id)
+                handleRemoteSettings(.refused(id))
                 return
             }
-            if remoteFeatures.selectedAVC {
-                guard let state = decoded, !state.audioEnabled, !state.adaptiveBitrateEnabled,
-                      id == (outcome == .state ? remoteRead.requestID : remoteManualRequestID) else { return }
+            guard let state = decoded, state.generation >= clientSettingsState.generation,
+                  !remoteFeatures.selectedAVC || (!state.audioEnabled && !state.adaptiveBitrateEnabled) else { return }
+            let reply: RemoteSettingsExchange.Reply
+            switch outcome {
+            case .state: reply = .state
+            case .applied: reply = .applied
+            case .rejected: reply = .rejected
             }
+            guard (reply == .rejected) == (state.rejectionReason != .none) else { return }
+            guard let accepted = remoteSettings.receive(reply, id: id, generation: state.generation,
+                mbps: state.preference.bitrateMbps, policy: remoteSettingsPolicy, nextID: &nextSettingsRequestID) else { return }
+            actions = accepted
         }
         guard let state = decoded, state.generation >= clientSettingsState.generation else { return }
         let previousAudioEnabled = clientSettingsState.effective.audioEnabled
@@ -6819,7 +6838,7 @@ public class NetworkManager: ObservableObject {
         if remoteInputConnection {
             switch resolvedOutcome {
             case .state: status = "PC settings received"
-            case .applied where avcSettingsReady && !remoteManualOverride && bitrateMbps > desiredForSession.bitrateMbps:
+            case .applied where showAVCRate && bitrateMbps > desiredForSession.bitrateMbps:
                 status = "\(Int(bitrateMbps)) Mbps is the lowest for H.264 at this screen size."
             case .applied: status = "Applied"
             case .rejected: status = "Rejected by Host"
@@ -6831,7 +6850,6 @@ public class NetworkManager: ObservableObject {
         } else {
             status = "Waiting for Host"
         }
-        let showAVCRate = avcSettingsReady && !remoteManualOverride
         let generation = connectionGeneration
         DispatchQueue.main.async {
             guard self.connectionGenerationClock.current == generation else { return }
@@ -6879,14 +6897,8 @@ public class NetworkManager: ObservableObject {
                 "action=suppress_already_retried")
         }
         if remoteInputConnection {
-            let requestID = payload.loadLittleEndian(UInt32.self, at: 4)
-            if outcome == .state, remoteRead.confirm(requestID), remoteFeatures.selectedAVCBitrate {
-                publishRemoteVideoPreference()
-            }
-            if outcome != .state, requestID == remoteManualRequestID {
-                remoteManualRequestID = nil
-            }
-            restoreRemoteManualIfReady()
+            if outcome == .state, remoteFeatures.selectedAVCBitrate { publishRemoteVideoPreference() }
+            performRemoteSettings(actions)
             sendAdaptivePolicyOnQueue(auto: qualityAutoOptIn)
         }
     }
@@ -7090,7 +7102,7 @@ public class NetworkManager: ObservableObject {
         sample.lost += healthPendingLoss + max(0, lost - healthUdpLoss)
         healthPendingLoss = 0
         healthUdpLoss = lost
-        let adjustable = avcSettingsReady && remoteRead.ready && clientSettingsState.hasReceivedHostState
+        let adjustable = avcSettingsReady && remoteSettings.confirmed && clientSettingsState.hasReceivedHostState
         if activeVideoCodec == .h264, let config = healthAVC {
             // The Config keeps its default rate. The settings reply names the rate after a change.
             if adjustable { sample.bitrateMbps = clientSettingsState.effective.bitrateMbps }
@@ -7107,7 +7119,7 @@ public class NetworkManager: ObservableObject {
         sample.lower = !fixed && !(qualityAutoOptIn && (remoteQualityNegotiated || qualitySession?.current != nil)) &&
             !clientSettingsState.effective.adaptiveBitrateEnabled &&
             (!remoteFeatures.blocksLegacyControls || adjustable) && !awaitingCastingSettingsIdentity &&
-            (!remoteInputConnection || remoteRead.ready) && clientSettingsState.hasReceivedHostState &&
+            (!remoteInputConnection || remoteSettings.confirmed) && clientSettingsState.hasReceivedHostState &&
             (sample.bitrateMbps ?? 0) > max(ClientStreamSettingsPreference.minimumBitrateMbps, adjustable ? healthAVC?.lowestMbps ?? 0 : 0)
         let canSwitch = capabilities.family == .pad && targetOnQueue == nil && remoteAudioHostID != nil &&
             verifiedHostFingerprint != nil && trustedCredential?.fingerprint == verifiedHostFingerprint &&
@@ -8589,7 +8601,7 @@ public class NetworkManager: ObservableObject {
             case .remoteUdpLane where avcLaneReady: break
             case .settingsState where remoteFeatures.selectedAVCBitrate, .settingsApplied where remoteFeatures.selectedAVCBitrate,
                  .settingsRejected where remoteFeatures.selectedAVCBitrate:
-                guard avcSettingsReady else { return }
+                guard !remoteSecureDesktop.restrictsFeatures else { return }
             case .audio, .settingsState, .settingsApplied, .settingsRejected, .remoteUdpLane,
                  .remoteTimedVideo, .remoteVideoStandby, .remoteSecureDesktopState,
                  .remoteSasAvailability, .remoteAudioState, .remoteAudioPacket,
@@ -9167,7 +9179,12 @@ public class NetworkManager: ObservableObject {
             if accepted {
                 remoteUdpAVCGeneration = generation
                 healthAVC = (configuration.bitrateBps, Double(configuration.fpsNumerator) / Double(configuration.fpsDenominator), 0)
+                let replaced = activeVideoCodec != configuration.codec
                 activeVideoCodec = configuration.codec
+                if classicRemote {
+                    if replaced { handleRemoteSettings(.encoderReplaced) }
+                    handleRemoteSettings(.available(remoteSettingsAvailability))
+                }
                 publishRemoteVideoPreference()
                 captureTargetH264ParameterSets=configuration.parameterSets
             }
@@ -10194,7 +10211,7 @@ public class NetworkManager: ObservableObject {
         guard admitCaptureContinuationOnQueue(sequence: header.sequence, decoder: decoder.currentSessionGeneration,
             isIDR: header.flags & WireProtocol.videoFlagIDR != 0) else { return }
         if remoteFeatures.selectedAVC {
-            if isIDR { restartAVCSettingsIfExhausted(edited: false) }
+            if isIDR { handleRemoteSettings(.picture) }
             remoteFeatures.noteAVCSubmission(sequence: header.sequence, decoder: decoder.currentSessionGeneration,
                                              restart: isIDR)
         }
@@ -13970,44 +13987,6 @@ public class NetworkManager: ObservableObject {
     private var remoteQualityNegotiated: Bool {
         qualitySession?.remote == true && qualitySession?.current != nil
     }
-    private func restoreRemoteManualIfReady() {
-        guard remoteInputConnection, !remoteFeatures.blocksLegacyControls || avcSettingsReady, !remoteSecureDesktop.restrictsFeatures,
-              remoteRead.ready, remoteManualRestorePending,
-              remoteManualRequestID == nil,
-              qualityProbe.phase != .waiting,
-              qualityProbe.phase != .enabled || remoteQualityNegotiated else { return }
-        if avcSettingsReady && !remoteManualOverride {
-            guard let id = qualityHostID, ClientStreamSettingsStore.hasExplicitRemoteBitrate(
-                hostID: id, phone: capabilities.family == .phone, defaults: streamSettingsDefaults) else {
-                remoteManualRestorePending = false
-                return
-            }
-        }
-        if remoteQualityNegotiated && qualityAutoOptIn && qualitySession?.supportsAuto == true {
-            remoteManualRestorePending = false
-            remoteManualOverride = false
-            return
-        }
-        let desired = clientSettingsState.desired.bitrateMbps
-        let effective = clientSettingsState.effective.bitrateMbps
-        let send = remoteManualOverride || desired != effective
-        remoteManualRestorePending = false
-        remoteManualOverride = false
-        if send, case .sent(let requestID) = sendDesiredSettingsIfPossible(reason: "remote_manual_target") {
-            remoteManualRequestID = requestID
-            let generation = connectionGeneration
-            scheduleConnectionWork(after: 5, execute: DispatchWorkItem { [weak self] in
-                guard let self, self.connectionGeneration == generation,
-                      self.remoteManualRequestID == requestID else { return }
-                self.remoteManualRequestID = nil
-                // The sent edit was consumed above. Only a newer edit can still be pending.
-                self.remoteRead.retire()
-                if self.remoteFeatures.selectedAVCBitrate { self.publishRemoteVideoPreference() }
-                self.settingsSyncPolicy.reset()
-                self.requestCurrentSettingsIfNeeded(generation: generation)
-            })
-        }
-    }
     private var usesManualQualityFallback: Bool {
         qualityAutoOptIn || qualityProbe.phase == .backoff ||
             (castingAdaptiveRoute?.usesOrderedVideo == true && qualityProbe.phase == .legacy && qualityHostID != nil)
@@ -14036,13 +14015,19 @@ public class NetworkManager: ObservableObject {
         }
         if qualityHostID != hostID {
             qualityHostID = hostID
-            loadCastingStreamSettingsOnQueue(hostID: hostID, remote: remoteInputConnection)
+            if remoteInputConnection, remoteSettings.editedThisConnection {
+                ClientStreamSettingsStore.save(clientSettingsState.desired, hostID: hostID, remote: true,
+                                                bitrateEdited: true, defaults: streamSettingsDefaults)
+            } else {
+                loadCastingStreamSettingsOnQueue(hostID: hostID, remote: remoteInputConnection)
+            }
             qualityAutoOptIn = ClientStreamSettingsStore.loadAutoQuality(hostID: hostID, remote: remoteInputConnection,
                                                                        defaults: streamSettingsDefaults)
             qualityPolicyDirty = qualityAutoOptIn
             if remoteInputConnection {
-                remoteManualRestorePending = true
-                restoreRemoteManualIfReady()
+                let explicit = ClientStreamSettingsStore.hasExplicitRemoteBitrate(
+                    hostID: hostID, phone: capabilities.family == .phone, defaults: streamSettingsDefaults)
+                handleRemoteSettings(.saved(clientSettingsState.desired.bitrateMbps, explicit: explicit))
                 sendAdaptivePolicyOnQueue(auto: qualityAutoOptIn)
                 publishAdaptiveStateOnQueue()
                 return
@@ -14075,9 +14060,7 @@ public class NetworkManager: ObservableObject {
         if !preserveHostPreference {
             if qualityHostID != nil { loadCastingStreamSettingsOnQueue(hostID: nil) }
             qualityHostID = nil; qualityAutoOptIn = false
-            remoteManualRestorePending = false; remoteManualOverride = false
-            remoteRead.retire()
-            remoteManualRequestID = nil
+            handleRemoteSettings(.reset)
         }
         qualityWindow = AdaptiveMediaWindow(started:adaptiveNow()); qualityPolicyDirty = false
         qualityRttSeconds = 0; qualityOwnsPolicy = false; decoder.clearAdaptiveMedia()
@@ -14162,7 +14145,7 @@ public class NetworkManager: ObservableObject {
         qualityProbeDeadline?.cancel(); qualityProbeDeadline = nil
         if qualityProbe.phase == .legacy { reconnectAttempt = 0 }
         if remoteInputConnection {
-            restoreRemoteManualIfReady()
+            handleRemoteSettings(.policyChanged)
         } else if usesManualQualityFallback, !qualityAutoOptIn, clientSettingsState.desired.adaptiveBitrateEnabled {
             // A pre-probe SettingsState may already have reconciled legacy AutoBitrate.
             settingsReconciliationGate.reset()
@@ -14293,7 +14276,7 @@ public class NetworkManager: ObservableObject {
             }
             if qualitySession?.usesOrderedVideo == true {
                 qualityProbeDeadline?.cancel(); qualityProbeDeadline = nil
-                if remoteInputConnection { restoreRemoteManualIfReady() }
+                if remoteInputConnection { handleRemoteSettings(.policyChanged) }
             }
             publishAdaptiveStateOnQueue()
             if value.status == 0 || value.status == 1 { sendAdaptivePolicyOnQueue(auto:qualityAutoOptIn) }
@@ -14316,16 +14299,13 @@ public class NetworkManager: ObservableObject {
         networkQueue.async { [weak self] in
             guard let self, self.connectionGeneration == generation, self.adaptiveQualityTransport,
                   self.qualitySession?.supportsAuto == true, let hostID = self.qualityHostID else { return }
-            if self.remoteInputConnection { self.restartAVCSettingsIfExhausted(edited: true) }
             guard enabled != self.qualityAutoOptIn else { return }
             ClientStreamSettingsStore.saveAutoQuality(enabled, hostID: hostID, remote: self.remoteInputConnection,
                                                       defaults: self.streamSettingsDefaults)
             self.qualityAutoOptIn = enabled
             if self.remoteInputConnection {
                 self.qualitySession?.permitRemoteAutoRequestAgain()
-                self.remoteManualRestorePending = !enabled
-                self.remoteManualOverride = !enabled
-                self.restoreRemoteManualIfReady()
+                self.handleRemoteSettings(enabled ? .auto : .edit(self.clientSettingsState.desired.bitrateMbps))
             }
             self.qualityPolicyDirty=true; self.publishAdaptiveStateOnQueue()
             self.sendAdaptivePolicyOnQueue(auto:enabled)
@@ -14340,7 +14320,7 @@ public class NetworkManager: ObservableObject {
             qualitySession?.permitRemoteAutoRequestAgain()
         }
         guard adaptiveQualityTransport, qualityPolicyDirty, !captureAvailability.inputBlocked,
-              !remoteInputConnection || (auto && remoteRead.ready && remoteManualRequestID == nil) else { return }
+              !remoteInputConnection || (auto && remoteSettings.canSendAuto) else { return }
         guard let packet=qualitySession?.makePolicy(auto:auto,
                 manualBps:UInt32(clientSettingsState.desired.bitrateMbps*1_000_000),game:desiredPipelineMode == .game) else {
             // With no policy or media barrier, a repeated manual signature is already settled.
@@ -14447,7 +14427,7 @@ public class NetworkManager: ObservableObject {
         guard adaptiveQualityTransport, let identity = qualityFeedbackIdentity else { return }
         if remoteInputConnection {
             guard qualitySession?.pending == nil, qualitySession?.applied?.mode == 2,
-                  remoteManualRequestID == nil else { return }
+                  !remoteSettings.updating else { return }
         }
         var activity: UInt8 = isForegroundActive ? 1 : 0
         if isForegroundActive && decoder.adaptivePresentationActive && !captureAvailability.inputBlocked { activity |= 2 }
