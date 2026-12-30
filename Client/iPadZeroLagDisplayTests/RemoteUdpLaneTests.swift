@@ -261,7 +261,7 @@ final class RemoteUdpLaneTests: XCTestCase {
 
     func testHostReoffersUseSixSlotsPerRollingMinuteWithNormalBudgetExhausted() throws {
         var now: TimeInterval = 0
-        var history = RemoteUdpLane.Attempts(clock: { now })
+        var history = RemoteUdpOffer.Attempts(clock: { now })
         var wire = try freshOffer(0)
         var peer = try Peer(payload: wire)
         XCTAssertTrue(history.admit(wire, offer: peer.offer, previous: nil))
@@ -282,27 +282,27 @@ final class RemoteUdpLaneTests: XCTestCase {
             if index == 9 {
                 // The first host re-offer was admitted at t=2.
                 now = 61.9
-                peer.lane.control(schedule, mayRetry: history.mayRetry(after: peer.lane))
+                peer.lane.control(schedule, mayRetry: history.mayRetry(after: peer.lane.attempt))
                 XCTAssertFalse(peer.lane.retryAccepted)
-                XCTAssertFalse(history.admit(wire, offer: offer, previous: peer.lane))
+                XCTAssertFalse(history.admit(wire, offer: offer, previous: peer.lane.attempt))
                 now = 62
             }
-            peer.lane.control(schedule, mayRetry: history.mayRetry(after: peer.lane))
+            peer.lane.control(schedule, mayRetry: history.mayRetry(after: peer.lane.attempt))
             XCTAssertTrue(peer.lane.retryAccepted)
             XCTAssertTrue(peer.lane.permitsWrite(try XCTUnwrap(peer.writes.last)))
-            XCTAssertTrue(history.admit(wire, offer: offer, previous: peer.lane))
+            XCTAssertTrue(history.admit(wire, offer: offer, previous: peer.lane.attempt))
             peer = try Peer(payload: wire)
             now += 1
         }
     }
 
     func testThreeTimeoutLanesBlockFourthOffer() throws {
-        var history = RemoteUdpLane.Attempts()
+        var history = RemoteUdpOffer.Attempts(clock: { 0 })
         var previous: Peer?
         for index in UInt8(0)...3 {
             let wire = try freshOffer(index)
             let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(wire))
-            XCTAssertEqual(history.admit(wire, offer: offer, previous: previous?.lane), index < 3)
+            XCTAssertEqual(history.admit(wire, offer: offer, previous: previous?.lane.attempt), index < 3)
             if index == 3 { break }
             let peer = try Peer(payload: wire)
             peer.now = 3
@@ -316,22 +316,22 @@ final class RemoteUdpLaneTests: XCTestCase {
 
     func testOnlyScheduledRetryPermitsFreshLaneAndFreshDirectionalMaterial() throws {
         let p = try Peer()
-        var history = RemoteUdpLane.Attempts()
+        var history = RemoteUdpOffer.Attempts(clock: { 0 })
         var wire = try LaneFixtures.vector("offer")
         XCTAssertTrue(history.admit(wire, offer: p.offer, previous: nil))
         p.now = 3
         p.lane.tick()
         wire[20] ^= 1
         var next = try XCTUnwrap(RemoteUdpProtocol.Offer(wire))
-        XCTAssertFalse(history.admit(wire, offer: next, previous: p.lane))
+        XCTAssertFalse(history.admit(wire, offer: next, previous: p.lane.attempt))
         try p.control(.retryScheduled)
         XCTAssertEqual(p.ops.last, 14)
         XCTAssertTrue(p.lane.permitsWrite(try XCTUnwrap(p.writes.last)))
-        XCTAssertFalse(history.admit(wire, offer: next, previous: p.lane))
+        XCTAssertFalse(history.admit(wire, offer: next, previous: p.lane.attempt))
         wire[64] ^= 1
         wire[92] ^= 1
         next = try XCTUnwrap(RemoteUdpProtocol.Offer(wire))
-        XCTAssertTrue(history.admit(wire, offer: next, previous: p.lane))
+        XCTAssertTrue(history.admit(wire, offer: next, previous: p.lane.attempt))
         let socket = Socket()
         var records = [Data]()
         let retry = RemoteUdpLane(offer: next, peer: p.endpoint, transport: socket,
@@ -344,12 +344,12 @@ final class RemoteUdpLaneTests: XCTestCase {
     }
 
     func testPreferenceRetiresProbeAndAllowsOnlyFreshOffersWithinBudget() throws {
-        var attempts = RemoteUdpLane.Attempts()
+        var attempts = RemoteUdpOffer.Attempts(clock: { 0 })
         var previous: Peer?
         for index: UInt8 in 0...2 {
             let bytes = try freshOffer(index)
             let peer = try Peer(payload: bytes)
-            XCTAssertTrue(attempts.admit(bytes, offer: peer.offer, previous: previous?.lane))
+            XCTAssertTrue(attempts.admit(bytes, offer: peer.offer, previous: previous?.lane.attempt))
             if index == 0 { try peer.packet("probe") } // Host enters SwitchPending before Prepare arrives.
             peer.lane.setPreferred(false)
             XCTAssertTrue(peer.socket.closed)
@@ -360,8 +360,8 @@ final class RemoteUdpLaneTests: XCTestCase {
             XCTAssertEqual(peer.socket.replies.count, index == 0 ? 1 : 0)
             let next = try freshOffer(index + 1)
             let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(next))
-            XCTAssertFalse(attempts.admit(next, offer: offer, previous: peer.lane))
-            let allowed = attempts.mayRetry(after: peer.lane)
+            XCTAssertFalse(attempts.admit(next, offer: offer, previous: peer.lane.attempt))
+            let allowed = attempts.mayRetry(after: peer.lane.attempt)
             XCTAssertEqual(allowed, index < 2)
             if index == 0 {
                 try peer.control(.fallback)
@@ -373,17 +373,17 @@ final class RemoteUdpLaneTests: XCTestCase {
                 try peer.control(.retryScheduled)
             }
             peer.lane.setPreferred(true)
-            XCTAssertFalse(attempts.admit(next, offer: offer, previous: peer.lane))
+            XCTAssertFalse(attempts.admit(next, offer: offer, previous: peer.lane.attempt))
             XCTAssertTrue(peer.lane.permitsWrite(try XCTUnwrap(peer.writes.last)))
-            XCTAssertFalse(attempts.admit(bytes, offer: peer.offer, previous: peer.lane))
-            if !allowed { XCTAssertFalse(attempts.admit(next, offer: offer, previous: peer.lane)) }
+            XCTAssertFalse(attempts.admit(bytes, offer: peer.offer, previous: peer.lane.attempt))
+            if !allowed { XCTAssertFalse(attempts.admit(next, offer: offer, previous: peer.lane.attempt)) }
             previous = peer
         }
     }
 
     func testRapidPreferenceChangesWithBusyWriterKeepTCPAndBlockStaleControls() throws {
         let peer = try Peer()
-        var attempts = RemoteUdpLane.Attempts()
+        var attempts = RemoteUdpOffer.Attempts(clock: { 0 })
         XCTAssertTrue(attempts.admit(try freshOffer(0), offer: peer.offer, previous: nil))
         try peer.activate()
         peer.busy = true
@@ -409,14 +409,14 @@ final class RemoteUdpLaneTests: XCTestCase {
         peer.lane.setPreferred(true)
         let bytes = try freshOffer(1)
         let offer = try XCTUnwrap(RemoteUdpProtocol.Offer(bytes))
-        XCTAssertFalse(attempts.admit(bytes, offer: offer, previous: peer.lane))
+        XCTAssertFalse(attempts.admit(bytes, offer: offer, previous: peer.lane.attempt))
         try peer.control(.restored)
-        XCTAssertFalse(attempts.admit(bytes, offer: offer, previous: peer.lane))
+        XCTAssertFalse(attempts.admit(bytes, offer: offer, previous: peer.lane.attempt))
         let flags = WireProtocol.videoFlagIDR | WireProtocol.videoFlagLengthPrefixed
         XCTAssertTrue(peer.lane.admitTCP(try LaneFixtures.vector("idrAU"), flags: flags))
         peer.lane.tick()
         XCTAssertEqual(peer.writes.last, on)
-        XCTAssertFalse(attempts.admit(bytes, offer: offer, previous: peer.lane))
+        XCTAssertFalse(attempts.admit(bytes, offer: offer, previous: peer.lane.attempt))
         XCTAssertTrue(peer.lane.permitsWrite(on))
         // The host may already have published B. Off cannot revoke that fact.
         peer.lane.setPreferred(false)
@@ -425,12 +425,12 @@ final class RemoteUdpLaneTests: XCTestCase {
         peer.eligible = false
         var reused = bytes
         reused[64] ^= 1
-        XCTAssertFalse(attempts.admit(reused, offer: try XCTUnwrap(RemoteUdpProtocol.Offer(reused)), previous: peer.lane))
-        XCTAssertFalse(attempts.admit(try freshOffer(0), offer: peer.offer, previous: peer.lane))
-        XCTAssertTrue(attempts.admit(bytes, offer: offer, previous: peer.lane))
-        XCTAssertFalse(attempts.admit(bytes, offer: offer, previous: peer.lane))
+        XCTAssertFalse(attempts.admit(reused, offer: try XCTUnwrap(RemoteUdpProtocol.Offer(reused)), previous: peer.lane.attempt))
+        XCTAssertFalse(attempts.admit(try freshOffer(0), offer: peer.offer, previous: peer.lane.attempt))
+        XCTAssertTrue(attempts.admit(bytes, offer: offer, previous: peer.lane.attempt))
+        XCTAssertFalse(attempts.admit(bytes, offer: offer, previous: peer.lane.attempt))
         let other = try freshOffer(2)
-        XCTAssertFalse(attempts.admit(other, offer: try XCTUnwrap(RemoteUdpProtocol.Offer(other)), previous: peer.lane))
+        XCTAssertFalse(attempts.admit(other, offer: try XCTUnwrap(RemoteUdpProtocol.Offer(other)), previous: peer.lane.attempt))
     }
 
     func testOnlyScheduleSurvivesTemporaryIneligibility() throws {

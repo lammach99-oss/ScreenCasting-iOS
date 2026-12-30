@@ -278,7 +278,7 @@ public class NetworkManager: ObservableObject {
     private var isForegroundActive = true
     // Control Center, a banner or a system alert only makes the app inactive. The picture stays on screen.
     private var remoteBackgrounded = false {
-        didSet { if oldValue != remoteBackgrounded { refreshRemoteUdpOnQueue() } }
+        didSet { if oldValue != remoteBackgrounded { udpOffers.visibilityChanged() } }
     }
     private var reconnectEnabled = false
     private var reconnectAttempt = 0
@@ -357,7 +357,6 @@ public class NetworkManager: ObservableObject {
     private var secureControlDeclined = false
     private var remoteTimedVideoLatched = false
     private var phoneRecovery: (generation: UInt64, started: TimeInterval, reason: String)?
-    private var lastPhoneRecoverySend: TimeInterval?
     private var lastPhoneIDRArrival: TimeInterval?
     private var remoteTimedVideoNeedsIDR = false
     private var remoteTimedVideo = RemoteTimedVideoAssembler()
@@ -386,7 +385,7 @@ public class NetworkManager: ObservableObject {
     private var focusParked = false {
         didSet {
             if focusParked && !oldValue { parkSecurePresentationOnQueue() }
-            if oldValue != focusParked { resetHealth(); refreshRemoteUdpOnQueue() }
+            if oldValue != focusParked { resetHealth(); udpOffers.visibilityChanged() }
         }
     }
     private var focusOutputAllowed = true
@@ -400,7 +399,7 @@ public class NetworkManager: ObservableObject {
         captureTargetRetireInput?()
         focusManaged = true
         networkQueue.sync {
-            remoteUdpLane?.retire(.standby)
+            udpOffers.ended(.standby)
             focusParked = true
             parkRemoteAVCOnQueue()
             focusOutputAllowed = false
@@ -544,7 +543,7 @@ public class NetworkManager: ObservableObject {
         networkQueue.sync {
             focusMediaBinding = nil
             if park {
-                remoteUdpLane?.retire(.standby)
+                udpOffers.ended(.standby)
                 focusParked = true
                 parkRemoteAVCOnQueue()
                 resetRemoteTimedVideoOnQueue()
@@ -779,12 +778,20 @@ public class NetworkManager: ObservableObject {
     @Published private(set) var remoteVideo: (settings: RemoteVideoSettings, generation: UInt64, status: String,
                                               selectedAVC: Bool, liveUDP: Bool, transportHint: String)?
     private var remoteUdpRequested = false
-    private var remoteUdpAVCGeneration: UInt64?
     private var remoteUdpLane: RemoteUdpLane?
-    private var deferredAVCOffer: (header: Data, scheduled: Bool, queued: Bool)?
-    private var remoteUdpAttempts = RemoteUdpLane.Attempts()
+    // A socket or writer callback can still hold the offers while this object goes away.
+    private lazy var udpOffers: RemoteUdpOffer = RemoteUdpOffer(clock: { [weak self] in
+        self?.remoteUdpNow ?? ProcessInfo.processInfo.systemUptime
+    }, context: { [weak self] in self?.udpOfferContext ?? .ended },
+       preferred: { [weak self] in
+           guard let self else { return false }
+           return self.remoteUDPPreferred(hostID: self.remoteAudioHostID)
+       },
+       route: { [weak self] in self?.remoteUdpRoute(port: $0) ?? .unavailable },
+       write: { [weak self] in self?.writeRemoteUdp($0, completion: $1) ?? false },
+       output: { [weak self] in self?.applyRemoteUdp($0) },
+       capacity: { [weak self] in self?.controlChannelWriter.canEnqueueReliable ?? false })
     private var remoteUdpTimer: DispatchSourceTimer?
-    private var remoteUdpFastTimer = false
     private var remoteUdpInterface: NWInterface?
     private var remoteUdpDecoderOwner: (network: UInt64, decoder: UInt64)? // mirrorDecoderLock
     private var focusDecoderOwner: (network: UInt64, decoder: UInt64)? // mirrorDecoderLock
@@ -885,11 +892,6 @@ public class NetworkManager: ObservableObject {
         mirrorDecoderLock.unlock()
         return true
     }
-    private var remoteUdpWrites = 0
-    private var remoteUdpFeedbackPending = false
-    private var queuedRemoteRecovery: Data?
-    private var remoteRecoveryID: UInt64 = 0 // Two requests can have identical bytes.
-    private var remoteRecoveryPending = false
     private var remoteUdpLastSequence: UInt32 = 0
     #if targetEnvironment(simulator)
     var remoteUdpTimeForTesting: TimeInterval?
@@ -2167,7 +2169,7 @@ public class NetworkManager: ObservableObject {
         setMirrorInputForeground(false)
         networkQueue.async { [weak self] in
             guard let self else { return }
-            self.remoteUdpLane?.retire(.background)
+            self.udpOffers.ended(.background)
             self.journal(.appState("background"))
             let diagnosticForegroundBefore = self.isForegroundActive
             self.recordAppAudioLifecycleDiagnostic(event: "did_enter_background", phase: "received", foregroundBefore: diagnosticForegroundBefore)
@@ -2569,7 +2571,7 @@ public class NetworkManager: ObservableObject {
         targetStartSent = false
         targetReceiptSent = false
         targetResetToken = nil
-        deferredAVCOffer = nil
+        udpOffers.targetStarted()
         targetOnQueue = RemoteTargetSession(generation: connectionGeneration)
         publishRemoteVideoPreference()
         publishTarget()
@@ -2884,7 +2886,7 @@ public class NetworkManager: ObservableObject {
     }
 
     private func publishStandbyOnQueue() {
-        refreshRemoteUdpOnQueue()
+        udpOffers.visibilityChanged()
         let status = RemoteStandbyStatus(generation: connectionGeneration, negotiated: standbyNegotiated, phase: standby.phase)
         DispatchQueue.main.async { [weak self] in
             guard let self, self.connectionGeneration == status.generation else { return }
@@ -2906,7 +2908,7 @@ public class NetworkManager: ObservableObject {
         resetHealth()
         if park {
             parkSecurePresentationOnQueue()
-            remoteUdpLane?.retire(.standby)
+            udpOffers.ended(.standby)
         }
         resetRemoteTimedVideoOnQueue()
         decoder.fenceCaptureContinuation(requiringAuthorization: false)
@@ -2927,24 +2929,14 @@ public class NetworkManager: ObservableObject {
         if remoteSecureDesktop.restrictsFeatures || securePresentation != nil {
             retireSecureOutputOnQueue()
         }
-        remoteUdpLane?.retire(.disconnect)
-        remoteUdpTimer?.cancel()
-        remoteUdpTimer = nil
+        udpOffers.reset()
         retireHealthLane()
         remoteUdpLane = nil
-        deferredAVCOffer = nil
         remoteUdpInterface = nil
         mirrorDecoderLock.lock()
         remoteUdpDecoderOwner = nil
         secureDecoderOwner = nil
         mirrorDecoderLock.unlock()
-        remoteUdpAttempts = RemoteUdpLane.Attempts(clock: { [weak self] in
-            self?.remoteUdpNow ?? ProcessInfo.processInfo.systemUptime
-        })
-        remoteUdpWrites = 0
-        remoteUdpFeedbackPending = false
-        queuedRemoteRecovery = nil
-        remoteRecoveryPending = false
         remoteUdpLastSequence = 0
         remoteUdpRequested = false
         castingClipboardRoute = nil
@@ -2955,7 +2947,6 @@ public class NetworkManager: ObservableObject {
         cancelPendingControlOnQueue()
         remoteSecureDesktop = RemoteSecureDesktopState()
         phoneRecovery = nil
-        lastPhoneRecoverySend = nil
         lastPhoneIDRArrival = nil
         remoteTimedVideoLatched = false
         remoteTimedVideoNeedsIDR = false
@@ -3088,7 +3079,7 @@ public class NetworkManager: ObservableObject {
     }
 
     private func publishRemoteSecureDesktopOnQueue() {
-        refreshRemoteUdpOnQueue()
+        udpOffers.visibilityChanged()
         let secure = remoteSecureDesktop, generation = connectionGeneration
         if classicRemote, secure.supported || remoteFeatures.selectedAVCBitrate {
             handleRemoteSettings(.available(remoteSettingsAvailability))
@@ -3359,7 +3350,7 @@ public class NetworkManager: ObservableObject {
         if change == .retireAdaptive {
             resetAdaptiveMediaOnQueue(preserveHostPreference: true)
         }
-        remoteUdpLane?.retire(.desktop)
+        udpOffers.ended(.desktop)
         resetRemoteTimedVideoOnQueue()
         updateRemoteAudioSuspensionOnQueue()
         if remoteSecureDesktop.needsKeyframe && !remoteSecureDesktop.covered {
@@ -3421,13 +3412,7 @@ public class NetworkManager: ObservableObject {
         let settings = ClientStreamSettingsStore.remoteVideoSettings(hostID: id, defaults: streamSettingsDefaults)
         let status: String
         let selectedAVC = remoteFeatures.selectedAVC || activeVideoCodec == .h264
-        let negotiated = remoteUdpRequested && remoteFeatures.accepted & RemoteFeatureNegotiation.realtimeVideo != 0
-        let liveUDP = negotiated && (remoteUdpLane.map { lane in
-            switch lane.state {
-            case .aborted, .tcpLocked: return remoteUdpAttempts.mayRetry(after: lane)
-            default: return true
-            }
-        } ?? true)
+        let liveUDP = udpOffers.live
         var hint = liveUDP ? "Changes transport without reconnecting." : "Applies at the next connection."
         let codec = selectedAVC ? "H.264" : "HEVC"
         let nextConnection = selectedAVC ? "H.264 over TCP. UDP applies at the next connection." :
@@ -3496,15 +3481,7 @@ public class NetworkManager: ObservableObject {
     }
 
     private func applyRemoteUDPPreference(_ enabled: Bool, generation: UInt64) {
-        if deferredAVCOffer != nil {
-            if enabled { acceptDeferredAVCRetryOnQueue() }
-            return
-        }
-        // Keep the negotiated request and lane identity for Restored and RetryScheduled.
-        guard let lane = remoteUdpLane else { return }
-        lane.setPreferred(enabled)
-        monitorRemoteUdpOnQueue(lane, generation: generation)
-        requestRemoteUdpRecoveryIfDue(lane)
+        udpOffers.preferenceChanged(enabled, generation: generation)
     }
 
     // Resolve the pairing again on every edit. A stale row must not recreate a forgotten pin.
@@ -3567,7 +3544,7 @@ public class NetworkManager: ObservableObject {
     @MainActor private weak var reconnectQuestion: ReconnectConfirmation?
 
     private func advanceConnectionGeneration() -> UInt64 {
-        deferredAVCOffer = nil
+        udpOffers.connectionChanged()
         invalidateReconnectQuestion()
         let generation = connectionGenerationClock.advance()
         resetHealth(newConnection: true)
@@ -3957,7 +3934,7 @@ public class NetworkManager: ObservableObject {
                     handleStreamError("Timed video started during a secure desktop transition.")
                     return
                 }
-                if !remoteUdpTimedNegotiated { remoteUdpLane?.retire(.timed) }
+                udpOffers.timedVideoStarted()
                 remoteTimedVideoLatched = true
                 // An active timed lane already has an IDR anchor and the host capture clock.
                 if remoteUdpLane?.state != .active { recoverRemoteTimedVideoOnQueue() }
@@ -4598,7 +4575,7 @@ public class NetworkManager: ObservableObject {
         guard data.count >= 16, let type = WireMessageType(rawValue: data[5]) else { return targetOnQueue == nil }
         if remoteInputConnection, targetOnQueue == nil, type == .videoFeedback, data.count == WireProtocol.headerSize + 16,
            data.loadLittleEndian(UInt16.self, at: WireProtocol.headerSize + 14) != 0 {
-            guard admitRemoteRecoveryWrite() else { return false }
+            guard udpOffers.admitRecovery() else { return false }
         }
         if let session = targetOnQueue {
             guard data.loadLittleEndian(UInt32.self, at: 0) == WireProtocol.magic else { return false }
@@ -4656,14 +4633,7 @@ public class NetworkManager: ObservableObject {
         if type == .remoteUdpLane {
             guard activeControlConnection != nil else { return false }
             let payload = Data(data.dropFirst(WireProtocol.headerSize))
-            if let deferred = deferredAVCOffer, deferred.queued,
-               RemoteUdpProtocol.Control(payload, header: deferred.header)?.opcode == .retryAccepted {
-                guard deferredAVCRetryAllowed else { return false }
-                deferredAVCOffer = nil
-                return true
-            }
-            guard remoteUdpLane?.permitsWrite(payload) == true else { return false }
-            return payload[1] != RemoteUdpProtocol.Opcode.requestIdr.rawValue || admitRemoteRecoveryWrite()
+            return udpOffers.permitsWrite(payload)
         }
         if type == .remoteAudioSet {
             guard mayReceiveRemoteAudio,
@@ -4717,7 +4687,7 @@ public class NetworkManager: ObservableObject {
                 mirrorDecoderLock.unlock()
                 remoteSecureDesktop = accepted
                 // A repaired IDR resolves the decoder failure. Skipped pictures still need a keyframe.
-                remoteRecoveryPending = accepted.needsKeyframe
+                udpOffers.needsRecovery(accepted.needsKeyframe)
                 secureRetries.resetWinlogon()
                 recordDiagnosticLine(presentation.diagnostic(.ackAdmitted))
                 decoder.resetCaptureOutputFence()
@@ -6171,7 +6141,7 @@ public class NetworkManager: ObservableObject {
                 guard let self, let connection, self.connection === connection,
                       self.connectionGeneration == generation, let previous = self.remoteUdpInterface else { return }
                 if path.status != .satisfied || path.availableInterfaces.first != previous {
-                    self.remoteUdpLane?.retire(.interface)
+                    self.udpOffers.ended(.interface)
                 }
             }
         }
@@ -7253,29 +7223,14 @@ public class NetworkManager: ObservableObject {
             }
     }
 
-    private func phoneRecoveryDue(at now: TimeInterval) -> Bool {
-        lastPhoneRecoverySend.map { now - $0 >= 0.300 } ?? true
-    }
-
-    // Feedback and UDP RequestIdr can wait behind the same busy writer.
-    private func admitRemoteRecoveryWrite() -> Bool {
-        guard remoteVideoDue else { return false }
-        guard classicRemote else { return true }
-        let now = remoteUdpNow
-        guard phoneRecoveryDue(at: now) else { return false }
-        lastPhoneRecoverySend = now
-        transportTelemetry.recordPhoneRecoveryRequest()
-        return true
-    }
-
     private func beginPhoneRecoveryOnQueue(reason: String, started: TimeInterval) {
         guard classicRemote, wireAuthenticatedGeneration == connectionGeneration else { return }
-        guard remoteVideoDue else { remoteRecoveryPending = true; return }
+        guard remoteVideoDue else { udpOffers.needsRecovery(); return }
         let decoderGeneration = decoder.currentSessionGeneration
         if phoneRecovery?.generation != decoderGeneration {
             phoneRecovery = (decoderGeneration, started, reason)
         }
-        if phoneRecoveryDue(at: remoteUdpNow) {
+        if udpOffers.recoveryDue(at: remoteUdpNow) {
             sendVideoFeedback()
         }
     }
@@ -7300,11 +7255,11 @@ public class NetworkManager: ObservableObject {
         #endif
         let remote = remoteInputConnection && activeTransportKind == .wifi && targetOnQueue == nil
         let canRecover = !remote || remoteVideoDue
-        let recovery = canRecover && (udpRecovery || reportDecodeLoss || (remote && remoteRecoveryPending))
+        let recovery = canRecover && (udpRecovery || reportDecodeLoss || (remote && udpOffers.recoveryPending))
         if !remote { sendClientPingIfDue() }
         let feedback = transportTelemetry.makeFeedback()
         // No later picture may repeat this loss. Ask again as soon as video is due.
-        if !canRecover && (reportDecodeLoss || feedback.5 > 0) { remoteRecoveryPending = true }
+        if !canRecover && (reportDecodeLoss || feedback.5 > 0) { udpOffers.needsRecovery() }
         if mayReceiveRemoteFiles {
             let now = connectionControlNow()
             if remoteFilePacing.active { _ = remoteFileRate(now: now) }
@@ -7323,7 +7278,7 @@ public class NetworkManager: ObservableObject {
         let secureNeedsRoot = remoteSecureDesktop.needsKeyframe && !remoteSecureDesktop.covered
         let phoneNeedsRecovery = phoneRemote && remoteVideoDue &&
             (recovery || secureNeedsRoot || phoneRecovery != nil || remoteTimedVideoNeedsIDR)
-        let phoneRequest = phoneNeedsRecovery && phoneRecoveryDue(at: now)
+        let phoneRequest = phoneNeedsRecovery && udpOffers.recoveryDue(at: now)
         if phoneNeedsRecovery && phoneRecovery == nil && !udpRecovery {
             phoneRecovery = (decoder.currentSessionGeneration, now, secureNeedsRoot ? "secureDesktop" : "decodeLoss")
         }
@@ -7354,24 +7309,13 @@ public class NetworkManager: ObservableObject {
             let packet = wirePacket(type: .videoFeedback, payload: payload, sequence: feedback.0, flags: feedbackFlags)
             let generation = connectionGeneration
             let owner = connection
-            let id = remoteRecoveryID &+ 1
-            if queuedRemoteRecovery == nil, controlChannelWriter.enqueue(packet, notifyDiscard: true, completion: { [weak self] error in
-                guard let self, self.connectionGeneration == generation else { return }
-                // A keyframe can end this episode while its request is still in flight.
-                let current = self.queuedRemoteRecovery != nil && self.remoteRecoveryID == id
-                if current { self.queuedRemoteRecovery = nil }
-                if case .posix(.ECANCELED)? = error {
-                    if current { self.remoteRecoveryPending = true }
-                    return
-                }
-                if let error { self.handleControlSendError(error, generation: generation, connection: owner, transport: .wifi) }
-            }) {
-                queuedRemoteRecovery = packet
-                remoteRecoveryID = id
-                remoteRecoveryPending = false
-                if let lane = remoteUdpLane, lane.recoveryDue { lane.recoveryEnqueued() }
-            } else if queuedRemoteRecovery == nil {
-                remoteRecoveryPending = true
+            udpOffers.enqueueRecovery(packet) { settle in
+                controlChannelWriter.enqueue(packet, notifyDiscard: true, completion: { [weak self] error in
+                    guard let self, self.connectionGeneration == generation else { return }
+                    if case .posix(.ECANCELED)? = error { settle(true); return }
+                    settle(false)
+                    if let error { self.handleControlSendError(error, generation: generation, connection: owner, transport: .wifi) }
+                })
             }
         } else {
             sendWireMessage(type: .videoFeedback, payload: payload, sequence: feedback.0, flags: feedbackFlags,
@@ -9209,7 +9153,7 @@ public class NetworkManager: ObservableObject {
                configuration.parameterSets.count == 2,
                configuration.width.isMultiple(of: 2),
                configuration.height.isMultiple(of: 2) {
-                remoteUdpLane?.retire(.codec)
+                udpOffers.ended(.codec)
                 accepted = decoder.configureH264(
                     sps: configuration.parameterSets[0],
                     pps: configuration.parameterSets[1])
@@ -9219,7 +9163,7 @@ public class NetworkManager: ObservableObject {
                 errorCode = 1
             }
             if accepted {
-                remoteUdpAVCGeneration = generation
+                udpOffers.legacyAVCInstalled(generation: generation)
                 healthAVC = (configuration.bitrateBps, Double(configuration.fpsNumerator) / Double(configuration.fpsDenominator), 0)
                 let replaced = activeVideoCodec != configuration.codec
                 activeVideoCodec = configuration.codec
@@ -9668,9 +9612,7 @@ public class NetworkManager: ObservableObject {
             guard remoteInputConnection, remoteFeatures.receiveContext(flags: header.flags, payload: payload) else {
                 handleStreamError("Invalid remote input context."); return
             }
-            if !remoteUdpAuthorized || previousVideoEpoch != remoteFeatures.videoDesktopEpoch {
-                remoteUdpLane?.retire(.context)
-            }
+            udpOffers.contextChanged(previousEpoch: previousVideoEpoch)
             if let previousDesktopEpoch, previousDesktopEpoch != remoteFeatures.context?.desktopEpoch { healthPause = true }
             if remoteTimedVideoLatched, let previousDesktopEpoch, previousDesktopEpoch != remoteFeatures.context?.desktopEpoch {
                 recoverRemoteTimedVideoOnQueue()
@@ -9694,7 +9636,7 @@ public class NetworkManager: ObservableObject {
                 if !remoteSecureDesktop.allowsScanAndPointer { remoteFeatures.invalidateInput() }
                 else if remoteSecureDesktop.hasPresentedBarrier { remoteFeatures.keyframeArrived() }
             }
-            refreshRemoteUdpOnQueue()
+            udpOffers.visibilityChanged()
             recordPhoneDesktop(from: previous, context: receivedContext, changed: false)
             publishRemoteInputOnQueue()
         case .remoteMonitorCatalogue:
@@ -9749,10 +9691,6 @@ public class NetworkManager: ObservableObject {
     }
 
 
-    private var remoteUdpTimedNegotiated: Bool {
-        remoteFeatures.accepted & RemoteFeatureNegotiation.realtimeTimedVideo != 0
-    }
-
     private var remoteUdpNow: TimeInterval {
         #if targetEnvironment(simulator)
         if let time = remoteUdpTimeForTesting { return time }
@@ -9760,164 +9698,79 @@ public class NetworkManager: ObservableObject {
         return ProcessInfo.processInfo.systemUptime
     }
 
-    // The PC can stop control and keep sending pictures, so a paused input context does not count.
-    private var remoteVideoVisible: Bool {
-        !remoteBackgrounded && !focusParked && !standby.dropsVideo && !remoteSecureDesktop.covered
+    private var udpOfferContext: RemoteUdpOffer.Context {
+        RemoteUdpOffer.Context(generation: connectionGeneration, authenticated: wireAuthenticatedGeneration,
+            requested: remoteUdpRequested, remote: remoteInputConnection, wifi: activeTransportKind == .wifi,
+            features: remoteFeatures.accepted, videoEpoch: remoteFeatures.videoDesktopEpoch, token: remoteFeatures.context?.token,
+            restricted: remoteSecureDesktop.restrictsFeatures, timed: remoteTimedVideoLatched,
+            avc: remoteFeatures.selectedAVC, avcUDP: remoteFeatures.selectedAVCUDP, h264: activeVideoCodec == .h264,
+            started: remoteAVC.hasStartedTLSVideo, verified: remoteAVC.verifiedTLSRestart,
+            committed: committedTransportGeneration, legacy: committedRealtimeMode == RealtimeTransportMode.legacyTLS,
+            background: remoteBackgrounded, parked: focusParked, standby: standby.dropsVideo,
+            covered: remoteSecureDesktop.covered, blocked: captureAvailability.inputBlocked, idle: standby.phase == .idle,
+            target: targetOnQueue != nil, pad: capabilities.family == .pad)
     }
 
-    // A resumed capture needs its first picture to clear the input block.
-    private var remoteVideoDue: Bool { remoteVideoVisible && !captureAvailability.inputBlocked }
-
-    private var avcLaneReady: Bool {
-        remoteFeatures.selectedAVCUDP && activeVideoCodec == .h264 && remoteAVC.hasStartedTLSVideo
-    }
-
-    private var remoteUdpAuthorized: Bool {
-        remoteUdpRequested && remoteInputConnection && activeTransportKind == .wifi &&
-            remoteFeatures.accepted & RemoteFeatureNegotiation.realtimeVideo != 0 &&
-            remoteFeatures.videoDesktopEpoch != nil &&
-            !remoteSecureDesktop.restrictsFeatures && (!remoteTimedVideoLatched || remoteUdpTimedNegotiated) &&
-            remoteUdpAVCGeneration != connectionGeneration &&
-            (!remoteFeatures.selectedAVC || (avcLaneReady && remoteAVC.verifiedTLSRestart)) &&
-            committedTransportGeneration == connectionGeneration && committedRealtimeMode == RealtimeTransportMode.legacyTLS &&
-            remoteVideoDue && standby.phase == .idle
-    }
-
-    private var deferredAVCRetryAllowed: Bool {
-        avcLaneReady && remoteUdpAuthorized && wireAuthenticatedGeneration == connectionGeneration &&
-            targetOnQueue == nil && remoteFeatures.context != nil &&
-            (capabilities.family != .pad || remoteUDPPreferred(hostID: remoteAudioHostID))
-    }
-
-    private func acceptDeferredAVCRetryOnQueue() {
-        guard let deferred = deferredAVCOffer, deferred.scheduled, !deferred.queued, deferredAVCRetryAllowed,
-              let reply = RemoteUdpProtocol.Control(.retryAccepted) else { return }
-        // Enqueue can synchronously enter the writer. Only writer admission consumes the grant.
-        deferredAVCOffer?.queued = true
-        if !postRemoteUdpOnQueue(reply.encode(header: deferred.header), generation: connectionGeneration,
-                                 deferredHeader: deferred.header) {
-            deferredAVCOffer?.queued = false
-        }
-    }
+    private var remoteVideoDue: Bool { udpOffers.videoDue }
+    private var avcLaneReady: Bool { udpOffers.avcLaneReady }
+    private var remoteUdpAuthorized: Bool { udpOffers.authorized }
 
     private func receiveRemoteUdpControlOnQueue(_ payload: Data, flags: UInt16, generation: UInt64) {
-        guard flags == 0, generation == connectionGeneration, wireAuthenticatedGeneration == generation,
-              remoteUdpRequested, remoteInputConnection, activeTransportKind == .wifi,
-              remoteFeatures.accepted & RemoteFeatureNegotiation.realtimeVideo != 0 else {
-            if payload.count == 128 {
-                if flags != 0 { recordPhoneOffer("flags", generation: generation) }
-                else if generation != connectionGeneration || wireAuthenticatedGeneration != generation {
-                    recordPhoneOffer("generation", generation: generation)
-                } else { recordPhoneOffer("negotiation", generation: generation) }
-            }
-            return
+        udpOffers.received(payload, flags: flags, generation: generation)
+    }
+
+    private func writeRemoteUdp(_ payload: Data, completion: @escaping (Bool) -> Void) -> Bool {
+        let message = wirePacket(type: .remoteUdpLane, payload: payload, sequence: 0, flags: 0)
+        return controlChannelWriter.enqueue(message, notifyDiscard: true, completion: { error in completion(error != nil) })
+    }
+
+    private func applyRemoteUdp(_ action: RemoteUdpOffer.Output) {
+        switch action {
+        case let .decision(reason, generation): recordPhoneOffer(reason, generation: generation)
+        case let .monitor(cadence, generation): monitorRemoteUdpOnQueue(cadence, generation: generation)
+        case .publish: publishRemoteVideoPreference()
+        case let .recover(udp): sendVideoFeedback(udpRecovery: udp)
+        case .recoveryWritten: transportTelemetry.recordPhoneRecoveryRequest()
+        case let .discard(packet): controlChannelWriter.discardPending { $0 == packet }
         }
-        // The host schedules a retry once. Parked AVC keeps it, but parking clears
-        // verifiedTLSRestart, so the grant waits for the first restart after resume.
-        guard payload.count == 128 else {
-            if let deferred = deferredAVCOffer,
-               RemoteUdpProtocol.Control(payload, header: deferred.header)?.opcode == .retryScheduled {
-                deferredAVCOffer?.scheduled = true
-                acceptDeferredAVCRetryOnQueue()
-                return
-            }
-            if let lane = remoteUdpLane {
-                let pending = lane.retryPending
-                // The host schedules once, also while the app is inactive or input is paused.
-                // The lane accepts that schedule only after its own authorization returns.
-                lane.control(payload, mayRetry: deferredAVCOffer == nil && remoteUdpAttempts.mayRetry(after: lane))
-                if pending != lane.retryPending { publishRemoteVideoPreference() }
-                monitorRemoteUdpOnQueue(lane, generation: generation)
-            }
-            return
-        }
-        guard var offer = RemoteUdpProtocol.Offer(payload) else {
-            recordPhoneOffer("invalid", generation: generation); return
-        }
-        defer { offer.eraseSecrets() }
-        let current = offer.contextToken != 0 && offer.contextToken == remoteFeatures.context?.token
-        // A crossed offer must not replace the retiring lane or consume a retry.
-        if remoteFeatures.selectedAVC && !remoteAVC.verifiedTLSRestart {
-            // The public header identifies a retry. The fresh offer must pass its own token check.
-            let header = offer.header
-            if remoteUdpAttempts.canDefer(offer, previous: remoteUdpLane), deferredAVCOffer?.header != header {
-                deferredAVCOffer = (header, false, false)
-            }
-            recordPhoneOffer("context", generation: generation)
-            return
-        }
+    }
+
+    private func remoteUdpRoute(port: UInt16) -> RemoteUdpOffer.Route {
         let path = connection?.currentPath
         var remote = path?.remoteEndpoint
         #if targetEnvironment(simulator)
         if let override = remoteUdpPeerForTesting { remote = override }
         #endif
         var peer: NWEndpoint?
-        if case let .hostPort(host, _)? = remote, let port = NWEndpoint.Port(rawValue: offer.hostPort) {
+        if case let .hostPort(host, _)? = remote, let port = NWEndpoint.Port(rawValue: port) {
             switch host {
             case .ipv4, .ipv6: peer = .hostPort(host: host, port: port)
             default: break
             }
         }
-        let enabled = capabilities.family != .pad || remoteUDPPreferred(hostID: remoteAudioHostID)
-        let ready = current && remoteUdpAuthorized && peer != nil
-        if !ready {
-            let reason: StaticString
-            if remoteBackgrounded { reason = "foreground" }
-            else if remoteFeatures.videoDesktopEpoch == nil { reason = "context" }
-            else if remoteSecureDesktop.restrictsFeatures { reason = "desktop" }
-            else if (remoteTimedVideoLatched && !remoteUdpTimedNegotiated) || remoteUdpAVCGeneration == connectionGeneration {
-                reason = "negotiation"
-            } else if committedTransportGeneration != connectionGeneration { reason = "generation" }
-            else if committedRealtimeMode != RealtimeTransportMode.legacyTLS { reason = "transport" }
-            else if !remoteUdpAuthorized { reason = "standby" }
-            else { reason = current ? "route" : "context" }
-            recordPhoneOffer(reason, generation: generation)
-            guard capabilities.family == .pad else { return }
+        return RemoteUdpOffer.Route(available: peer != nil) { [weak self] offer, attempt, options in
+            self?.installRemoteUdp(offer, attempt: attempt, options: options, peer: peer, interface: path?.availableInterfaces.first)
         }
-        // The authenticated connection scopes the attempt history. Both GUIDs may
-        // change on every offer. A crossed Off changes activation, never identity.
-        guard remoteUdpAttempts.admit(payload, offer: offer, previous: remoteUdpLane) else {
-            recordPhoneOffer("budget", generation: generation); return
-        }
-        deferredAVCOffer = nil
+    }
+
+    private func installRemoteUdp(_ offer: RemoteUdpProtocol.Offer, attempt: RemoteUdpAttempt,
+                                  options: RemoteUdpOffer.Options, peer: NWEndpoint?, interface: NWInterface?) {
+        let generation = options.generation
         var socket: RemoteUdpTransport?
-        if ready && enabled {
-            recordPhoneOffer("admitted", generation: generation)
+        if options.start {
             #if targetEnvironment(simulator)
             socket = remoteUdpSocketForTesting
             #endif
             if socket == nil { socket = RemoteUdpSocket(callbacks: networkQueue) }
         }
-        let videoEpoch = remoteFeatures.videoDesktopEpoch
-        let acceptedFeatures = remoteFeatures.accepted
-        let authorized = { [weak self] in
-            guard let self else { return false }
-            return self.connectionGeneration == generation && self.wireAuthenticatedGeneration == generation &&
-                self.remoteFeatures.accepted == acceptedFeatures && self.remoteFeatures.videoDesktopEpoch == videoEpoch &&
-                self.remoteUdpAuthorized
-        }
-        let retryAuthorized: (() -> Bool)?
-        if capabilities.family == .pad {
-            retryAuthorized = { [weak self] in
-                guard let self else { return false }
-                return self.connectionGeneration == generation && self.wireAuthenticatedGeneration == generation &&
-                    self.remoteFeatures.context != nil && self.remoteUdpAuthorized
-            }
-        } else {
-            retryAuthorized = nil
-        }
-        let lane = RemoteUdpLane(offer: offer, peer: socket == nil ? nil : peer, transport: socket,
-            requiresCaptureTime: remoteUdpTimedNegotiated, avc: avcLaneReady ? remoteAVC.configuration : nil, clock: { [weak self] in
-                self?.remoteUdpNow ?? ProcessInfo.processInfo.systemUptime
-            }, authorized: authorized, retryAuthorized: retryAuthorized, post: { [weak self] bytes in
-                guard let self, self.connectionGeneration == generation else { return false }
-                return self.postRemoteUdpOnQueue(bytes, generation: generation)
-            }, deliver: { [weak self] unit in
+        let lane = RemoteUdpLane(offer: offer, attempt: attempt, peer: socket == nil ? nil : peer, transport: socket,
+            requiresCaptureTime: options.timed, avc: options.avc ? remoteAVC.configuration : nil,
+            deliver: { [weak self] unit in
                 guard let self, self.connectionGeneration == generation,
                       self.wireAuthenticatedGeneration == generation, self.committedTransportGeneration == generation,
                       self.remoteUdpLane?.state == .active else { return }
-                guard authorized() else {
-                    self.remoteUdpLane?.retire(.context)
+                guard attempt.authorized() else {
+                    self.udpOffers.ended(.context)
                     return
                 }
                 self.receiveRemoteUdpVideoOnQueue(unit, generation: generation)
@@ -9937,68 +9790,27 @@ public class NetworkManager: ObservableObject {
             })
         retireHealthLane()
         remoteUdpLane = lane
-        remoteUdpInterface = path?.availableInterfaces.first
+        remoteUdpInterface = interface
         remoteUdpTimer?.cancel()
         remoteUdpTimer = nil
-        // An offer can cross Off. Keep its identity and budget, never start its socket.
-        if !enabled {
-            lane.setPreferred(false)
-        } else if !ready {
-            lane.retire(.context)
-        } else {
-            lane.start()
-        }
-        monitorRemoteUdpOnQueue(lane, generation: generation)
+        if options.start { lane.start() }
     }
 
-    private func tickRemoteUdpOnQueue(_ lane: RemoteUdpLane) {
-        let pending = lane.retryPending
-        lane.tick()
-        if pending != lane.retryPending { publishRemoteVideoPreference() }
-        requestRemoteUdpRecoveryIfDue(lane)
-    }
-
-    private func requestRemoteUdpRecoveryIfDue(_ lane: RemoteUdpLane) {
-        guard lane.recoveryDue, queuedRemoteRecovery == nil, controlChannelWriter.canEnqueueReliable,
-              remoteVideoDue else { return }
-        if !phoneRecoveryDue(at: remoteUdpNow) { return }
-        sendVideoFeedback(udpRecovery: true)
-    }
-
-    private func refreshRemoteUdpOnQueue() {
-        if !remoteVideoDue, let queuedRemoteRecovery {
-            controlChannelWriter.discardPending { $0 == queuedRemoteRecovery }
-            if self.queuedRemoteRecovery == nil { remoteRecoveryPending = true }
-        }
-        if remoteVideoDue, remoteRecoveryPending, !remoteFeatures.selectedAVC || remoteAVC.verifiedTLSRestart {
-            sendVideoFeedback()
-        }
-        acceptDeferredAVCRetryOnQueue()
-        guard let lane = remoteUdpLane else { return }
-        if !remoteVideoDue { lane.retire(.context) }
-        monitorRemoteUdpOnQueue(lane, generation: connectionGeneration)
-    }
-
-    private func monitorRemoteUdpOnQueue(_ lane: RemoteUdpLane, generation: UInt64) {
-        let fast = remoteVideoDue && lane.needsTimer && !lane.waitingOnlyForPreference
-        let needed = fast || lane.needsControlTimer
-        if remoteUdpTimer != nil, needed, fast == remoteUdpFastTimer { return }
+    private func monitorRemoteUdpOnQueue(_ cadence: RemoteUdpOffer.Cadence, generation: UInt64) {
         remoteUdpTimer?.cancel()
         remoteUdpTimer = nil
-        guard needed else { return }
-        remoteUdpFastTimer = fast
+        guard cadence != .stopped, let lane = remoteUdpLane else { return }
         let timer = DispatchSource.makeTimerSource(queue: networkQueue)
         remoteUdpTimer = timer
         var nextDiagnostic = ProcessInfo.processInfo.systemUptime + 10
-        var first = fast ? DispatchTime.now() : DispatchTime.now() + 1
+        var first = DispatchTime.now() + .milliseconds(cadence.firstDelayMs)
         #if targetEnvironment(simulator)
         if manualUdpTicksForTesting { first = .distantFuture }
         #endif
-        timer.schedule(deadline: first, repeating: fast ? .milliseconds(10) : .seconds(1))
+        timer.schedule(deadline: first, repeating: .milliseconds(cadence.intervalMs))
         timer.setEventHandler { [weak self, weak lane] in
             guard let self, let lane, self.connectionGeneration == generation, self.remoteUdpLane === lane else { return }
-            self.tickRemoteUdpOnQueue(lane)
-            self.monitorRemoteUdpOnQueue(lane, generation: generation)
+            self.udpOffers.timePassed(generation: generation)
             if lane.state == .active {
                 let now = ProcessInfo.processInfo.systemUptime
                 if now >= nextDiagnostic {
@@ -10008,37 +9820,6 @@ public class NetworkManager: ObservableObject {
             }
         }
         timer.resume()
-    }
-
-    private func postRemoteUdpOnQueue(_ payload: Data, generation: UInt64, deferredHeader: Data? = nil) -> Bool {
-        let lane = deferredHeader == nil ? remoteUdpLane : nil
-        guard remoteUdpWrites < 8, wireAuthenticatedGeneration == generation,
-              lane != nil || deferredHeader != nil else { return false }
-        let feedback = payload[1] == RemoteUdpProtocol.Opcode.window.rawValue || payload[1] == RemoteUdpProtocol.Opcode.ready.rawValue
-        guard !feedback || !remoteUdpFeedbackPending else { return false }
-        let message = wirePacket(type: .remoteUdpLane, payload: payload, sequence: 0, flags: 0)
-        let accepted = controlChannelWriter.enqueue(message, notifyDiscard: true) { [weak self, weak lane] error in
-            guard let self, self.connectionGeneration == generation else { return }
-            self.remoteUdpWrites -= 1
-            if feedback { self.remoteUdpFeedbackPending = false }
-            if let deferredHeader, self.deferredAVCOffer?.header == deferredHeader {
-                self.deferredAVCOffer?.queued = false
-            }
-            if let lane, self.remoteUdpLane === lane {
-                let failed = lane.preferenceFailed
-                lane.writeCompleted(payload, failed: error != nil)
-                if failed != lane.preferenceFailed { self.publishRemoteVideoPreference() }
-                if payload[1] == RemoteUdpProtocol.Opcode.preference.rawValue, error == nil {
-                    self.tickRemoteUdpOnQueue(lane)
-                }
-                self.monitorRemoteUdpOnQueue(lane, generation: generation)
-            }
-        }
-        if accepted {
-            remoteUdpWrites += 1
-            if feedback { remoteUdpFeedbackPending = true }
-        }
-        return accepted
     }
 
     private func resetRemoteUdpDecoderOnQueue(reason: RemoteUdpLane.Reason) {
@@ -10099,24 +9880,13 @@ public class NetworkManager: ObservableObject {
     private func receiveWireVideoOnQueue(_ message: WireMessage, generation: UInt64, timedCaptureUs: UInt64? = nil) {
         guard committedTransportGeneration == generation else { recordPhoneVideo("generation", generation: generation); return }
         if remoteInputConnection {
-            if let lane = remoteUdpLane {
-                if !remoteVideoVisible && lane.state == .waitingForIDR && !remoteSecureDesktop.expectsIDR {
-                    recordPhoneVideo(remoteSecureDesktop.covered ? "covered" : "standby", generation: generation)
-                    return
-                }
-                let recovering = lane.state == .waitingForIDR
-                guard lane.admitTCP(message.payload, flags: message.header.flags, codec: activeVideoCodec) else {
-                    recordPhoneVideo("transport", generation: generation); return
-                }
-                if recovering { publishRemoteVideoPreference() }
-                // A TLS restart can also unblock a retry scheduled for an aborted AVC probe.
-                if lane.state == .tcpLocked || (lane.state == .aborted && remoteFeatures.selectedAVC &&
-                    message.header.flags & WireProtocol.videoFlagIDR != 0) {
-                    monitorRemoteUdpOnQueue(lane, generation: generation)
-                }
+            if let reason = udpOffers.videoReceived(restart: message.header.flags & WireProtocol.videoFlagIDR != 0,
+                expectsIDR: remoteSecureDesktop.expectsIDR, generation: generation, admit: {
+                    remoteUdpLane?.admitTCP(message.payload, flags: message.header.flags, codec: activeVideoCodec) == true
+                }) {
+                recordPhoneVideo(reason, generation: generation)
+                return
             }
-            // A schedule can precede the TLS restart or encounter a full control writer.
-            acceptDeferredAVCRetryOnQueue()
             remoteUdpLastSequence = message.header.sequence
         }
         receiveSessionVideoOnQueue(message, generation: generation, timedCaptureUs: timedCaptureUs)
@@ -10165,11 +9935,7 @@ public class NetworkManager: ObservableObject {
             publishStandbyOnQueue()
         }
         if isIDR, remoteInputConnection {
-            remoteRecoveryPending = false
-            if let queuedRemoteRecovery {
-                controlChannelWriter.discardPending { $0 == queuedRemoteRecovery }
-                self.queuedRemoteRecovery = nil
-            }
+            udpOffers.keyframeArrived()
             if classicRemote { phoneIDRArrivedOnQueue() }
         }
         if isIDR, focusMediaBinding != nil, !focusSawIDR {
@@ -11628,7 +11394,7 @@ public class NetworkManager: ObservableObject {
     }
 
     var writerIdleForTesting: Bool { networkQueue.sync { controlChannelWriter.isIdle } }
-    var fastUdpTimerForTesting: Bool { networkQueue.sync { remoteUdpTimer != nil && remoteUdpFastTimer } }
+    var fastUdpTimerForTesting: Bool { networkQueue.sync { remoteUdpTimer != nil && udpOffers.cadence == .fast } }
 
     func fillRecoveryWriterForTesting(count: Int) -> Bool {
         networkQueue.sync {
@@ -11643,10 +11409,7 @@ public class NetworkManager: ObservableObject {
     func tickRemoteUDPForTesting(at time: TimeInterval) {
         networkQueue.sync {
             remoteUdpTimeForTesting = time
-            if let lane = remoteUdpLane {
-                tickRemoteUdpOnQueue(lane)
-                monitorRemoteUdpOnQueue(lane, generation: connectionGeneration)
-            }
+            udpOffers.timePassed(generation: connectionGeneration)
         }
     }
 
@@ -13618,7 +13381,7 @@ public class NetworkManager: ObservableObject {
         decoder.beginSession(generation: owner.decoder)
     }
     private func receiveCaptureAvailabilityOnQueue(_ payload: Data, flags: UInt16, generation: UInt64) {
-        defer { refreshRemoteUdpOnQueue() }
+        defer { udpOffers.visibilityChanged() }
         let wasWireSuspended = captureAvailability.wireSuspended
         switch captureAvailability.receive(payload, flags: flags, generation: generation) {
         case .ignored(let reason):
@@ -13685,7 +13448,7 @@ public class NetworkManager: ObservableObject {
               self.decoder.currentSessionGeneration == decoder,
               captureAvailability.observeFrame(sequence: sequence, decoder: decoder, decoded: decoded,
                 presented: presented, generation: connectionGeneration) else { return }
-        refreshRemoteUdpOnQueue()
+        udpOffers.visibilityChanged()
         mirrorControl.setCaptureSuspended(false)
         captureReadinessClock.setSuspended(false, at: connectionControlNow())
         wifiMediaReceiver.setCaptureSuspended(false)
