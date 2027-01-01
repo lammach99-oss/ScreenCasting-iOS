@@ -104,7 +104,8 @@ public struct MetalView: UIViewRepresentable {
         let metalView = MTKView()
         metalView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
 
-        if let renderer = Renderer(metalView: metalView) {
+        let mode = PresentationCadenceMode.resolve(castingGame: false, remoteFPS: networkManager.remotePresentationFPS)
+        if let renderer = Renderer(metalView: metalView, presentationMode: mode) {
             context.coordinator.renderer = renderer
             renderer.diagnosticSink = { [weak networkManager] line in
                 networkManager?.recordDiagnosticLine(line)
@@ -175,6 +176,7 @@ public struct MetalView: UIViewRepresentable {
     }
 
     public func updateUIView(_ uiView: MTKView, context: Context) {
+        context.coordinator.renderer?.setPresentationMode(.resolve(castingGame: false, remoteFPS: networkManager.remotePresentationFPS))
         context.coordinator.onFrameRendered = onFrameRendered
         context.coordinator.onContentViewportChanged = onContentViewportChanged
         context.coordinator.onGeometrySnapshotChanged = onGeometrySnapshotChanged
@@ -1096,8 +1098,8 @@ public struct ConnectedPresentationSurface: UIViewRepresentable {
         coordinator: Coordinator,
         createRenderer: Bool
     ) {
-        let presentationMode: PresentationCadenceMode =
-            gameModeEnabled ? .game : .office
+        let presentationMode = PresentationCadenceMode.resolve(
+            castingGame: gameModeEnabled, remoteFPS: networkManager.remotePresentationFPS)
         let focus = networkManager.focusBinding
         let focusTicket = networkManager.focusInputTicket
         let inputAllowed = networkManager.acceptsFocusInput(focusTicket)

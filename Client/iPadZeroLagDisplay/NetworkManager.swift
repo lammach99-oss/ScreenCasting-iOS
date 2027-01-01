@@ -773,10 +773,36 @@ public class NetworkManager: ObservableObject {
     // phoneCodec and phone recovery are shared by both classic Remote clients.
     private var classicRemote: Bool { remoteInputConnection && targetOnQueue == nil }
     private var offerRemoteAVC = false
+    private var waitingForPairingProbe = false
+    private var waitingForDisplay: Bool { waitingForPairingProbe || remoteFeatures.waitingForDisplay }
+    @Published private(set) var remoteDisplayPanel: RemoteDisplayPanel?
+    private var remotePanelOnQueue: RemoteDisplayPanel?
+    private var panelObservers = [NSObjectProtocol]()
+
+    @MainActor private func observeRemoteDisplayPanel() {
+        refreshRemoteDisplayPanel()
+        panelObservers = [UIScreen.modeDidChangeNotification, UIScene.didActivateNotification].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refreshRemoteDisplayPanel() }
+            }
+        }
+    }
+
+    @MainActor private func refreshRemoteDisplayPanel() {
+        // A scene can be on an external display or have no key window.
+        let screen = UIScreen.main
+        let pixels = screen.nativeBounds
+        guard let panel = RemoteDisplayPanel(width: Int(pixels.width), height: Int(pixels.height),
+                                             maximumFPS: screen.maximumFramesPerSecond) else { return }
+        remoteDisplayPanel = panel
+        networkQueue.async { [weak self] in self?.remotePanelOnQueue = panel }
+    }
+
     private var remoteAVCUnsupported = false
     private var remoteAVC = RemoteAVCStream()
+    @Published private(set) var remotePresentationFPS: UInt16?
     @Published private(set) var remoteVideo: (settings: RemoteVideoSettings, generation: UInt64, status: String,
-                                              selectedAVC: Bool, liveUDP: Bool, transportHint: String)?
+                                              selectedAVC: Bool, offeredAVC: Bool, liveUDP: Bool, transportHint: String)?
     private var remoteUdpRequested = false
     private var remoteUdpLane: RemoteUdpLane?
     // A socket or writer callback can still hold the offers while this object goes away.
@@ -1455,6 +1481,9 @@ public class NetworkManager: ObservableObject {
     private var legacyUsbPlaybackEnabledGeneration: UInt64?
     private var activeDisplayCapabilities: DisplayCapabilities?
     private var desiredPipelineMode: PipelineMode = .office
+    private var castingRate = CastingRateDecision(choice: .load())
+    /// The rate the picture is presented at in Second display.
+    @Published private(set) var castingPipelineMode: PipelineMode = .office
     private var committedPipelineMode = CommittedPipelineModeState()
     private var activeDisplayPreference = DisplayPreference.defaultValue
     private var displayRequestGate = DisplayRequestGate()
@@ -1651,12 +1680,20 @@ public class NetworkManager: ObservableObject {
             self.remoteSecureControlIntent = false
             self.networkQueue.async { [weak self] in self?.disableSecureControlOnQueue() }
         }
+        if capabilities.family == .pad {
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { observeRemoteDisplayPanel() }
+            } else {
+                DispatchQueue.main.async { [weak self] in self?.observeRemoteDisplayPanel() }
+            }
+        }
         refreshReceivedFiles()
     }
 
     // MARK: - Public API
 
     deinit {
+        for observer in panelObservers { NotificationCenter.default.removeObserver(observer) }
         if let securePreferenceObserver { NotificationCenter.default.removeObserver(securePreferenceObserver) }
         secureControlWait?.cancel()
         pendingTrustedHostForget?.timeout.cancel()
@@ -1670,17 +1707,40 @@ public class NetworkManager: ObservableObject {
 
     public func setDesiredPipelineMode(_ mode: PipelineMode) {
         guard capabilities.allowsCasting else { return }
+        networkQueue.async { [weak self] in self?.requestPipelineModeOnQueue(mode) }
+    }
+
+    private func requestPipelineModeOnQueue(_ mode: PipelineMode) {
+        desiredPipelineMode = mode
+        committedPipelineMode.request(mode)
+        if !remoteInputConnection, qualitySession?.current != nil {
+            qualityPolicyDirty=true; sendAdaptivePolicyOnQueue(auto:qualityAutoOptIn); return
+        }
+        guard wireAuthenticatedGeneration == connectionGeneration else { return }
+        sendDesiredPipelineMode(reason: "user_preference")
+    }
+
+    func setCastingFrameRate(_ choice: CastingFrameRate) {
+        guard capabilities.allowsCasting else { return }
         networkQueue.async { [weak self] in
             guard let self else { return }
-            self.desiredPipelineMode = mode
-            self.committedPipelineMode.request(mode)
-            if !self.remoteInputConnection, self.qualitySession?.current != nil {
-                self.qualityPolicyDirty=true; self.sendAdaptivePolicyOnQueue(auto:self.qualityAutoOptIn); return
-            }
-            guard self.wireAuthenticatedGeneration ==
-                    self.connectionGeneration else { return }
-            self.sendDesiredPipelineMode(reason: "user_preference")
+            self.castingRate.choose(choice)
+            let mode = self.castingRate.mode
+            guard mode != self.desiredPipelineMode else { return }
+            self.requestPipelineModeOnQueue(mode)
+            DispatchQueue.main.async { self.castingPipelineMode = mode }
         }
+    }
+
+    /// Runs before anything of a new connection is sent. A handoff keeps the rate of its session.
+    private func beginCastingRateOnQueue(casting: Bool, local: Bool) {
+        guard capabilities.allowsCasting, !connectionHandoffInProgress, connectionSwitch.pending == nil else { return }
+        castingRate.dial(casting: casting, local: local,
+                         supports120: remotePanelOnQueue?.refreshRates.contains(.hz120) == true)
+        let mode = castingRate.mode
+        desiredPipelineMode = mode
+        committedPipelineMode.request(mode)
+        DispatchQueue.main.async { self.castingPipelineMode = mode }
     }
 
     /// Connect to the Windows host over TLS using an NWEndpoint directly (e.g. from Bonjour discovery).
@@ -1896,6 +1956,8 @@ public class NetworkManager: ObservableObject {
         settingsSyncPolicy.reset()
         let isRemoteControl = RemoteSessionPolicy.isRemoteControl(endpoint: endpoint)
         remoteInputConnection = isRemoteControl
+        beginCastingRateOnQueue(casting: !isRemoteControl && !target,
+                                local: !WifiReconnectTargetPolicy.isTailnet(endpoint))
         journal(.dial(endpoint, kind: journalKind))
         resetRemoteInputOnQueue()
         if target {
@@ -2786,6 +2848,7 @@ public class NetworkManager: ObservableObject {
             wifiAuthentication.stage == .paired && trustedCredential != nil &&
             trustedCredential?.fingerprint == verifiedHostFingerprint
         if (remoteClipboardPreference || repairingKnownPC) && pairingPending && !offerRemoteAVC {
+            waitingForPairingProbe = capabilities.family == .pad && classicRemote
             // The host sends AuthResult before PairingSuccess or TrustedAuthResult.
             // Keep enhanced input available if an older host omits that second message.
             networkQueue.asyncAfter(deadline: .now() + 2) { [weak self] in
@@ -2798,10 +2861,19 @@ public class NetworkManager: ObservableObject {
 
     private func beginRemoteFeaturesOnQueue(generation: UInt64) {
         guard generation == connectionGeneration, wireAuthenticatedGeneration == generation,
-              remoteInputConnection, remoteFeatures.begin(now: connectionControlNow(), offerAVC: offerRemoteAVC) else { return }
+              remoteInputConnection, remoteFeatures.begin(now: connectionControlNow(), offerAVC: offerRemoteAVC,
+                  panel: capabilities.family == .pad && classicRemote ? remotePanelOnQueue : nil) else { return }
+        let deferred = waitingForPairingProbe
+        waitingForPairingProbe = false
         if remoteFeatures.blocksLegacyControls { handleRemoteSettings(.available(.unavailable)) }
         _ = sendClientPing(force: true, purpose: .telemetry, remoteFeaturesProbe: true)
         scheduleRemoteFeaturesTimeout(generation: generation)
+        if deferred && !waitingForDisplay { resumeDisplaySettings(generation) }
+    }
+
+    private func resumeDisplaySettings(_ generation: UInt64) {
+        requestCurrentSettingsIfNeeded(generation: generation)
+        beginAdaptiveProbeOnQueue()
     }
 
     private func scheduleRemoteFeaturesTimeout(generation: UInt64) {
@@ -2819,6 +2891,7 @@ public class NetworkManager: ObservableObject {
     private func expireRemoteFeaturesOnQueue(generation: UInt64, now: TimeInterval) {
         guard connectionGeneration == generation, wireAuthenticatedGeneration == generation,
               remoteInputConnection, !remoteFeatures.negotiationSettled || remoteFeatures.controlResumeAt != nil else { return }
+        let deferred = waitingForDisplay
         let pending = remoteFeatures.offeringAVC || remoteFeatures.controlResumeAt != nil
         if remoteFeatures.expire(now: now) {
             _ = sendClientPing(force: true, purpose: .telemetry, remoteFeaturesProbe: true)
@@ -2829,7 +2902,8 @@ public class NetworkManager: ObservableObject {
             resumeLegacyVideoOnQueue()
         } else if remoteFeatures.negotiationSettled {
             publishRemoteVideoPreference()
-            if remoteSecureDesktopEnabled { beginAdaptiveProbeOnQueue() }
+            if deferred { resumeDisplaySettings(generation) }
+            else if remoteSecureDesktopEnabled { beginAdaptiveProbeOnQueue() }
         }
         scheduleRemoteFeaturesTimeout(generation: generation)
     }
@@ -2968,6 +3042,7 @@ public class NetworkManager: ObservableObject {
         retireRemoteFileIOOnQueue()
         remoteFilePacing = RemoteFileMediaPacing()
         offerRemoteAVC = false
+        waitingForPairingProbe = false
         remoteAVC = RemoteAVCStream()
         healthAVC = nil
         activeVideoCodec = .hevc
@@ -2977,6 +3052,7 @@ public class NetworkManager: ObservableObject {
             self?.phoneFixedRemoteBitrate = false
             self?.remoteBitrateUnconfirmed = false
             self?.remoteVideo = nil
+            self?.remotePresentationFPS = nil
             self?.commandFailure = nil
             self?.remoteFeatureOptions = nil
         }
@@ -3412,6 +3488,7 @@ public class NetworkManager: ObservableObject {
         let settings = ClientStreamSettingsStore.remoteVideoSettings(hostID: id, defaults: streamSettingsDefaults)
         let status: String
         let selectedAVC = remoteFeatures.selectedAVC || activeVideoCodec == .h264
+        let offeredAVC = remoteFeatures.offeringAVC || remoteFeatures.offeredAVC
         let liveUDP = udpOffers.live
         var hint = liveUDP ? "Changes transport without reconnecting." : "Applies at the next connection."
         let codec = selectedAVC ? "H.264" : "HEVC"
@@ -3459,7 +3536,7 @@ public class NetworkManager: ObservableObject {
         DispatchQueue.main.async { [weak self, hint] in
             guard let self, self.connectionGenerationClock.current == generation else { return }
             let previous = self.remoteVideo
-            self.remoteVideo = (settings, generation, status, selectedAVC, liveUDP, hint)
+            self.remoteVideo = (settings, generation, status, selectedAVC, offeredAVC, liveUDP, hint)
             if let previous, previous.generation == generation, previous.status != status,
                UIAccessibility.isVoiceOverRunning {
                 UIAccessibility.post(notification: .announcement, argument: status)
@@ -3486,7 +3563,9 @@ public class NetworkManager: ObservableObject {
 
     // Resolve the pairing again on every edit. A stale row must not recreate a forgotten pin.
     func savedRemoteVideo(for endpoint: NWEndpoint, setting preference: RemoteVideoPreference? = nil,
-                          udp: Bool? = nil, completion: @escaping (RemoteVideoSettings?) -> Void) {
+                          udp: Bool? = nil, size: RemoteDisplaySettings.Size? = nil,
+                          refreshRate: RemoteDisplaySettings.RefreshRate? = nil,
+                          completion: @escaping (RemoteVideoSettings?) -> Void) {
         networkQueue.async { [weak self] in
             guard let self, self.capabilities.family == .pad,
                   self.transportState == .idle || self.isDisconnectedOnQueue,
@@ -3497,6 +3576,7 @@ public class NetworkManager: ObservableObject {
                 DispatchQueue.main.async { completion(nil) }
                 return
             }
+            RemoteDisplaySettings.save(size: size, refreshRate: refreshRate, hostID: id, defaults: self.streamSettingsDefaults)
             if let preference {
                 ClientStreamSettingsStore.saveRemoteVideo(preference, hostID: id, defaults: self.streamSettingsDefaults)
             }
@@ -3628,11 +3708,24 @@ public class NetworkManager: ObservableObject {
 
     func setRemoteVideoPreference(_ preference: RemoteVideoPreference, generation: UInt64? = nil,
                                   confirm: ConfirmReconnect? = nil) {
-        let generation = generation ?? connectionGenerationClock.current
+        changeRemoteVideo(generation: generation ?? connectionGenerationClock.current, codec: preference, confirm: confirm)
+    }
+
+    func setRemoteDisplaySize(_ size: RemoteDisplaySettings.Size, generation: UInt64, confirm: ConfirmReconnect? = nil) {
+        changeRemoteVideo(generation: generation, size: size, confirm: confirm)
+    }
+
+    func setRemoteRefreshRate(_ rate: RemoteDisplaySettings.RefreshRate, generation: UInt64, confirm: ConfirmReconnect? = nil) {
+        changeRemoteVideo(generation: generation, refreshRate: rate, confirm: confirm)
+    }
+
+    private func changeRemoteVideo(generation: UInt64, codec: RemoteVideoPreference? = nil,
+                                   size: RemoteDisplaySettings.Size? = nil, refreshRate: RemoteDisplaySettings.RefreshRate? = nil,
+                                   confirm: ConfirmReconnect?) {
         networkQueue.async { [weak self] in
             guard let self, self.connectionGeneration == generation else { return }
             self.invalidateReconnectQuestion()
-            self.reconnectVerifiedPC(generation: generation, codec: preference, confirm: confirm)
+            self.reconnectVerifiedPC(generation: generation, codec: codec, size: size, refreshRate: refreshRate, confirm: confirm)
         }
     }
 
@@ -3645,15 +3738,20 @@ public class NetworkManager: ObservableObject {
     }
 
     private func reconnectVerifiedPC(generation: UInt64, codec: RemoteVideoPreference? = nil,
+                                     size: RemoteDisplaySettings.Size? = nil, refreshRate: RemoteDisplaySettings.RefreshRate? = nil,
                                      feature: UInt64 = 0, enableAudio: Bool = false, confirmed: Set<UUID> = [],
                                      confirm: ConfirmReconnect? = nil) {
         guard connectionGeneration == generation,
               targetOnQueue == nil, activeTransportKind == .wifi, let id = remoteAudioHostID,
               let endpoint = connectionSelectedEndpoint, let fingerprint = verifiedHostFingerprint,
               trustedCredential?.fingerprint == fingerprint else { return }
-        if let codec {
-            guard capabilities.family == .pad,
-                  ClientStreamSettingsStore.remoteVideo(hostID: id, defaults: streamSettingsDefaults) != codec else { return }
+        let videoChange = codec != nil || size != nil || refreshRate != nil
+        if videoChange {
+            guard capabilities.family == .pad else { return }
+            let current = ClientStreamSettingsStore.remoteVideoSettings(hostID: id, defaults: streamSettingsDefaults)
+            if let codec, current.codec == codec { return }
+            if let size, current.display.size == size { return }
+            if let refreshRate, current.display.refreshRate == refreshRate { return }
         } else if enableAudio {
             guard remoteAudioFeaturesReceived, !remoteFeatures.selectedAVC, !remoteAudioNeedsHEVC,
                   !remoteAudio.preferred, !mayReceiveRemoteAudio else { return }
@@ -3681,13 +3779,14 @@ public class NetworkManager: ObservableObject {
             }
         }
         if needsTransferConfirmation(generation: generation, confirmed: confirmed, confirm: confirm, retry: { network, active in
-            network.reconnectVerifiedPC(generation: generation, codec: codec, feature: feature,
+            network.reconnectVerifiedPC(generation: generation, codec: codec, size: size, refreshRate: refreshRate, feature: feature,
                                         enableAudio: enableAudio, confirmed: active, confirm: confirm)
         }) { return }
 
         let reason: String
-        if let codec {
-            ClientStreamSettingsStore.saveRemoteVideo(codec, hostID: id, defaults: streamSettingsDefaults)
+        if videoChange {
+            if let codec { ClientStreamSettingsStore.saveRemoteVideo(codec, hostID: id, defaults: streamSettingsDefaults) }
+            RemoteDisplaySettings.save(size: size, refreshRate: refreshRate, hostID: id, defaults: streamSettingsDefaults)
             reason = "Reconnecting to change video mode"
         } else if enableAudio {
             ClientStreamSettingsStore.saveRemoteAudio(true, hostID: id, defaults: streamSettingsDefaults)
@@ -3709,9 +3808,7 @@ public class NetworkManager: ObservableObject {
         remoteFeatures.lockLegacyVideo()
         publishRemoteVideoPreference()
         publishRemoteAudioOnQueue()
-        requestCurrentSettingsIfNeeded(generation: connectionGeneration)
-        guard !remoteFeatures.blocksLegacyControls else { return }
-        beginAdaptiveProbeOnQueue()
+        resumeDisplaySettings(connectionGeneration)
     }
 
     private var awaitingRemoteAVCConfig: Bool {
@@ -5128,6 +5225,7 @@ public class NetworkManager: ObservableObject {
     private var remoteSettingsAvailability: RemoteSettingsExchange.Availability {
         guard classicRemote, wireAuthenticatedGeneration == connectionGeneration,
               committedTransportGeneration == connectionGeneration else { return .unavailable }
+        if waitingForDisplay { return .unavailable }
         if remoteSecureDesktop.restrictsFeatures { return .covered }
         if avcSettingsReady { return .h264 }
         return activeVideoCodec == .hevc && !remoteFeatures.blocksLegacyControls ? .hevc : .unavailable
@@ -5826,6 +5924,7 @@ public class NetworkManager: ObservableObject {
         usbIdentityDeadline?.cancel(); usbIdentityDeadline = nil
         pairedControlGeneration = nil; connectionAdvertisement = 0
         committedConnectionRoute = .usb
+        beginCastingRateOnQueue(casting: true, local: true)
         DispatchQueue.main.async { self.dialedTailnet = false }
         _ = advanceConnectionGeneration()
         resetAutoAcceptOnQueue()
@@ -9199,6 +9298,7 @@ public class NetworkManager: ObservableObject {
             if remoteInputConnection, generation == connectionGeneration, wireAuthenticatedGeneration == generation,
                let clipboardProbe = remoteFeatures.consumeProbeReply(payload) {
                 let pending = remoteFeatures.offeringAVC
+                let deferred = waitingForDisplay
                 let avcMarkers = RemoteFeatureNegotiation.supportedFlag | RemoteFeatureNegotiation.avcUdpProbe
                 if remoteFeatures.avcUdpProbed, header.flags & avcMarkers != avcMarkers {
                     recordDiagnosticLine("[REMOTE_UDP] reason=compatibility_without_capability")
@@ -9214,6 +9314,10 @@ public class NetworkManager: ObservableObject {
                    let fingerprint = verifiedHostFingerprint, trustedCredential?.fingerprint == fingerprint {
                     remoteUdpRequested = remoteUDPPreferred(hostID: id)
                 }
+                var display = RemoteDisplaySettings()
+                if deferred, let id = remoteAudioHostID {
+                    display = .load(hostID: id, defaults: streamSettingsDefaults)
+                }
                 if let request = remoteFeatures.pong(flags: header.flags, now: connectionControlNow(),
                                                      requestRemoteFiles: capabilities.allowsRemoteFiles && targetOnQueue == nil &&
                                                          (capabilities.family == .pad || pairedControlGeneration == generation),
@@ -9222,7 +9326,8 @@ public class NetworkManager: ObservableObject {
                                                      requestWake: pairedControlGeneration == generation,
                                                      requestClipboard: clipboardProbe && wantsRemoteClipboard,
                                                      requestRealtimeVideo: remoteUdpRequested && activeTransportKind == .wifi,
-                                                     requestShutdown: pairedControlGeneration == generation) {
+                                                     requestShutdown: pairedControlGeneration == generation,
+                                                     display: display) {
                     publishRemoteFeatureOptions()
                     remoteAudioRequested = audioPreferred && !pending && targetOnQueue == nil
                     publishRemoteAudioOnQueue()
@@ -9237,6 +9342,7 @@ public class NetworkManager: ObservableObject {
                     publishRemoteVideoPreference()
                     if remoteSecureDesktopEnabled { beginAdaptiveProbeOnQueue() }
                 }
+                if deferred && !waitingForDisplay && !pending { resumeDisplaySettings(generation) }
             }
             if let pending = pendingClientPings[nonce],
                pending.generation == generation,
@@ -9528,6 +9634,7 @@ public class NetworkManager: ObservableObject {
         case .clipboardHello, .clipboardControl, .castingClipboardHello:
             handleStreamError("Invalid remote clipboard direction.")
         case .remoteFeaturesResult:
+            let deferred = waitingForDisplay
             let pending = remoteFeatures.blocksLegacyControls
             guard remoteInputConnection, remoteFeatures.result(flags: header.flags, payload: payload,
                                                               now: connectionControlNow()) else {
@@ -9577,7 +9684,8 @@ public class NetworkManager: ObservableObject {
             publishRemoteAudioOnQueue()
             publishRemoteSecureDesktopOnQueue()
             requestSecureControlIfEligibleOnQueue()
-            if remoteSecureDesktopEnabled { beginAdaptiveProbeOnQueue() }
+            if deferred && !pending { resumeDisplaySettings(generation) }
+            else if remoteSecureDesktopEnabled { beginAdaptiveProbeOnQueue() }
             remoteMonitors.begin(session: UUID(), acceptedFeatures: remoteFeatures.accepted)
             if mayReceiveRemoteFiles { remoteFileAccess = RemoteFileAccess() }
             remoteMonitorAdmission = nil
@@ -10266,6 +10374,7 @@ public class NetworkManager: ObservableObject {
 
     private func receiveDisplayCapabilities(_ capabilities: DisplayCapabilities) {
         dispatchPrecondition(condition: .onQueue(networkQueue))
+        let first = activeDisplayCapabilities == nil
         activeDisplayCapabilities = capabilities
         let reconciledPreference = activeDisplayPreference.reconciled(
             with: capabilities)
@@ -10274,8 +10383,11 @@ public class NetworkManager: ObservableObject {
             self?.endRemoteOffer = nil
             self?.displayConfigurationFailureReason = nil
         }
+        // The display request can wait for the first geometry. The rate must still arrive before it.
+        if observedInterfaceOrientation != nil || first && !remoteInputConnection {
+            sendDesiredPipelineMode(reason: "initial_display_configuration")
+        }
         guard let orientation = observedInterfaceOrientation else { return }
-        sendDesiredPipelineMode(reason: "initial_display_configuration")
         requestDisplayConfiguration(
             preference: reconciledPreference,
             interfaceOrientation: orientation)
@@ -11106,11 +11218,12 @@ public class NetworkManager: ObservableObject {
         networkQueue.sync { standby.phase }
     }
 
-    func beginSlotProbeForTesting() -> (connection: NWConnection, generation: UInt64) {
+    func beginSlotProbeForTesting(panel: RemoteDisplayPanel? = nil) -> (connection: NWConnection, generation: UInt64) {
         let owner = simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
         networkQueue.sync {
             controlChannelWriter.begin(generation: owner.generation)
             wireParser.reset(generation: owner.generation)
+            if let panel { remotePanelOnQueue = panel }
             beginRemoteFeaturesOnQueue(generation: owner.generation)
             receiveWireChunk(generation: owner.generation)
         }
@@ -13908,6 +14021,7 @@ public class NetworkManager: ObservableObject {
             reason = "Pair this PC to save its quality choice."
         }
         let applied = qualitySession?.applied, saved = qualityAutoOptIn, remote = remoteInputConnection
+        let remoteFPS: UInt16? = classicRemote && capabilities.family == .pad ? (applied?.fps ?? 60) : nil
         let manualFallback = usesManualQualityFallback
         DispatchQueue.main.async { [weak self] in
             guard let self, self.connectionGenerationClock.current == generation else { return }
@@ -13915,12 +14029,13 @@ public class NetworkManager: ObservableObject {
             self.adaptiveQualityBackoffActive = backingOff
             self.legacyAutomaticBitrateUnavailable = manualFallback
             self.savedAutoQualityEnabled = saved; self.adaptiveQualityUnavailableReason = reason
+            if self.remotePresentationFPS != remoteFPS { self.remotePresentationFPS = remoteFPS }
             self.effectiveQualitySummary = applied?.displaySummary(remote: remote)
             self.adaptiveDesktopSize = applied?.desktopSize
         }
     }
     private func beginAdaptiveProbeOnQueue() {
-        guard !remoteFeatures.blocksLegacyControls else { return }
+        guard !waitingForDisplay, !remoteFeatures.blocksLegacyControls else { return }
         if remoteInputConnection {
             guard remoteSecureDesktop.canProbeAdaptive,
                   !remoteSecureDesktopEnabled || remoteFeatures.negotiationSettled else { return }
@@ -14028,7 +14143,8 @@ public class NetworkManager: ObservableObject {
         guard adaptiveQualityTransport, !connectionHandoffInProgress, qualityProbe.phase == .enabled,
               wireAuthenticatedGeneration == connectionGeneration, committedTransportGeneration == connectionGeneration,
               let connection=activeControlConnection, qualityConnectionID == ObjectIdentifier(connection),
-              let packet=AdaptiveMediaProtocol.decode(type:type.rawValue,data:payload,flags:flags) else { return }
+              let packet = AdaptiveMediaProtocol.decode(type: type.rawValue, data: payload, flags: flags,
+                  allowRemote120: remoteFeatures.allowRemote120) else { return }
         if type == .qualityCapabilities {
             guard qualitySession?.acceptCapabilities(packet) == true else { return }
             startAdaptiveFeedbackTimerOnQueue()

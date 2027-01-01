@@ -3,6 +3,55 @@ import Network
 @testable import iPadCasting
 
 final class TransportTelemetryTests: XCTestCase {
+    private func castingMode(_ choice: CastingFrameRate = .automatic, casting: Bool = true, local: Bool = true,
+                             supports120: Bool = true) -> PipelineMode {
+        var rate = CastingRateDecision(choice: choice)
+        rate.dial(casting: casting, local: local, supports120: supports120)
+        return rate.mode
+    }
+
+    func testCastingFrameRateTable() {
+        XCTAssertEqual(castingMode(), .game)
+        XCTAssertEqual(castingMode(local: false), .office)
+        XCTAssertEqual(castingMode(casting: false), .office, "Remote control keeps its own rate")
+        for local in [false, true] {
+            XCTAssertEqual(castingMode(.fps60, local: local), .office)
+            XCTAssertEqual(castingMode(.fps120, local: local), .game)
+            for choice in [CastingFrameRate.automatic, .fps60, .fps120] {
+                XCTAssertEqual(castingMode(choice, local: local, supports120: false), .office)
+            }
+        }
+    }
+
+    func testCastingRateChangesOnlyAtADialOrByTheUser() {
+        var rate = CastingRateDecision(choice: .automatic)
+        XCTAssertEqual(rate.mode, .office, "nothing dialled yet")
+        rate.dial(casting: true, local: true, supports120: true)
+        rate.choose(.fps60)
+        XCTAssertEqual(rate.mode, .office)
+        rate.choose(.automatic)
+        XCTAssertEqual(rate.mode, .game, "Automatic returns to what this connection started with")
+        rate.dial(casting: true, local: false, supports120: true)
+        XCTAssertEqual(rate.mode, .office, "the next connection looks again")
+    }
+
+    func testCastingFrameRateReadsExplicitLegacyValuesUntilNewChoiceIsSaved() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(CastingFrameRate.load(defaults: defaults), .automatic)
+        defaults.set(false, forKey: ClientPreferenceKeys.gameModeEnabled)
+        XCTAssertEqual(CastingFrameRate.load(defaults: defaults), .fps60)
+        defaults.set(true, forKey: ClientPreferenceKeys.gameModeEnabled)
+        XCTAssertEqual(CastingFrameRate.load(defaults: defaults), .fps120)
+        XCTAssertEqual(CastingFrameRate.load(defaults: defaults).forPanel(supports120: false), .fps60)
+        for choice in [CastingFrameRate.automatic, .fps60, .fps120] {
+            defaults.set(choice.rawValue, forKey: ClientPreferenceKeys.castingFrameRate)
+            XCTAssertEqual(CastingFrameRate.load(defaults: defaults), choice)
+            XCTAssertTrue(defaults.bool(forKey: ClientPreferenceKeys.gameModeEnabled))
+        }
+    }
+
     func testPairingJournalHasOnlyNumericFields() {
         let event = ConnectionJournal.Event.iPhonePairing(IPhonePairingStats(
             ready: 1, accepted: 2, step: 6, result: 3, missing: 5, wrong: 1, verification: 0, seconds: 12))

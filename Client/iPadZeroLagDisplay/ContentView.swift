@@ -4,11 +4,10 @@ import Foundation
 import os
 import UIKit
 
-enum ClientPreferenceKeys {
+extension ClientPreferenceKeys {
     static let remoteIdleMinutes = "ScreenCasting.client.remoteIdleMinutes"
     static let castingIdleMinutes = "ScreenCasting.client.castingIdleMinutes"
     static let showPerformanceHUD = "ScreenCasting.client.showPerformanceHUD"
-    static let gameModeEnabled = "ScreenCasting.client.gameModeEnabled.v1"
     static let clientDebugLoggingEnabled =
         "ScreenCasting.client.debugLoggingEnabled.v1"
 }
@@ -496,6 +495,12 @@ struct DashboardPCDisplay: Equatable {
     }
 }
 
+extension NetworkManager {
+    @MainActor var supportsCasting120: Bool {
+        capabilities.allowsCasting && remoteDisplayPanel?.refreshRates.contains(.hz120) == true
+    }
+}
+
 // MARK: - SessionScreen
 
 @MainActor private struct SessionScreen: View {
@@ -541,8 +546,8 @@ struct DashboardPCDisplay: Equatable {
     // UI States
     @AppStorage(ClientPreferenceKeys.showPerformanceHUD)
     private var isHudVisible: Bool = true
-    @AppStorage(ClientPreferenceKeys.gameModeEnabled)
-    private var gameModeEnabled: Bool = false
+    @AppStorage(ClientPreferenceKeys.castingFrameRate)
+    private var castingFrameRate = CastingFrameRate.load()
     @State private var presentedGeneration: UInt64?
     @State private var renderedContentViewport: VideoContentViewport?
     @State private var rendererGeometrySnapshot: RendererGeometrySnapshot?
@@ -1360,8 +1365,7 @@ struct DashboardPCDisplay: Equatable {
                     owner.remoteInput.configure(owner.remoteInputConfiguration)
                     owner.reloadPadSavedPCState()
                     owner.updateWifiBrowsing(for: owner.networkManager.connectionState)
-                    owner.networkManager.setDesiredPipelineMode(
-                        owner.gameModeEnabled ? .game : .office)
+                    owner.networkManager.setCastingFrameRate(owner.castingFrameRate)
                     if owner.focus == nil { owner.networkManager.applicationDidBecomeActive() }
                 }
                 .onChange(of: owner.selectedRoute) { _, route in
@@ -1383,9 +1387,8 @@ struct DashboardPCDisplay: Equatable {
                     guard !Task.isCancelled else { return }
                     owner.discoveryTimedOut = true
                 }
-                .onChange(of: owner.gameModeEnabled) { _, enabled in
-                    owner.networkManager.setDesiredPipelineMode(
-                        enabled ? .game : .office)
+                .onChange(of: owner.castingFrameRate) { _, choice in
+                    owner.networkManager.setCastingFrameRate(choice)
                 }
                 .onChange(of: owner.isSessionPanelOpen) { _, open in
                     owner.inputSession.panelPresentationChanged(open, surfaceActive:
@@ -1534,7 +1537,7 @@ struct DashboardPCDisplay: Equatable {
                 let ticket = owner.focus?.outputLease
                 ConnectedPresentationSurface(
                     networkManager: owner.networkManager,
-                    gameModeEnabled: owner.gameModeEnabled,
+                    gameModeEnabled: owner.networkManager.castingPipelineMode == .game,
                     remoteKeyboardActive: owner.targetInputAllowed && owner.streamManager.isConnected && owner.pairInputAllowed && owner.scenePhase == .active && !owner.isSheetPresented && !owner.showGestureGuide && !owner.isSessionPanelOpen,
                     sessionInputActive: owner.targetInputAllowed && owner.streamManager.isConnected && owner.pairInputAllowed && owner.scenePhase == .active && !owner.isSheetPresented && !owner.showGestureGuide,
                     onKeyboardInput: { command in

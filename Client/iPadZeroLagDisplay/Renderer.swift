@@ -18,6 +18,11 @@ enum ClientPresentationRatePolicy {
 public enum PresentationCadenceMode: String, Equatable {
     case office
     case game
+
+    static func resolve(castingGame: Bool, remoteFPS: UInt16?) -> Self {
+        if let remoteFPS { return remoteFPS > 60 ? .game : .office }
+        return castingGame ? .game : .office
+    }
 }
 
 struct PresentationCadencePolicy {

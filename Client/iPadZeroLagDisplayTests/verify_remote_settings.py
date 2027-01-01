@@ -16,12 +16,30 @@ class RemoteSettingsChecks(unittest.TestCase):
     def test_picture_controls_and_explanations(self):
         view = read('SettingsView.swift')
         picker = view.split('private var performancePicker:', 1)[1].split('var body:', 1)[0]
-        for label in ('Frame rate', 'Smooth, 60 frames per second', 'Fast motion, up to 120 frames per second'):
+        for label in ('Frame rate', 'Automatic', 'Smooth, 60 frames per second', 'Fast motion, up to 120 frames per second'):
             self.assertIn(f'.accessibilityLabel("{label}")', picker)
-        self.assertIn('Smooth keeps a steady 60 frames per second. Fast motion uses up to 120 for games and video.', view)
+        for label in ('Automatic', '60 fps', '120 fps'):
+            self.assertIn(f'Text("{label}")', picker)
+        self.assertIn('if owner.networkManager.supportsCasting120', picker)
+        self.assertIn('.frame(minHeight: 44)', picker)
+        self.assertIn('performancePicker.pickerStyle(.menu)', view)
+        self.assertIn('up to 120 fps on the same network or a cable, 60 fps over VPN.', view)
+        self.assertIn('This iPad shows up to 60 fps.', view)
         self.assertIn('Auto quality is saved for this PC. Using manual for this connection.', view)
         self.assertIn('switchTint: owner.switchTint', view)
         self.assertIn('.tint(switchTint)', view.split('struct AdaptiveQualityControls:', 1)[1])
+
+    def test_casting_rate_drives_requests_and_presentation(self):
+        view = read('ContentView.swift')
+        self.assertEqual(view.count('owner.networkManager.setCastingFrameRate('), 2)
+        self.assertIn('gameModeEnabled: owner.networkManager.castingPipelineMode == .game', view)
+        self.assertIn('capabilities.allowsCasting && remoteDisplayPanel?.refreshRates.contains(.hz120) == true', view)
+        network = read('NetworkManager.swift')
+        self.assertIn('beginCastingRateOnQueue(casting: !isRemoteControl && !target,', network)
+        self.assertIn('beginCastingRateOnQueue(casting: true, local: true)', network)
+        self.assertIn('!connectionHandoffInProgress, connectionSwitch.pending == nil else { return }', network)
+        self.assertIn('castingGame: gameModeEnabled, remoteFPS: networkManager.remotePresentationFPS',
+                      read('MetalView.swift'))
 
     def test_files_and_troubleshooting_labels(self):
         view = read('SettingsView.swift')

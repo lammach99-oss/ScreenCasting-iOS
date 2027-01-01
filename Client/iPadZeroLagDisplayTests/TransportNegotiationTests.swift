@@ -110,8 +110,15 @@ final class PairingReconnectRegressionTests: XCTestCase {
         XCTAssertEqual(ClientStreamSettingsStore.remoteVideo(hostID: other.hostID, defaults: fixture.defaults), .compatibility)
         XCTAssertEqual(network.connectionState, .idle)
         await check(.compatibility, setting: .compatibility)
+        let display = expectation(description: "Saved display")
+        network.savedRemoteVideo(for: endpoint, size: .fullHD, refreshRate: .hz120) { settings in
+            XCTAssertEqual(settings?.display, RemoteDisplaySettings(size: .fullHD, refreshRate: .hz120))
+            display.fulfill()
+        }
+        await fulfillment(of: [display], timeout: 2)
         network.forgetTrustedHost(endpoint: endpoint)
         await check(nil, setting: .compatibility, udp: true)
+        XCTAssertEqual(RemoteDisplaySettings.load(hostID: pc.hostID, defaults: fixture.defaults), .init())
         XCTAssertFalse(ClientStreamSettingsStore.remoteVideoSettings(hostID: pc.hostID, defaults: fixture.defaults).prefersUDP)
         XCTAssertEqual(ClientStreamSettingsStore.remoteVideo(hostID: pc.hostID, defaults: fixture.defaults), .automatic)
     }
@@ -696,6 +703,7 @@ final class PairingReconnectRegressionTests: XCTestCase {
             let body = Data(bytes.dropFirst(WireProtocol.headerSize))
             if bytes[5] == WireMessageType.ping.rawValue,
                bytes.loadLittleEndian(UInt16.self, at: 6) & RemoteFeatureNegotiation.supportedFlag != 0 {
+                if phone { XCTAssertEqual(bytes.loadLittleEndian(UInt16.self, at: 6) & 12, 0) }
                 challenge = body
                 ping.fulfill()
             } else if bytes[5] == WireMessageType.remoteFeaturesRequest.rawValue {
@@ -708,11 +716,12 @@ final class PairingReconnectRegressionTests: XCTestCase {
                 request.fulfill()
             }
         }
-        _ = network.beginSlotProbeForTesting()
+        let panel = RemoteDisplayPanel(width: 2388, height: 1668, maximumFPS: 120)
+        _ = network.beginSlotProbeForTesting(panel: phone ? panel : nil)
         network.setPairedHostForTesting(endpoint: endpoint, credential: pc)
         await fulfillment(of: [ping], timeout: 2)
         let pong = try XCTUnwrap(network.networkQueueForTesting.sync { challenge })
-        network.receiveIdentityWireForTesting(type: .pong, payload: pong, flags: RemoteFeatureNegotiation.supportedFlag)
+        network.receiveIdentityWireForTesting(type: .pong, payload: pong, flags: phone ? 0x400c : RemoteFeatureNegotiation.supportedFlag)
         await fulfillment(of: [request], timeout: 2)
         await drainMainQueue()
         XCTAssertEqual(network.remoteAudioStatus, "Requesting PC audio…")
@@ -885,6 +894,7 @@ final class PairingReconnectRegressionTests: XCTestCase {
         network.networkQueueForTesting.sync {}
         await drainMainQueue()
         XCTAssertEqual(network.remoteVideo?.selectedAVC, false)
+        XCTAssertEqual(network.remoteVideo?.offeredAVC, true)
         XCTAssertEqual(network.remoteAudioStatus, "PC audio requires HEVC. Choose HEVC in Video codec.")
         XCTAssertEqual(network.remoteKeyboardGeneration, owner.generation)
         XCTAssertFalse(ClientStreamSettingsStore.loadRemoteAudio(hostID: pc.hostID, defaults: fixture.defaults))
@@ -896,6 +906,7 @@ final class PairingReconnectRegressionTests: XCTestCase {
         let network = fixture.network
         let pc = fixture.pair(videoEndpoint, identity: 1)
         ClientStreamSettingsStore.saveRemoteVideo(.compatibility, hostID: pc.hostID, defaults: fixture.defaults)
+        RemoteDisplaySettings.save(refreshRate: .hz120, hostID: pc.hostID, defaults: fixture.defaults)
         network.remoteAVCProbeForTesting = { false }
         _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
         network.beginTransferWriterForTesting()
@@ -909,6 +920,12 @@ final class PairingReconnectRegressionTests: XCTestCase {
         await drainMainQueue()
         XCTAssertFalse(network.remoteAudioLocked)
         XCTAssertEqual(network.remoteAudioStatus, "Turning on PC audio reconnects to the PC.")
+        let video = try XCTUnwrap(network.remoteVideo)
+        XCTAssertFalse(video.offeredAVC)
+        XCTAssertEqual(video.settings.codec, .compatibility)
+        let row = video.settings.refreshRateRow(offeredAVC: video.offeredAVC)
+        XCTAssertFalse(row.disabled)
+        XCTAssertEqual(row.value, .hz120)
     }
 
     @MainActor func testPhoneBitrateReadDoesNotWaitForNetworkAndResetsOnDisconnect() async {
@@ -963,6 +980,109 @@ final class PairingReconnectRegressionTests: XCTestCase {
         XCTAssertFalse(network.fixedRemoteBitrate)
         XCTAssertEqual(network.remoteAudioStatus, "Turning on PC audio reconnects to the PC.")
         XCTAssertFalse(network.remoteAudioPreferred)
+    }
+
+    func testRemoteDisplayEditsRedialOnlyTheCurrentVerifiedPC() throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network, endpoint = videoEndpoint
+        let pc = fixture.pair(endpoint, identity: 1)
+        for size in [true, false] {
+            let owner = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+            network.beginTransferWriterForTesting()
+            network.beginRemoteMonitorForTesting(acceptedFeatures: 3)
+            network.setPairedHostForTesting(endpoint: endpoint, credential: pc)
+            let dial = expectation(description: "Redial with saved identity")
+            network.dialForTesting = { target, pin in
+                XCTAssertEqual(target, endpoint)
+                XCTAssertEqual(pin, pc.fingerprint)
+                dial.fulfill()
+            }
+            network.setRemoteDisplaySize(.largerText, generation: owner.generation &- 1)
+            if size { network.setRemoteDisplaySize(.fullHD, generation: owner.generation) }
+            else { network.setRemoteRefreshRate(.hz120, generation: owner.generation) }
+            wait(for: [dial], timeout: 2)
+            XCTAssertEqual(RemoteDisplaySettings.load(hostID: pc.hostID, defaults: fixture.defaults),
+                           RemoteDisplaySettings(size: .fullHD, refreshRate: size ? .hz60 : .hz120))
+        }
+    }
+
+    @MainActor func testRemoteProbeUsesBuiltInPanelBeforeMainQueueResumes() throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network, pc = fixture.pair(videoEndpoint, identity: 1)
+        let pixels = UIScreen.main.nativeBounds
+        let panel = try XCTUnwrap(network.remoteDisplayPanel)
+        XCTAssertEqual(panel.pixels(for: .match).width, UInt16(max(pixels.width, pixels.height)))
+        XCTAssertEqual(panel.pixels(for: .match).height, UInt16(min(pixels.width, pixels.height)))
+        XCTAssertEqual(panel.refreshRates.contains(.hz120), UIScreen.main.maximumFramesPerSecond >= 120)
+
+        var writes = [Data]()
+        network.controlSendForAudioTesting = { bytes, done in writes.append(bytes); done(nil) }
+        var now: TimeInterval = 1
+        network.connectionControlNowForTesting = { now }
+        _ = network.simulateCommittedWifiSessionForTesting(mode: RealtimeTransportMode.legacyTLS, remote: true)
+        network.beginTransferWriterForTesting()
+        network.configureAuthenticationForTesting(confirmed: true, fingerprint: pc.fingerprint,
+            endpoint: videoEndpoint, credentials: fixture.credentials, pins: fixture.pins)
+        var challenge = ConnectionControlProtocolTests.usbChallenge
+        challenge.replaceSubrange(16..<48, with: pc.deviceID + pc.hostID)
+        network.receiveIdentityWireForTesting(type: .trustedDeviceChallenge, payload: challenge)
+        network.receiveIdentityWireForTesting(type: .authResult, payload: Data([1]))
+        network.receiveIdentityWireForTesting(type: .trustedAuthResult, payload: Data([1]))
+        // Advance past the selection window without yielding the main queue.
+        network.networkQueueForTesting.sync { now += 0.5 }
+        func message(_ type: WireMessageType) throws -> Data {
+            for _ in 0..<128 { if network.writerIdleForTesting { break } }
+            return try XCTUnwrap(network.networkQueueForTesting.sync {
+                writes.first { $0.count >= 16 && $0[5] == type.rawValue &&
+                    (type != .ping || $0.loadLittleEndian(UInt16.self, at: 6) & 0x4000 != 0) }
+            })
+        }
+        let ping = try message(.ping)
+        XCTAssertEqual(ping.loadLittleEndian(UInt16.self, at: 6) & 0x400c, 0x400c)
+        network.receiveIdentityWireForTesting(type: .pong, payload: Data(ping.dropFirst(16)), flags: 0x400c)
+        let request = try message(.remoteFeaturesRequest)
+        XCTAssertEqual(request.count, 40)
+        guard request.count == 40 else { return }
+        XCTAssertEqual(request.loadLittleEndian(UInt16.self, at: 32), panel.pixels(for: .match).width)
+        XCTAssertEqual(request.loadLittleEndian(UInt16.self, at: 34), panel.pixels(for: .match).height)
+    }
+
+    func testRemoteDisplayDefersSettingsUntilSizedResult() throws {
+        let (fixture, cleanup) = try videoFixture()
+        defer { cleanup() }
+        let network = fixture.network, pc = fixture.pair(videoEndpoint, identity: 1)
+        RemoteDisplaySettings.save(size: .fullHD, refreshRate: .hz120, hostID: pc.hostID, defaults: fixture.defaults)
+        let panel = try XCTUnwrap(RemoteDisplayPanel(width: 2388, height: 1668, maximumFPS: 120))
+        var writes = [Data]()
+        network.controlSendForAudioTesting = { bytes, done in writes.append(bytes); done(nil) }
+        network.transferReceiveForTesting = { _, _ in }
+        network.connectionControlNowForTesting = { 1 }
+        var timers = [TimeInterval]()
+        network.scheduleConnectionWorkForTesting = { delay, _ in timers.append(delay) }
+        let owner = network.beginSlotProbeForTesting(panel: panel)
+        network.setPairedHostForTesting(endpoint: videoEndpoint, credential: pc)
+        func messages(_ type: WireMessageType) -> [Data] {
+            for _ in 0..<128 { if network.writerIdleForTesting { break } }
+            return network.networkQueueForTesting.sync { writes.filter { $0.count >= 16 && $0[5] == type.rawValue } }
+        }
+        let ping = try XCTUnwrap(messages(.ping).first)
+        XCTAssertEqual(ping.loadLittleEndian(UInt16.self, at: 6) & 12, 12)
+        network.requestCurrentSettingsForTesting(generation: owner.generation)
+        network.beginAdaptiveMediaForTesting()
+        network.receiveIdentityWireForTesting(type: .pong, payload: Data(ping.dropFirst(16)), flags: 0x400c)
+        let request = try XCTUnwrap(messages(.remoteFeaturesRequest).first)
+        XCTAssertEqual(request.count, 40)
+        XCTAssertEqual(Array(request.suffix(8)), [0x80, 7, 0x38, 4, 120, 0, 0, 0])
+        XCTAssertTrue(messages(.settingsGet).isEmpty)
+        XCTAssertEqual(messages(.ping).count, 1)
+        XCTAssertFalse(network.networkQueueForTesting.sync { timers.contains(5) })
+        network.receiveIdentityWireForTesting(type: .remoteFeaturesResult,
+            payload: RemoteFeaturesMessage(features: (1 << 34) | 3).encode())
+        XCTAssertEqual(messages(.settingsGet).count, 1)
+        XCTAssertTrue(network.networkQueueForTesting.sync { timers.contains(5) })
+        XCTAssertTrue(messages(.ping).contains { $0.loadLittleEndian(UInt16.self, at: 6) == AdaptiveMediaProtocol.probeFlag })
     }
 
     func testLiveRemoteVideoRedialsTrustedPCBothWays() throws {

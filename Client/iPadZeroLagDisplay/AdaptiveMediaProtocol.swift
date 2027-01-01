@@ -59,7 +59,7 @@ enum AdaptiveMediaProtocol {
     static func size(_ type: UInt8) -> Int {
         switch type { case 93: return 32; case 94,95,99: return 64; case 96,98: return 112; case 97: return 160; default: return 0 }
     }
-    static func decode(type: UInt8, data: Data, flags: UInt16 = 0) -> AdaptiveMediaPacket? {
+    static func decode(type: UInt8, data: Data, flags: UInt16 = 0, allowRemote120: Bool = false) -> AdaptiveMediaPacket? {
         guard flags == 0, size(type) != 0, data.count == size(type), data[0] == 1,
               data[1..<8].allSatisfy({ $0 == 0 }) else { return nil }
         let p = AdaptiveMediaPacket(type: type, encoded: data)
@@ -77,7 +77,7 @@ enum AdaptiveMediaProtocol {
             guard z(52,12), p.u64(8) != 0, p.u64(16) != 0, bits(p.u32(24),7), data[51] <= 1,
                   bounds(p.u32(28),p.u32(32),300_000,100_000_000), dimensions(p.u32(36),p.u32(40)),
                   align(p.u16(44)), align(p.u16(46)), bits(UInt32(data[48]),7), bits(UInt32(data[49]),7), data[50] == 1,
-                  data[51] == 0 ? p.u32(28) >= 3_000_000 : data[48] & 4 == 0 else { return nil }; return p
+                  data[51] == 0 ? p.u32(28) >= 3_000_000 : (allowRemote120 || data[48] & 4 == 0) else { return nil }; return p
         }
         guard p.identity.valid else { return nil }
         switch type {
@@ -88,7 +88,7 @@ enum AdaptiveMediaProtocol {
                   z(43,1), z(62,2), bounds(p.u32(44),p.u32(44),3_000_000,100_000_000),
                   bounds(p.u32(48),p.u32(52),lo,hi), fps(p.u16(56)), fps(p.u16(58)),
                   p.u16(56) <= p.u16(58), scale(p.u16(60)),
-                  !(data[42] == 1 || data[41] == 0) || p.u16(58) <= 600 else { return nil }
+                  p.u16(58) <= 600 || (data[42] == 1 ? allowRemote120 : data[41] == 1) else { return nil }
         case 96,98:
             let w = p.u32(56), h = p.u32(60), x = p.u32(64), y = p.u32(68)
             guard z(100,12), p.u32(36) != 0, p.u32(40) != 0, data[44] <= 4, data[45] <= 2,
@@ -399,7 +399,8 @@ struct AdaptiveMediaSession {
         guard let caps = capabilities, let value = current, pending == nil, policyPending == nil, !awaitingRollback,
               !auto || supportsAuto, nextRequest != 0 else { return nil }
         let fpsMask = caps.encoded[48]
-        let maxFps: UInt16 = !remote && game && fpsMask & 4 != 0 ? 1200 : fpsMask & 2 != 0 ? 600 : 300
+        let supports120 = fpsMask & 4 != 0
+        let maxFps: UInt16 = (remote || game) && supports120 ? 1200 : fpsMask & 2 != 0 ? 600 : 300
         let minFps: UInt16 = fpsMask & 1 != 0 ? 300 : fpsMask & 2 != 0 ? 600 : 1200
         let minScale: UInt16 = caps.encoded[49] & 1 != 0 ? 5000 : caps.encoded[49] & 2 != 0 ? 7500 : 10000
         var d = AdaptiveMediaProtocol.empty(95); AdaptiveMediaProtocol.putIdentity(value.identity,&d)
@@ -414,7 +415,7 @@ struct AdaptiveMediaSession {
         let signature = Data(d[40..<64])
         guard signature != requested else { return nil }
         d.storeLittleEndian(nextRequest,at:32)
-        guard let packet = AdaptiveMediaProtocol.decode(type:95,data:d) else { return nil }
+        guard let packet = AdaptiveMediaProtocol.decode(type:95,data:d,allowRemote120:remote && supports120) else { return nil }
         nextRequest = nextRequest == .max ? 0 : nextRequest+1
         requested = signature; policyPending = packet.u32(32); return packet
     }

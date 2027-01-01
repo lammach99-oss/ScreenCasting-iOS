@@ -117,6 +117,9 @@ public struct RemoteCommittedTextCommand: Equatable {
 /// Connection-scoped, networkQueue owned. No unknown ID is sent until marked Pong.
 struct RemoteFeatureNegotiation {
     static let supportedFlag: UInt16 = 0x4000
+    private static let sizeProbe: UInt16 = 0x0004
+    private static let refreshProbe: UInt16 = 0x0008
+    private static let sizeFeature: UInt64 = 1 << 34
     private static let pongTimeout: TimeInterval = 2
     static let phaseAFeaturesEnabled = false
     static let remoteFileFeature: UInt64 = 0x100
@@ -142,11 +145,11 @@ struct RemoteFeatureNegotiation {
 
     static func supportsShutdown(_ features: UInt64) -> Bool { features & shutdownFeature != 0 }
 
-    static let knownFeatures: UInt64 = avcBitrate | avcUdp | videoSelection | shutdownFeature | 0x1f | realtimeFeatures | remoteVideoStandby | RemoteWakeInfo.feature | phaseAFeatures | RemoteClipboardProtocol.features
+    static let knownFeatures: UInt64 = sizeFeature | avcBitrate | avcUdp | videoSelection | shutdownFeature | 0x1f | realtimeFeatures | remoteVideoStandby | RemoteWakeInfo.feature | phaseAFeatures | RemoteClipboardProtocol.features
     private var requestedFeatures: UInt64
     private(set) var reconnectFeatures: UInt64 = 0
     static let enhancedInput: UInt64 = 3
-    // After the five-second result deadline. The host can hold an offer for two windows of seven seconds.
+    // After the result deadline. The host can hold an offer for two windows of seven seconds.
     private static let controlHold: TimeInterval = 10
     private(set) var controlResumeAt: TimeInterval?
     private var receivedLateResult = false
@@ -193,10 +196,13 @@ struct RemoteFeatureNegotiation {
     // Keep explicit masks available to the compatibility codec.
     init(requestedFeatures: UInt64 = 3) {
         let deferred = RemoteClipboardProtocol.features | Self.realtimeFeatures | Self.videoSelection | Self.avcUdp | Self.avcBitrate
-        self.requestedFeatures = requestedFeatures & ~(Self.phaseAFeaturesEnabled ? deferred : deferred | Self.phaseAFeatures)
+        self.requestedFeatures = requestedFeatures & ~Self.sizeFeature & ~(Self.phaseAFeaturesEnabled ? deferred : deferred | Self.phaseAFeatures)
     }
     private enum Phase { case initial, pong, result, timedOut, legacy, complete }
     private var phase: Phase = .initial
+    var waitingForDisplay: Bool {
+        (phase == .pong && panel != nil) || (phase == .result && requestedFeatures & Self.sizeFeature != 0)
+    }
     var resultTimedOut: Bool { phase == .timedOut }
     // Parser permission only. A timed-out request never changes accepted.
     func discardLate(_ feature: UInt64) -> Bool {
@@ -207,6 +213,10 @@ struct RemoteFeatureNegotiation {
     private var retryAt: TimeInterval = 0
     private var deadline: TimeInterval = 0
     private var retried = false
+    private var panel: RemoteDisplayPanel?
+    private var matchedProbe = false
+    private var requested120 = false
+    var allowRemote120: Bool { requested120 && accepted & Self.sizeFeature != 0 }
     private var probeChallenges: [Data: Bool] = [:]
     private var avcUdpChallenge: Data?
     private(set) var avcUdpProbed = false
@@ -230,8 +240,9 @@ struct RemoteFeatureNegotiation {
 
     mutating func lockLegacyVideo() { offeringAVC = false }
 
-    mutating func begin(now: TimeInterval, offerAVC: Bool = false) -> Bool {
+    mutating func begin(now: TimeInterval, offerAVC: Bool = false, panel: RemoteDisplayPanel? = nil) -> Bool {
         guard phase == .initial else { return false }
+        self.panel = staged ? nil : panel
         retryAt = now + Self.pongTimeout
         offeringAVC = offerAVC && !staged
         deadline = offeringAVC ? retryAt : retryAt + Self.pongTimeout
@@ -243,7 +254,8 @@ struct RemoteFeatureNegotiation {
     mutating func recordProbe(_ payload: Data, clipboard: Bool, requestRealtimeVideo: Bool = false) -> UInt16 {
         guard phase == .pong else { return 0 }
         probeChallenges[payload] = clipboard
-        let flags = clipboard ? RemoteClipboardProtocol.marker : Self.supportedFlag
+        var flags = clipboard ? RemoteClipboardProtocol.marker : Self.supportedFlag
+        if panel != nil { flags |= Self.sizeProbe | Self.refreshProbe }
         guard offeringAVC && requestRealtimeVideo else { return flags }
         avcUdpChallenge = payload
         return flags | Self.avcUdpProbe
@@ -253,6 +265,7 @@ struct RemoteFeatureNegotiation {
     mutating func consumeProbeReply(_ payload: Data) -> Bool? {
         guard phase == .pong, let clipboard = probeChallenges[payload] else { return nil }
         probeChallenges.removeAll()
+        matchedProbe = true
         avcUdpProbed = avcUdpChallenge == payload
         avcUdpChallenge = nil
         return clipboard
@@ -282,7 +295,8 @@ struct RemoteFeatureNegotiation {
     }
     mutating func pong(flags: UInt16, now: TimeInterval, requestRemoteFiles: Bool = false,
                        requestSecureDesktop: Bool = false, requestRemoteAudio: Bool = false, requestWake: Bool = false, requestClipboard: Bool = false,
-                       requestRealtimeVideo: Bool = false, requestShutdown: Bool = false) -> Data? {
+                       requestRealtimeVideo: Bool = false, requestShutdown: Bool = false,
+                       display: RemoteDisplaySettings = .init()) -> Data? {
         guard phase == .pong else { return nil }
         guard now < deadline, flags & Self.supportedFlag != 0 else { lockLegacyVideo(); phase = .legacy; return nil }
         resultDeadline = now + 5
@@ -313,7 +327,24 @@ struct RemoteFeatureNegotiation {
             }
             deadline = now + (requestRemoteFiles ? 5 : 2)
         }
-        phase = .result; return RemoteFeaturesMessage(features: requestedFeatures).encode()
+        phase = .result
+        guard matchedProbe, let panel, flags & (Self.sizeProbe | Self.refreshProbe) != 0 else {
+            return RemoteFeaturesMessage(features: requestedFeatures).encode()
+        }
+        resultDeadline = now + 8
+        if offeringAVC { deadline = resultDeadline }
+        requestedFeatures |= Self.sizeFeature
+        let pixels = panel.pixels(for: display.size)
+        var request = RemoteFeaturesMessage(features: requestedFeatures).encode()
+        let withRate = flags & Self.refreshProbe != 0
+        request.append(Data(count: withRate ? 8 : 4))
+        request.storeLittleEndian(pixels.width, at: 16)
+        request.storeLittleEndian(pixels.height, at: 18)
+        if withRate {
+            requested120 = !offeringAVC && display.refreshRate == .hz120 && panel.refreshRates.contains(.hz120)
+            request.storeLittleEndian(UInt16(requested120 ? 120 : 60), at: 20)
+        }
+        return request
     }
     mutating func result(flags: UInt16, payload: Data, now: TimeInterval? = nil) -> Bool {
         guard phase == .result || (resultTimedOut && !receivedLateResult) else { return false }

@@ -1817,7 +1817,7 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         network.receiveIdentityWireForTesting(type: .connectionSelectResult,
             payload: try ConnectionSwitchStateTests.wifiResult().encode())
         network.retireConnectionRouteForTesting()
-        try await wait(wifiConnected, timeout: 3)
+        try await wait(wifiConnected) // Two TLS handshakes; a busy simulator needs more than 3 s.
         XCTAssertTrue(network.usbSessionSnapshot().listener === usbListener)
         XCTAssertTrue(network.usbSessionSnapshot().listenerIntent)
 

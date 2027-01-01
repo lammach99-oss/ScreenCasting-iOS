@@ -89,8 +89,8 @@ import SwiftUI
     @AppStorage(RemoteUdpLane.preferenceKey) private var phoneVideoUDP = true
     @AppStorage(ClientPreferenceKeys.showPerformanceHUD)
     private var showPerformanceHUD: Bool = true
-    @AppStorage(ClientPreferenceKeys.gameModeEnabled)
-    private var gameModeEnabled: Bool = false
+    @AppStorage(ClientPreferenceKeys.castingFrameRate)
+    private var castingFrameRate = CastingFrameRate.load()
     @AppStorage(ClientPreferenceKeys.clientDebugLoggingEnabled)
     private var clientDebugLoggingEnabled: Bool = false
 
@@ -388,10 +388,19 @@ import SwiftUI
     @MainActor private struct DisplaySection: View {
         let owner: SettingsView
 
+        private var selectedRate: CastingFrameRate {
+            owner.castingFrameRate.forPanel(supports120: owner.networkManager.supportsCasting120)
+        }
+
         private var performancePicker: some View {
-            Picker("Frame rate", selection: owner.$gameModeEnabled) {
-                Text("Smooth (60 fps)").accessibilityLabel("Smooth, 60 frames per second").tag(false)
-                Text("Fast motion (120 fps)").accessibilityLabel("Fast motion, up to 120 frames per second").tag(true)
+            Picker("Frame rate", selection: Binding(
+                get: { selectedRate },
+                set: { owner.castingFrameRate = $0 })) {
+                Text("Automatic").accessibilityLabel("Automatic").tag(CastingFrameRate.automatic)
+                Text("60 fps").accessibilityLabel("Smooth, 60 frames per second").tag(CastingFrameRate.fps60)
+                if owner.networkManager.supportsCasting120 {
+                    Text("120 fps").accessibilityLabel("Fast motion, up to 120 frames per second").tag(CastingFrameRate.fps120)
+                }
             }
             .accessibilityLabel("Frame rate")
             .frame(minHeight: 44)
@@ -404,6 +413,22 @@ import SwiftUI
                 } else {
                     performancePicker.pickerStyle(.segmented)
                 }
+                Group {
+                    if !owner.networkManager.supportsCasting120 {
+                        Text("This iPad shows up to 60 fps.")
+                    } else {
+                        switch selectedRate {
+                        case .automatic:
+                            Text("Second display: up to 120 fps on the same network or a cable, 60 fps over VPN. Set when you connect.")
+                        case .fps60:
+                            Text("Second display: 60 fps on every connection.")
+                        case .fps120:
+                            Text("Second display: up to 120 fps on every connection.")
+                        }
+                    }
+                }
+                .font(.footnote)
+                .foregroundStyle(owner.secondary)
                 if owner.networkManager.displayCapabilities != nil {
                     // Only a user's pick sends a request; drafts synced from the PC never do.
                     Picker("Orientation", selection: Binding(
@@ -443,8 +468,6 @@ import SwiftUI
                 Toggle("Show frame rate on screen", isOn: owner.$showPerformanceHUD).tint(owner.switchTint)
             } header: {
                 Text("Picture")
-            } footer: {
-                Text("Smooth keeps a steady 60 frames per second. Fast motion uses up to 120 for games and video.")
             }
             .listRowBackground(owner.rowBackground)
         }
@@ -1126,20 +1149,25 @@ extension View {
 @MainActor private struct RemoteVideoMenu: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     let settings: RemoteVideoSettings
+    let panel: RemoteDisplayPanel?
     let live: Bool
+    var offeredAVC: Bool? = nil
     let transportHint: String?
     let setCodec: (RemoteVideoPreference) -> Void
     let setUDP: (Bool) -> Void
+    let setSize: (RemoteDisplaySettings.Size) -> Void
+    let setRefreshRate: (RemoteDisplaySettings.RefreshRate) -> Void
 
     private var accent: Color { live ? Color(uiColor: SessionInk.accent) : .accentColor }
+    private var captionColor: Color { live ? Color(uiColor: SessionInk.secondary) : .secondary }
 
-    private func label(_ title: String, value: String) -> some View {
-        let name = Text(title).foregroundStyle(Color.primary)
+    private func label(_ title: String, value: String, disabled: Bool = false) -> some View {
+        let name = Text(title).foregroundStyle(disabled ? captionColor : Color.primary)
         let choice = HStack(spacing: 4) {
             Text(value)
             Image(systemName: "chevron.up.chevron.down").imageScale(.small)
         }
-        .foregroundStyle(accent)
+        .foregroundStyle(disabled ? captionColor : accent)
         return ViewThatFits(in: .horizontal) {
             if !typeSize.isAccessibilitySize {
                 HStack {
@@ -1160,9 +1188,40 @@ extension View {
         .contentShape(Rectangle())
     }
 
+    private func caption(_ text: String) -> some View {
+        Text(text)
+            .font(.footnote)
+            .foregroundStyle(captionColor)
+            .fixedSize(horizontal: false, vertical: true)
+            .multilineTextAlignment(.leading)
+    }
+
+    private func sizeName(_ size: RemoteDisplaySettings.Size) -> String {
+        switch size {
+        case .match: "Match this iPad"
+        case .largerText: "Larger text"
+        case .fullHD: "1920 × 1080"
+        }
+    }
+
+    private func sizeOptionTitle(_ option: RemoteDisplayPanel.SizeOption) -> String {
+        switch option.choice {
+        case .match, .largerText: "\(sizeName(option.choice)) (\(option.width) × \(option.height))"
+        case .fullHD: sizeName(.fullHD)
+        }
+    }
+
+    private func rateName(_ rate: RemoteDisplaySettings.RefreshRate) -> String {
+        switch rate {
+        case .hz60: "60 Hz"
+        case .hz120: "120 Hz"
+        }
+    }
+
     var body: some View {
         let nextConnection = "Applies the next time you connect to this PC."
-        let codec = settings.codec == .compatibility ? "H.264" : "HEVC (recommended)"
+        let avc = settings.codec == .compatibility
+        let codec = avc ? "H.264" : "HEVC (recommended)"
         let transport = settings.usesUDP ? "UDP (recommended)" : "TCP only"
         Menu {
             Picker("Video codec", selection: Binding(get: { settings.codec }, set: setCodec)) {
@@ -1191,19 +1250,74 @@ extension View {
         .accessibilityLabel("Video transport")
         .accessibilityValue(Text(transport))
         .accessibilityHint(Text(transportHint ?? nextConnection))
+
+        if let panel {
+            displayRows(panel)
+        }
+    }
+
+    @ViewBuilder private func displayRows(_ panel: RemoteDisplayPanel) -> some View {
+        let displayHint = RemoteDisplaySettings.hint(live: live)
+        let sizeValue = sizeName(settings.display.size)
+        if !live { Divider() }
+        Menu {
+            Picker("Screen size", selection: Binding(get: { settings.display.size }, set: setSize)) {
+                ForEach(panel.sizes, id: \.choice) { option in
+                    Text(sizeOptionTitle(option)).tag(option.choice)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            label("Screen size", value: sizeValue)
+        }
+        .accessibilityLabel("Screen size")
+        .accessibilityValue(Text(sizeValue))
+        .accessibilityHint(Text(displayHint))
+
+        if panel.refreshRates.contains(.hz120) {
+            let row = settings.refreshRateRow(offeredAVC: offeredAVC)
+            let refreshValue = rateName(row.value)
+            if !live { Divider() }
+            Menu {
+                Picker("Refresh rate", selection: Binding(
+                    get: { row.value },
+                    set: { if !row.disabled { setRefreshRate($0) } }
+                )) {
+                    ForEach(panel.refreshRates, id: \.self) { rate in
+                        Text(rateName(rate)).tag(rate)
+                    }
+                }
+                .pickerStyle(.inline)
+            } label: {
+                label("Refresh rate", value: refreshValue, disabled: row.disabled)
+            }
+            .disabled(row.disabled)
+            .accessibilityLabel("Refresh rate")
+            .accessibilityValue(Text(refreshValue))
+            .accessibilityHint(Text(row.disabled ? "120 Hz needs HEVC." : displayHint))
+
+            if row.disabled {
+                caption("120 Hz needs HEVC.")
+                    .padding(.bottom, live ? 0 : 6)
+            }
+        }
+
+        caption(RemoteDisplaySettings.caption(live: live))
+            .padding(.bottom, live ? 0 : 8)
     }
 }
 
 @MainActor struct SavedRemoteVideoPicker: View {
-    let network: NetworkManager
+    @ObservedObject var network: NetworkManager
     let target: WifiReconnectTarget
     @State private var settings: RemoteVideoSettings?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let settings {
-                RemoteVideoMenu(settings: settings, live: false, transportHint: nil,
-                                setCodec: { update(codec: $0) }, setUDP: { update(udp: $0) })
+                RemoteVideoMenu(settings: settings, panel: network.remoteDisplayPanel, live: false, transportHint: nil,
+                                setCodec: { update(codec: $0) }, setUDP: { update(udp: $0) },
+                                setSize: { update(size: $0) }, setRefreshRate: { update(refreshRate: $0) })
                     .font(.subheadline)
                 Divider()
             }
@@ -1211,9 +1325,13 @@ extension View {
         .onAppear { update() }
     }
 
-    private func update(codec: RemoteVideoPreference? = nil, udp: Bool? = nil) {
+    private func update(codec: RemoteVideoPreference? = nil, udp: Bool? = nil,
+                        size: RemoteDisplaySettings.Size? = nil,
+                        refreshRate: RemoteDisplaySettings.RefreshRate? = nil) {
         guard let endpoint = target.endpoint else { return }
-        network.savedRemoteVideo(for: endpoint, setting: codec, udp: udp) { settings = $0 }
+        network.savedRemoteVideo(for: endpoint, setting: codec, udp: udp, size: size, refreshRate: refreshRate) {
+            settings = $0
+        }
     }
 }
 
@@ -1223,9 +1341,12 @@ extension View {
 
     var body: some View {
         if let video = network.remoteVideo, network.isRemoteControlSession {
-            RemoteVideoMenu(settings: video.settings, live: true, transportHint: video.transportHint,
+            RemoteVideoMenu(settings: video.settings, panel: network.remoteDisplayPanel, live: true,
+                            offeredAVC: video.offeredAVC, transportHint: video.transportHint,
                             setCodec: { network.setRemoteVideoPreference($0, generation: video.generation, confirm: confirm) },
-                            setUDP: { network.setRemoteUDP($0, generation: video.generation) })
+                            setUDP: { network.setRemoteUDP($0, generation: video.generation) },
+                            setSize: { network.setRemoteDisplaySize($0, generation: video.generation, confirm: confirm) },
+                            setRefreshRate: { network.setRemoteRefreshRate($0, generation: video.generation, confirm: confirm) })
             Text(video.status)
                 .font(.footnote)
                 .foregroundStyle(Color(uiColor: SessionInk.secondary))

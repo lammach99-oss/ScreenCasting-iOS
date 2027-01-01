@@ -454,6 +454,57 @@ final class AdaptiveMediaProtocolTests: XCTestCase {
         return baseline
     }
 
+    func testRemotePolicyUsesNegotiatedRateAndChecksItsWireMaximum() throws {
+        var caps = bytes(try XCTUnwrap(try fixtures()["94"]))
+        for mask: UInt8 in [7, 3] {
+            caps[48] = mask
+            let packet = try XCTUnwrap(AdaptiveMediaProtocol.decode(type: 94, data: caps, allowRemote120: true))
+            var state = try manualBaselineState(owner: 1)
+            state.storeLittleEndian(UInt16(mask == 7 ? 1200 : 600), at: 80)
+            let baseline = try XCTUnwrap(AdaptiveMediaProtocol.decode(type: 96, data: state)?.effective)
+            for auto in [true, false] {
+                var session = AdaptiveMediaSession(owner: 1, nonce: 4, remote: true)
+                XCTAssertTrue(session.acceptCapabilities(packet))
+                XCTAssertTrue(session.receiveState(baseline))
+                let policy = try XCTUnwrap(session.makePolicy(auto: auto, manualBps: 12_000_000, game: false))
+                XCTAssertEqual(Array(policy.encoded[40...42]), [auto ? 2 : 0, 0, 1])
+                XCTAssertEqual(Array(policy.encoded[56...59]), mask == 7 ? [44, 1, 176, 4] : [44, 1, 88, 2])
+                XCTAssertEqual(AdaptiveMediaProtocol.decode(type: 95, data: policy.encoded, allowRemote120: mask == 7), policy)
+                var high = policy.encoded
+                high.storeLittleEndian(UInt16(1200), at: 58)
+                XCTAssertNil(AdaptiveMediaProtocol.decode(type: 95, data: high))
+                high[42] = 0
+                high.storeLittleEndian(UInt32(3_000_000), at: 48)
+                XCTAssertNil(AdaptiveMediaProtocol.decode(type: 95, data: high, allowRemote120: true))
+                high[41] = 1
+                XCTAssertNotNil(AdaptiveMediaProtocol.decode(type: 95, data: high))
+            }
+        }
+    }
+
+    func testRemoteDisplayCadenceUsesAppliedQualityAndRestoresCastingMode() throws {
+        var caps = bytes(try XCTUnwrap(try fixtures()["94"]))
+        caps[48] |= 4
+        XCTAssertNil(AdaptiveMediaProtocol.decode(type: 94, data: caps))
+        let packet = try XCTUnwrap(AdaptiveMediaProtocol.decode(type: 94, data: caps, allowRemote120: true))
+        var cadence = PresentationCadencePolicy()
+        for rate: UInt16 in [600, 1200, 600] {
+            var session = AdaptiveMediaSession(owner: 1, nonce: 4, remote: true)
+            XCTAssertTrue(session.acceptCapabilities(packet))
+            XCTAssertNil(session.applied)
+            var state = try manualBaselineState(owner: 1)
+            state.storeLittleEndian(rate, at: 80)
+            let value = try XCTUnwrap(AdaptiveMediaProtocol.decode(type: 96, data: state)?.effective)
+            XCTAssertTrue(session.receiveState(value))
+            let mode = PresentationCadenceMode.resolve(castingGame: false, remoteFPS: session.applied?.fps)
+            XCTAssertEqual(cadence.refresh(maximumPanelFPS: 120, mode: mode).targetFPS, Int(rate) / 10)
+            XCTAssertEqual(cadence.targetFPS(maximumPanelFPS: 60, mode: mode), 60)
+        }
+        XCTAssertEqual(PresentationCadenceMode.resolve(castingGame: true, remoteFPS: 60), .office)
+        XCTAssertEqual(PresentationCadenceMode.resolve(castingGame: false, remoteFPS: nil), .office)
+        XCTAssertEqual(PresentationCadenceMode.resolve(castingGame: true, remoteFPS: nil), .game)
+    }
+
     func testSliderClearsLegacyAutoThroughTheNegotiatedPolicyAndWaitsForItsRevision() throws {
         let both = ClientStreamSettingsPreference.normalized(bitrateMbps: 20, audioEnabled: false, adaptiveBitrateEnabled: true)
         let edit = try XCTUnwrap(BitrateSliderState.automatic.move(to: 38, audioEnabled: false))

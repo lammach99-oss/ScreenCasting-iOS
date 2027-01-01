@@ -5,6 +5,161 @@ import XCTest
 @testable import iPadCasting
 
 final class RemoteFeatureCodecTests: XCTestCase {
+    func testRemoteDisplayWaitsForResultBeforeSettingsAndKeepsAVCOfferAlive() throws {
+        let panel = try XCTUnwrap(RemoteDisplayPanel(width: 2388, height: 1668, maximumFPS: 120))
+        for avc in [false, true] {
+            for flags: UInt16 in [0x4000, 0x4004, 0x400c] {
+                var f = RemoteFeatureNegotiation()
+                XCTAssertTrue(f.begin(now: 0, offerAVC: avc, panel: panel))
+                let ping = Data(count: 16)
+                f.recordProbe(ping, clipboard: false)
+                XCTAssertEqual(f.consumeProbeReply(ping), false)
+                XCTAssertTrue(f.waitingForDisplay)
+                XCTAssertNotNil(f.pong(flags: flags, now: 1, requestRemoteFiles: true))
+                if flags == 0x4000 {
+                    XCTAssertFalse(f.waitingForDisplay)
+                    XCTAssertEqual(f.nextPongDeadline, 6)
+                    continue
+                }
+                XCTAssertEqual(f.nextPongDeadline, 9)
+                XCTAssertFalse(f.expire(now: 8.99))
+                XCTAssertTrue(f.waitingForDisplay)
+                XCTAssertEqual(f.offeringAVC, avc)
+                var late = f
+                let reply = RemoteFeaturesMessage(features: avc ? 0x04000003 : 3).encode()
+                XCTAssertTrue(f.result(flags: 0, payload: reply, now: 8.99))
+                XCTAssertFalse(f.waitingForDisplay)
+                XCTAssertEqual(f.selectedAVC, avc)
+                XCTAssertFalse(late.expire(now: 9))
+                XCTAssertFalse(late.waitingForDisplay)
+                XCTAssertTrue(late.resultTimedOut)
+                XCTAssertEqual(late.blocksLegacyControls, avc)
+                XCTAssertFalse(late.expire(now: 19))
+                XCTAssertFalse(late.blocksLegacyControls)
+            }
+        }
+    }
+
+    func testRemoteDisplayEchoSelectsExactRequestAndOnlyShortResults() throws {
+        let panel = try XCTUnwrap(RemoteDisplayPanel(width: 2048, height: 2732, maximumFPS: 120))
+        let ping = Data(count: 16)
+        let bit: UInt64 = 1 << 34
+        for flags: UInt16 in [0x4000, 0x4004, 0x4008, 0x400c] {
+            var f = RemoteFeatureNegotiation(requestedFeatures: bit | 3)
+            XCTAssertTrue(f.begin(now: 0, panel: panel))
+            XCTAssertEqual(f.recordProbe(ping, clipboard: true), 0x480c)
+            XCTAssertNil(f.consumeProbeReply(Data([1])))
+            XCTAssertEqual(f.consumeProbeReply(ping), true)
+            let request = try XCTUnwrap(f.pong(flags: flags, now: 1))
+            let sized = flags != 0x4000
+            let result = RemoteFeaturesMessage(features: sized ? bit | 3 : 3).encode()
+            var expected = result
+            if sized { expected.append(contentsOf: [0xac, 0x0a, 0, 8]) }
+            if flags & 8 != 0 { expected.append(contentsOf: [60, 0, 0, 0]) }
+            XCTAssertEqual(request, expected)
+            XCTAssertNil(f.pong(flags: flags, now: 1))
+            XCTAssertNil(f.consumeProbeReply(ping))
+            var bad = f
+            XCTAssertFalse(bad.result(flags: 0, payload: result + Data(count: 4)))
+            XCTAssertTrue(f.result(flags: 0, payload: result))
+        }
+    }
+
+    func testRemoteDisplayRequiresClassicPanelAndTimelyMatchedProbe() throws {
+        let panel = try XCTUnwrap(RemoteDisplayPanel(width: 2388, height: 1668, maximumFPS: 120))
+        let ping = Data(count: 16)
+        for staged in [false, true] {
+            var f = staged ? RemoteFeatureNegotiation.targetSession() : RemoteFeatureNegotiation()
+            XCTAssertTrue(f.begin(now: 0, panel: staged ? panel : nil))
+            XCTAssertEqual(f.recordProbe(ping, clipboard: false), 0x4000)
+            XCTAssertEqual(f.consumeProbeReply(ping), false)
+            let bytes = try XCTUnwrap(f.pong(flags: 0x400c, now: 1))
+            XCTAssertEqual(bytes.count, 16)
+            XCTAssertEqual(bytes.loadLittleEndian(UInt64.self, at: 8) & (1 << 34), 0)
+        }
+        var f = RemoteFeatureNegotiation()
+        XCTAssertTrue(f.begin(now: 0, panel: panel))
+        var unmarked = f
+        XCTAssertEqual(unmarked.pong(flags: 0x400c, now: 1)?.count, 16)
+        XCTAssertEqual(f.recordProbe(ping, clipboard: false), 0x400c)
+        var legacy = f
+        XCTAssertEqual(legacy.consumeProbeReply(ping), false)
+        XCTAssertNil(legacy.pong(flags: 12, now: 1))
+        XCTAssertNil(legacy.pong(flags: 0x400c, now: 1))
+        XCTAssertTrue(f.expire(now: 2))
+        XCTAssertFalse(f.expire(now: 4))
+        XCTAssertNil(f.consumeProbeReply(ping))
+        XCTAssertNil(f.pong(flags: 0x400c, now: 4))
+    }
+
+    func testRemoteDisplayRateUsesActualOfferWithoutChangingSavedChoice() throws {
+        let display = RemoteDisplaySettings(size: .largerText, refreshRate: .hz120)
+        for (maximum, avc, hz) in [(120, false, 120), (119, false, 60), (120, true, 60)] {
+            let panel = try XCTUnwrap(RemoteDisplayPanel(width: 2388, height: 1668, maximumFPS: maximum))
+            var f = RemoteFeatureNegotiation()
+            XCTAssertTrue(f.begin(now: 0, offerAVC: avc, panel: panel))
+            let ping = Data(count: 16)
+            XCTAssertEqual(f.recordProbe(ping, clipboard: true, requestRealtimeVideo: true), avc ? 0x680c : 0x480c)
+            XCTAssertEqual(f.consumeProbeReply(ping), true)
+            let request = try XCTUnwrap(f.pong(flags: 0x680c, now: 1, requestRealtimeVideo: true, display: display))
+            XCTAssertEqual(Array(request.suffix(8)), [0x40, 6, 0x60, 4, UInt8(hz), 0, 0, 0])
+            XCTAssertNotEqual(request.loadLittleEndian(UInt64.self, at: 8) & (1 << 34), 0)
+            XCTAssertFalse(f.allowRemote120)
+            XCTAssertTrue(f.result(flags: 0, payload: RemoteFeaturesMessage(features: (1 << 34) | 3).encode()))
+            XCTAssertEqual(f.allowRemote120, hz == 120)
+            XCTAssertEqual(display.refreshRate, .hz120)
+        }
+    }
+
+    func testRefreshRateRowUsesSavedCodecUntilTheConnectionOfferIsKnown() {
+        let settings = RemoteVideoSettings(display: .init(refreshRate: .hz120), codec: .compatibility, prefersUDP: false)
+        XCTAssertTrue(settings.refreshRateRow().disabled)
+        XCTAssertEqual(settings.refreshRateRow().value, .hz60)
+        XCTAssertTrue(settings.refreshRateRow(offeredAVC: true).disabled)
+        XCTAssertEqual(settings.refreshRateRow(offeredAVC: true).value, .hz60)
+        let fallback = settings.refreshRateRow(offeredAVC: settings.codec.offersAVC { false })
+        XCTAssertFalse(fallback.disabled)
+        XCTAssertEqual(fallback.value, .hz120)
+        XCTAssertEqual(settings.display.refreshRate, .hz120)
+    }
+
+    func testRemoteDisplayChoicesUseLandscapePixelsAndPanelLimit() throws {
+        let wide = try XCTUnwrap(RemoteDisplayPanel(width: 1668, height: 2388, maximumFPS: 120))
+        let tall = try XCTUnwrap(RemoteDisplayPanel(width: 2732, height: 2048, maximumFPS: 60))
+        XCTAssertEqual(wide.sizes.map(\.choice), [.match, .largerText, .fullHD])
+        XCTAssertEqual(wide.sizes.map(\.width), [2388, 1600, 1920])
+        XCTAssertEqual(wide.sizes.map(\.height), [1668, 1120, 1080])
+        XCTAssertEqual(tall.sizes.map(\.height), [2048, 1200, 1080])
+        XCTAssertEqual(wide.refreshRates.map(\.rawValue), [60, 120])
+        XCTAssertEqual(tall.refreshRates.map(\.rawValue), [60])
+        XCTAssertNil(RemoteDisplayPanel(width: 2388, height: 1668, maximumFPS: 0))
+        XCTAssertNil(RemoteDisplayPanel(width: 0, height: 2, maximumFPS: 60))
+        XCTAssertNil(RemoteDisplayPanel(width: 2, height: 16385, maximumFPS: 60))
+    }
+
+    func testRemoteDisplayCaptionWarnsOnlyForLiveChanges() {
+        XCTAssertEqual(RemoteDisplaySettings.caption(live: false), "Used when the PC has no monitor.")
+        XCTAssertEqual(RemoteDisplaySettings.caption(live: true), "Used when the PC has no monitor. Changing it reconnects.")
+    }
+
+    func testRemoteDisplaySettingsAreIndependentPerPCAndDefaultForOldData() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let a = Data([1]), b = Data([2])
+        func load(_ id: Data) -> RemoteDisplaySettings {
+            RemoteDisplaySettings.load(hostID: id, defaults: defaults)
+        }
+        XCTAssertEqual(load(a).size, .match)
+        XCTAssertEqual(load(a).refreshRate, .hz60)
+        RemoteDisplaySettings.save(size: .largerText, hostID: a, defaults: defaults)
+        RemoteDisplaySettings.save(refreshRate: .hz120, hostID: a, defaults: defaults)
+        XCTAssertEqual(load(a), RemoteDisplaySettings(size: .largerText, refreshRate: .hz120))
+        XCTAssertEqual(load(b), RemoteDisplaySettings())
+        RemoteDisplaySettings.remove(hostID: a, defaults: defaults)
+        XCTAssertEqual(load(a), RemoteDisplaySettings())
+    }
+
     func testTargetIDRRequiresAllParameterSetsBeforePictureInBothFramings() {
         for prefixed in [true, false] {
             func picture(_ types: [UInt8]) -> Bool {
@@ -1611,6 +1766,9 @@ final class RemoteFeatureCodecTests: XCTestCase {
                 network.networkQueueForTesting.sync {}
                 XCTAssertEqual(network.wifiLifecycleSnapshotForTesting().authenticatedGeneration == owner.generation, offer != id)
             }
+            // The receive folder is shared. Wait until this transfer has let go of it.
+            network.stopForTesting()
+            manager.drainRemoteIOForTesting()
         }
     }
 

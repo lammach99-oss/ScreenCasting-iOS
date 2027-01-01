@@ -671,17 +671,88 @@ enum RemoteVideoPreference: String {
     }
 }
 
+private func hostSettingKey(_ setting: String, hostID: Data, remote: Bool = false) -> String {
+    let prefix = remote ? "ScreenCasting.client.remoteHostSettings.v1." : "ScreenCasting.client.hostSettings.v1."
+    return prefix + hostID.base64EncodedString() + "." + setting
+}
+
+struct RemoteDisplaySettings: Equatable {
+    enum Size: String, CaseIterable { case match, largerText, fullHD }
+    enum RefreshRate: Int { case hz60 = 60, hz120 = 120 }
+
+    var size: Size = .match
+    var refreshRate: RefreshRate = .hz60
+
+    static func caption(live: Bool) -> String {
+        live ? "Used when the PC has no monitor. Changing it reconnects." : "Used when the PC has no monitor."
+    }
+
+    static func hint(live: Bool) -> String {
+        live ? "Changing the display reconnects to this PC." : "Applies the next time you connect to this PC."
+    }
+
+    static func load(hostID: Data, defaults: UserDefaults) -> Self {
+        let size = defaults.string(forKey: hostSettingKey("DisplaySize", hostID: hostID, remote: true))
+        let hz = defaults.integer(forKey: hostSettingKey("DisplayHz", hostID: hostID, remote: true))
+        return Self(size: size.flatMap(Size.init(rawValue:)) ?? .match, refreshRate: RefreshRate(rawValue: hz) ?? .hz60)
+    }
+
+    static func save(size: Size? = nil, refreshRate: RefreshRate? = nil, hostID: Data, defaults: UserDefaults) {
+        if let size { defaults.set(size.rawValue, forKey: hostSettingKey("DisplaySize", hostID: hostID, remote: true)) }
+        if let refreshRate { defaults.set(refreshRate.rawValue, forKey: hostSettingKey("DisplayHz", hostID: hostID, remote: true)) }
+    }
+
+    static func remove(hostID: Data, defaults: UserDefaults) {
+        for key in ["DisplaySize", "DisplayHz"] {
+            defaults.removeObject(forKey: hostSettingKey(key, hostID: hostID, remote: true))
+        }
+    }
+}
+
+struct RemoteDisplayPanel {
+    typealias SizeOption = (choice: RemoteDisplaySettings.Size, width: UInt16, height: UInt16)
+    private let width: UInt16, height: UInt16
+    private let maximumFPS: Int
+
+    init?(width: Int, height: Int, maximumFPS: Int) {
+        guard (1...16384).contains(width), (1...16384).contains(height), maximumFPS > 0 else { return nil }
+        self.width = UInt16(max(width, height))
+        self.height = UInt16(min(width, height))
+        self.maximumFPS = maximumFPS
+    }
+
+    func pixels(for choice: RemoteDisplaySettings.Size) -> SizeOption {
+        switch choice {
+        case .match: return (choice, width, height)
+        case .largerText:
+            let aspect = Double(width) / Double(height)
+            return (choice, 1600, abs(aspect - 1600.0 / 1200) <= abs(aspect - 1600.0 / 1120) ? 1200 : 1120)
+        case .fullHD: return (choice, 1920, 1080)
+        }
+    }
+
+    var sizes: [SizeOption] { RemoteDisplaySettings.Size.allCases.map(pixels(for:)) }
+    var refreshRates: [RemoteDisplaySettings.RefreshRate] { maximumFPS >= 120 ? [.hz60, .hz120] : [.hz60] }
+}
+
 struct RemoteVideoSettings {
+    let display: RemoteDisplaySettings
     let codec: RemoteVideoPreference
     let prefersUDP: Bool
     var usesUDP: Bool { prefersUDP }
+
+    func refreshRateRow(offeredAVC: Bool? = nil) -> (value: RemoteDisplaySettings.RefreshRate, disabled: Bool) {
+        let disabled = offeredAVC ?? (codec == .compatibility)
+        return (disabled ? .hz60 : display.refreshRate, disabled)
+    }
 }
 
 enum ClientStreamSettingsStore {
     static func remoteVideoSettings(hostID: Data, defaults: UserDefaults = .standard) -> RemoteVideoSettings {
         let key = hostSettingKey("VideoUDP", hostID: hostID, remote: true)
         let udp = defaults.object(forKey: key) as? Bool ?? RemoteUdpLane.preferred(in: defaults)
-        return RemoteVideoSettings(codec: remoteVideo(hostID: hostID, defaults: defaults), prefersUDP: udp)
+        return RemoteVideoSettings(display: .load(hostID: hostID, defaults: defaults),
+                                   codec: remoteVideo(hostID: hostID, defaults: defaults), prefersUDP: udp)
     }
 
     static func saveRemoteUDP(_ enabled: Bool, hostID: Data, defaults: UserDefaults = .standard) {
@@ -696,6 +767,7 @@ enum ClientStreamSettingsStore {
     static func saveRemoteVideo(_ value: RemoteVideoPreference?, hostID: Data, defaults: UserDefaults = .standard) {
         defaults.set(value?.rawValue, forKey: hostSettingKey("VideoCodec", hostID: hostID, remote: true))
         if value == nil {
+            RemoteDisplaySettings.remove(hostID: hostID, defaults: defaults)
             defaults.removeObject(forKey: hostSettingKey("VideoUDP", hostID: hostID, remote: true))
         }
     }
@@ -714,11 +786,6 @@ enum ClientStreamSettingsStore {
 
     // Keep structural Auto consent scoped to the paired PC across routes.
     // The former app-wide flag cannot identify which PC the user chose.
-    private static func hostSettingKey(_ setting: String, hostID: Data, remote: Bool = false) -> String {
-        let prefix = remote ? "ScreenCasting.client.remoteHostSettings.v1." : "ScreenCasting.client.hostSettings.v1."
-        return prefix + hostID.base64EncodedString() + "." + setting
-    }
-
     static func loadAutoQuality(hostID: Data, remote: Bool = false, defaults: UserDefaults = .standard) -> Bool {
         defaults.bool(forKey: hostSettingKey("autoQuality", hostID: hostID, remote: remote))
     }
