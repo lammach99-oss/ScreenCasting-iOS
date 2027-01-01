@@ -187,6 +187,96 @@ final class CaptureTargetIntegrationTests: XCTestCase {
         XCTAssertEqual(network.captureTargetState.confirmedCurrentId, 14)
     }
 
+    @MainActor func testManualRateAfterRenderKeepsVideoAndInput() async throws {
+        for rtp in [false, true] {
+            try await checkManualRate(rtp: rtp, usb: false, beforeRender: false)
+        }
+    }
+
+    @MainActor func testLateEchoAndManualRateBeforeRenderWaitForNewSource() async throws {
+        try await checkManualRate(rtp: false, usb: false, beforeRender: true)
+        try await checkManualRate(rtp: true, usb: false, beforeRender: true)
+        try await checkManualRate(rtp: false, usb: true, beforeRender: true)
+    }
+
+    @MainActor private func checkManualRate(rtp: Bool, usb: Bool, beforeRender: Bool) async throws {
+        let network = NetworkManager()
+        defer { network.stopForTesting() }
+        var modes: [Data] = [], decoded: [(UInt32, UInt64)] = []
+        network.controlSendForAudioTesting = { bytes, done in
+            if bytes[5] == WireMessageType.pipelineMode.rawValue { modes.append(Data(bytes.dropFirst(16))) }
+            done(nil)
+        }
+        network.captureTargetScheduleForTesting = { _, _ in }
+        network.captureTargetDecodeForTesting = { _, sequence, owner in decoded.append((sequence, owner)) }
+        network.realtimeAudioPlaybackForTesting = { _ in }
+        let peer = usb ? network.commitCastingClipboardRouteForTesting(usb: true, tls: true)
+                       : network.simulateCommittedWifiSessionForTesting(mode: rtp ? RealtimeTransportMode.wifiRTP : RealtimeTransportMode.legacyTLS)
+        if !usb { network.beginTransferWriterForTesting() }
+        func receive(_ type: WireMessageType, _ payload: Data, flags: UInt16 = 0, sequence: UInt32 = 0) {
+            network.receiveCaptureTargetWireForTesting(type: type, payload: payload, flags: flags,
+                sequence: sequence, generation: peer.generation, connection: peer.connection)
+        }
+        func video(_ sequence: UInt32, idr: Bool) {
+            if rtp {
+                network.receiveCaptureTargetVideoForTesting(Data([1]), sequence: sequence, isIDR: idr,
+                    generation: peer.generation, connection: peer.connection)
+            } else { receive(.video, Data([1]), flags: idr ? 3 : 2, sequence: sequence) }
+        }
+        let physical = !beforeRender
+        receive(.displayCapabilities, Self.modes, flags: beforeRender ? 0x7c00 : 0x7c40)
+        receive(.mirrorState, try Self.mode(revision: 1, epoch: 4, physical: !physical))
+        receive(.sourceCatalogue, Self.catalogue(revision: 3, current: physical ? 1 : 4, epoch: 4))
+        await drain(network)
+        XCTAssertFalse(network.adaptiveQualityAvailable)
+        network.setDesiredPipelineMode(.game)
+        await drain(network)
+        XCTAssertEqual(modes.last, PipelineMode.game.encode())
+        modes.removeAll()
+        network.requestCaptureTarget(physical ? 4 : 1, catalogue: try XCTUnwrap(network.captureTargetState.catalogue))
+        await drain(network)
+        receive(.sourceSwitchResult, Self.result(status: 9, revision: 3))
+        if beforeRender {
+            receive(.pipelineMode, PipelineMode.game.encode())
+            network.setDesiredPipelineMode(.office)
+            await drain(network)
+            XCTAssertTrue(network.captureTargetState.pending?.accepted == true)
+            XCTAssertTrue(modes.isEmpty)
+        }
+        video(10, idr: true)
+        XCTAssertTrue(decoded.isEmpty)
+        receive(.sourceCatalogue, Self.catalogue(revision: 4, current: physical ? 14 : 11, virtualId: 11, physicalId: 14))
+        receive(.mirrorState, try Self.mode(revision: 2, epoch: 5, physical: physical))
+        receive(.sourceSwitchResult, Self.result(kind: physical ? 1 : 0, current: physical ? 14 : 11))
+        let owner = try XCTUnwrap(decoded.first?.1)
+        if beforeRender {
+            network.setDesiredPipelineMode(.game)
+            await drain(network)
+            XCTAssertTrue(modes.isEmpty)
+            XCTAssertTrue(network.captureTargetState.inputBlocked)
+            XCTAssertFalse(network.permitsLegacyVirtualInput)
+        }
+        network.recordRenderCompletion(sequence: 10, generation: owner)
+        await drain(network)
+        if physical {
+            receive(.mirrorState, try Self.mode(revision: 3, epoch: 5, physical: true, active: true))
+            network.setDesiredPipelineMode(.office)
+            await drain(network)
+        }
+        let rate: PipelineMode = beforeRender ? .game : .office
+        XCTAssertEqual(modes, [rate.encode()])
+        receive(.pipelineMode, rate.encode())
+        receive(.sourceCatalogue, Self.catalogue(revision: 5, current: physical ? 24 : 21, virtualId: 21, physicalId: 24))
+        video(11, idr: false)
+        video(12, idr: true)
+        await drain(network)
+        XCTAssertEqual(decoded.map { $0.0 }, [10, 11, 12])
+        XCTAssertEqual(decoded.last?.1, owner)
+        XCTAssertFalse(network.captureTargetState.inputBlocked)
+        if physical { XCTAssertNotNil(network.mirrorTicketAtRegistration) }
+        else { XCTAssertTrue(network.permitsLegacyVirtualInput) }
+    }
+
     @MainActor func testUSBModeEchoKeepsPresentedExtendDecoderInBothDirections() async throws {
         let network = NetworkManager()
         defer { network.stopForTesting() }
@@ -563,10 +653,15 @@ final class CaptureTargetIntegrationTests: XCTestCase {
         let decoder=try XCTUnwrap(network.captureTargetDecoderForTesting)
         let golden=CaptureTargetProtocolTests.bytes("53435354010800101800000000000000020000000000000005000000000000000600000000000000")
         XCTAssertTrue(writes.contains(golden))
+        let start = writes.count
+        network.setDesiredPipelineMode(.game)
+        await drain(network)
+        XCTAssertFalse(writes.dropFirst(start).contains { $0[5] == WireMessageType.pipelineMode.rawValue })
         let recoveryTimers=timers.filter { $0.0 >= 1 && $0.0 <= 5 }.suffix(5)
         XCTAssertEqual(recoveryTimers.map { $0.0 }, [1,2,3,4,5])
         for (_, callback) in recoveryTimers { network.networkQueueForTesting.sync { callback() };await drain(network) }
         XCTAssertEqual(writes.filter { $0 == golden }.count, 5)
+        XCTAssertEqual(writes.dropFirst(start).filter { $0[5] == WireMessageType.pipelineMode.rawValue }.count, 1)
         XCTAssertTrue(network.captureTargetState.unknownOutcome);XCTAssertTrue(network.captureTargetState.inputBlocked)
         network.recordRenderCompletion(sequence: 0, generation: decoder)
         receive(.sourceSwitchResult, Self.result());await drain(network)

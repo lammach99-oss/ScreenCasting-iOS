@@ -622,9 +622,8 @@ struct InternetWakeDraft {
         dismiss()
     }
 
-    var body: some View {
-        NavigationStack {
-            Form {
+    private var wakeForm: some View {
+        Form {
                 Section {
                     fieldRow(
                         "Address",
@@ -696,23 +695,29 @@ struct InternetWakeDraft {
                     } label: {
                         Text("Remove setting")
                             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
                     .disabled(!canRemove)
                 }
-            }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            wakeForm
             .formStyle(.grouped)
             .scrollDismissesKeyboard(.interactively)
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 0) {
                     Divider()
                     Button { save(wake: true) } label: {
-                        Label("Wake Up", systemImage: "power")
+                        Label("Wake PC", systemImage: "power")
                             .font(.headline)
-                            .frame(maxWidth: .infinity)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
-                    .frame(minHeight: 44)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 12)
                 }
@@ -734,11 +739,14 @@ struct InternetWakeDraft {
                     }
                 }
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button { dismiss() } label: {
+                        Text("Cancel").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { save(wake: false) }
-                        .fontWeight(.semibold)
+                    Button { save(wake: false) } label: {
+                        Text("Save").fontWeight(.semibold).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                    }
                 }
             }
             .alert("Which address should I use?", isPresented: $showingAddressHelp) {
@@ -756,13 +764,14 @@ struct InternetWakeDraft {
                 .font(typeSize >= .xLarge ? Font.subheadline.weight(.semibold) : Font.body)
                 .foregroundStyle(.primary)
                 .fixedSize(horizontal: typeSize < .xLarge, vertical: typeSize >= .xLarge)
+                .frame(minWidth: 44, minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
                 .onTapGesture { focusedField = target }
             if target == .host {
                 Button { showingAddressHelp = true } label: {
                     Image(systemName: "info.circle")
                         .font(.subheadline)
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(DesignTokens.Colors.accent)
                         .padding(.leading, 6)
                         .frame(minWidth: 44, minHeight: 44, alignment: .leading)
                         .contentShape(Rectangle())
@@ -815,7 +824,7 @@ struct InternetWakeDraft {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .font(.caption)
-                .foregroundStyle(.red)
+                .foregroundStyle(DesignTokens.Colors.danger)
             }
         }
         .padding(.vertical, 2)

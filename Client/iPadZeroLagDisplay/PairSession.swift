@@ -144,13 +144,83 @@ import SwiftUI
         store.save(first: first, second: second, selected: model.selected)
     }
 
-    func remove(scene: String) {
-        guard let focus, focus.model.surfaceOwner == scene else { return }
+    fileprivate func remove(scene: String, focus: FocusCoordinator, check: PairRemovalCheck) -> Bool {
+        guard self.focus === focus, focus.model.surfaceOwner == scene,
+              focus.model[.one].ticket == check.firstTicket, focus.model[.two].ticket == check.secondTicket,
+              focus.primary.allowsTransferStop(check.one), focus.secondary.allowsTransferStop(check.two) else { return false }
+        // The selected PC goes last: if the other one refuses, the selected PC keeps its file access.
+        let slots: [SlotOrdinal] = focus.model.selected == .one ? [.two, .one] : [.one, .two]
+        for slot in slots {
+            let stop = slot == .one ? check.one : check.two
+            let epoch = slot == .one ? check.firstTicket.epoch : check.secondTicket.epoch
+            guard focus.manager(slot).cancelFileSlotFocus(epoch: epoch, confirmed: stop) else { return false }
+        }
         if let second = focus.model[.two].peer { store.forget(second) }
         focus.endPair(scene: scene)
         self.focus = nil
         authenticatedGenerations.removeAll()
         names.removeAll()
         activeScenes.removeAll()
+        return true
+    }
+}
+
+struct PairRemovalCheck {
+    let firstTicket: SlotTicket
+    let secondTicket: SlotTicket
+    let one: NetworkManager.TransferStopCheck
+    let two: NetworkManager.TransferStopCheck
+    let secondName: String
+    let message: String?
+
+    @MainActor init(focus: FocusCoordinator) {
+        firstTicket = focus.model[.one].ticket
+        secondTicket = focus.model[.two].ticket
+        one = focus.manager(.one).transferStopCheck()
+        two = focus.manager(.two).transferStopCheck()
+        let names = PhonePCNameStore().all
+        func displayName(_ slot: SlotOrdinal) -> String {
+            PhonePCNameStore.title(defaultTitle: PairSession.shared.name(slot),
+                                   pin: focus.model[slot].peer?.fingerprint, names: names)
+        }
+        secondName = displayName(.two)
+        message = Self.promptText(one: one, two: two, first: displayName(.one), second: secondName)
+    }
+
+    static func promptText(one: NetworkManager.TransferStopCheck, two: NetworkManager.TransferStopCheck,
+                           first: String, second: String) -> String? {
+        let lines = [one.message.map { "\(first) — \($0)" }, two.message.map { "\(second) — \($0)" }].compactMap { $0 }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
+}
+
+@MainActor struct RemoveSecondPCButton: View {
+    let focus: FocusCoordinator
+    let scene: String
+    var onRemoved: () -> Void = {}
+    @State private var prompt: PairRemovalCheck?
+
+    var body: some View {
+        Button("Remove second PC", role: .destructive) {
+            let check = PairRemovalCheck(focus: focus)
+            if check.message != nil { prompt = check } else { remove(check) }
+        }
+        .confirmationDialog("Remove \(prompt?.secondName ?? PairSession.shared.name(.two))?", isPresented: Binding(
+            get: { prompt != nil }, set: { if !$0 { prompt = nil } }),
+            titleVisibility: .visible, presenting: prompt) { check in
+                Button("Remove second PC", role: .destructive) { remove(check) }
+                Button("Cancel", role: .cancel) {}
+            } message: { check in Text(check.message ?? "The connection or transfer changed.") }
+    }
+
+    private func remove(_ check: PairRemovalCheck) {
+        if PairSession.shared.remove(scene: scene, focus: focus, check: check) {
+            onRemoved()
+        } else {
+            DispatchQueue.main.async {
+                guard PairSession.shared.focus === focus, focus.model.surfaceOwner == scene else { return }
+                prompt = PairRemovalCheck(focus: focus)
+            }
+        }
     }
 }

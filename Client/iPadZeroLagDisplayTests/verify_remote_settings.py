@@ -10,6 +10,70 @@ def read(name):
     return (APP / name).read_text(encoding='utf-8')
 
 class RemoteSettingsChecks(unittest.TestCase):
+    def test_live_settings_preserve_session_and_captured_origin(self):
+        view = read("ContentView.swift")
+        self.assertIn("@State private var settingsRequest: SettingsRequest?", view)
+        self.assertIn(".fullScreenCover(item: settingsBinding(.home)", view)
+        self.assertIn(".sheet(item: settingsBinding(.session)", view)
+        self.assertNotIn("$isSettingsPresented", view)
+        self.assertIn("inSession: request.origin == .session", view)
+        self.assertIn("TransferCenterSheet(networkManager: networkManager, inSession: true)", view)
+        self.assertIn("_staysDark = State(initialValue: inSession ?? networkManager.isConnected)",
+                      read("DataTransfer/TransferCenterSheet.swift"))
+
+    def test_live_quality_and_phone_settings_identify_the_selected_pc(self):
+        view = read("ContentView.swift")
+        self.assertIn(r".environment(\.sessionPCName, shownName)", view)
+        self.assertIn(r".environment(\.sessionPCName, request.name)", view)
+        self.assertIn("networkManager.hostFingerprint", view.split("private var sessionPCName:", 1)[1].split("\n    }", 1)[0])
+        settings = read("SettingsView.swift")
+        self.assertIn(r"@Environment(\.sessionPCName)", settings)
+        self.assertIn("owner.sessionPCName", settings.split("struct StreamSection:", 1)[1].split("struct ClipboardSection:", 1)[0])
+        self.assertNotIn("This PC — Remote control", settings)
+
+    def test_split_accounts_for_detail_width_and_accessibility_type(self):
+        view = read("SettingsView.swift")
+        self.assertIn("SettingsLayout.usesSplit(width: proxy.size.width", view)
+        self.assertIn("accessibility: typeSize.isAccessibilitySize", view)
+        sidebar = view.split("struct PadSettingsSidebar:", 1)[1].split("struct FocusedForm", 1)[0]
+        self.assertLess(sidebar.index("ScrollView"), sidebar.index('Text("Settings")'))
+
+    def test_legacy_bitrate_is_only_in_casting_advanced(self):
+        settings = read("SettingsView.swift")
+        stream = settings.split("struct StreamSection:", 1)[1].split("struct ClipboardSection:", 1)[0]
+        self.assertNotIn('Text("Automatic bitrate")', stream)
+        self.assertIn("AdaptiveQualityControls(", stream)
+        advanced = settings.split("struct AdvancedSection:", 1)[1].split("struct AdaptiveQualityControls:", 1)[0]
+        self.assertIn("if !owner.phone && owner.supportsAudioAndAuto", advanced)
+        self.assertIn('Text("Automatic bitrate")', advanced)
+        self.assertIn("owner.draftAdaptiveBitrateEnabled = value", advanced)
+
+    def test_transfer_buttons_and_wake_labels_include_tap_area(self):
+        transfer = read("DataTransfer/TransferCenterSheet.swift")
+        for label in ('Image(systemName: "xmark")', 'Text("Choose files again")', 'Text("Cancel transfer")',
+                      'Text("Resend missing files")', 'Text("Refresh Received Files")'):
+            self.assertIn(label + ".transferHitArea()", transfer)
+        area = transfer.split("func transferHitArea()", 1)[1].split("}", 1)[0]
+        self.assertIn("minWidth: 44, minHeight: 44", area)
+        self.assertIn(".contentShape(Rectangle())", area)
+        wake = read("RemoteWake.swift").split("func fieldLabel(", 1)[1].split(".onTapGesture", 1)[0]
+        self.assertIn("minWidth: 44, minHeight: 44", wake)
+        sheet = read("RemoteWake.swift").split("struct InternetWakeSheet:", 1)[1]
+        action = sheet.split('Label("Wake PC"', 1)[1].split(".buttonStyle(", 1)[0]
+        self.assertIn("minHeight: 44", action)
+        self.assertIn(".contentShape(Rectangle())", action)
+        self.assertLessEqual(len(sheet.split("var body: some View {", 1)[1].split("\n    }", 1)[0].splitlines()), 75)
+
+    def test_home_direct_phone_and_wake_use_semantic_colours(self):
+        view = read("ContentView.swift")
+        self.assertIn("DesignTokens.Colors.canvas.ignoresSafeArea()", view.split("else if restored", 1)[1].split(".onAppear", 1)[0])
+        self.assertNotIn(".systemBlue", view)
+        self.assertNotIn(".systemBlue", read("SettingsView.swift"))
+        direct = read("IPhoneDirect/IPhoneDirectView.swift")
+        for token in (".systemGroupedBackground", ".secondarySystemGroupedBackground", "Color.accentColor"):
+            self.assertNotIn(token, direct)
+        self.assertIn(".foregroundStyle(DesignTokens.Colors.danger)", read("RemoteWake.swift"))
+
     def assertIn(self, member, container, msg=None):
         self.assertTrue(member in container, msg or 'Missing settings contract: ' + member)
 
@@ -20,7 +84,7 @@ class RemoteSettingsChecks(unittest.TestCase):
             self.assertIn(f'.accessibilityLabel("{label}")', picker)
         for label in ('Automatic', '60 fps', '120 fps'):
             self.assertIn(f'Text("{label}")', picker)
-        self.assertIn('if owner.networkManager.supportsCasting120', picker)
+        self.assertIn('if network.supportsCasting120', picker)
         self.assertIn('.frame(minHeight: 44)', picker)
         self.assertIn('performancePicker.pickerStyle(.menu)', view)
         self.assertIn('up to 120 fps on the same network or a cable, 60 fps over VPN.', view)
@@ -44,7 +108,7 @@ class RemoteSettingsChecks(unittest.TestCase):
     def test_files_and_troubleshooting_labels(self):
         view = read('SettingsView.swift')
         row = view.split('Text("Send or open files")', 1)[1].split('} header:', 1)[0]
-        self.assertIn('.foregroundStyle(Color(uiColor: SessionInk.text))', row)
+        self.assertIn('.foregroundStyle(DesignTokens.Colors.textPrimary)', row)
         self.assertIn('LabeledContent("PC is using"', view)
         self.assertIn('LabeledContent("Effective quality", value: summary)', view)
 
@@ -53,7 +117,7 @@ class RemoteSettingsChecks(unittest.TestCase):
         phone = settings.split('private var phoneSections:', 1)[1].split('case .trusted:', 1)[0]
         self.assertIn('Button("Received Files") { isTransferPresented = true }', phone)
         self.assertIn('showsFiles: false', phone)
-        self.assertIn('TransferCenterSheet(networkManager: networkManager, receivedOnly: phone)', settings)
+        self.assertIn('TransferCenterSheet(networkManager: networkManager, receivedOnly: phone, inSession: inSession)', settings)
         sheet = read('DataTransfer/TransferCenterSheet.swift')
         local = sheet.split('if receivedOnly {', 1)[1].split('} else {', 1)[0]
         self.assertIn('received.padding', local)

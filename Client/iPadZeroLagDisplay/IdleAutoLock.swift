@@ -21,16 +21,30 @@ enum IdleTimeout {
     static let choices = [0, 5, 10, 15, 30, 60]
 }
 
+enum IdleTimeoutCopy {
+    static func showsCasting(family: ClientDeviceCapabilities.Family) -> Bool {
+        family != .phone
+    }
+
+    static func explanation(family: ClientDeviceCapabilities.Family) -> String {
+        let device = family == .phone ? "iPhone" : "iPad"
+        return "When the time is up the session ends and \(device) follows its own Auto-Lock setting."
+    }
+}
+
 struct IdleTimeoutSettings: View {
+    var family: ClientDeviceCapabilities.Family = .pad
     @AppStorage(ClientPreferenceKeys.remoteIdleMinutes) private var remote = IdleTimeout.remoteDefault
     @AppStorage(ClientPreferenceKeys.castingIdleMinutes) private var casting = IdleTimeout.castingDefault
 
     var body: some View {
         Text("Auto-disconnect when idle").font(.headline).accessibilityAddTraits(.isHeader)
         picker("Remote control sessions", $remote)
-        picker("Casting / extended-display sessions", $casting)
-        Text("When the time is up the session ends and iPad follows its own Auto-Lock setting.")
-            .font(.footnote).foregroundStyle(.secondary)
+        if IdleTimeoutCopy.showsCasting(family: family) {
+            picker("Casting / extended-display sessions", $casting)
+        }
+        Text(IdleTimeoutCopy.explanation(family: family))
+            .font(.footnote).foregroundStyle(DesignTokens.Colors.textSecondary)
     }
 
     private func picker(_ label: String, _ selection: Binding<Int>) -> some View {

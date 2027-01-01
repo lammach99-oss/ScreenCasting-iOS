@@ -24,6 +24,112 @@ def cards(device):
 
 
 class DashboardActions(unittest.TestCase):
+    def test_dashboard_reflows_without_replacing_presenters_or_rows(self):
+        dashboard = body(VIEW, "struct DisconnectedDashboard:")
+        layout = body(dashboard, "func dashboardBody(")
+        self.assertIn("AnyLayout(HStackLayout", layout)
+        self.assertIn("AnyLayout(VStackLayout", layout)
+        self.assertEqual(layout.count("connectionControls"), 1)
+        self.assertEqual(layout.count("companionControls"), 1)
+        self.assertIn(".fullScreenCover(isPresented: $showDirect", dashboard)
+        self.assertIn(".sheet(item: $options", dashboard)
+        self.assertNotIn(".sheet(", body(VIEW, "struct PhonePCCardView:"))
+        self.assertIn(".sheet(item: $wakeSheet", dashboard)
+        self.assertNotIn("ForEach(lastUsed", VIEW)
+        self.assertIn(r"ForEach(cards, id: \.wakeViewID)", VIEW)
+        self.assertIn(".onDisappear { power.cancel()", VIEW)
+
+    def test_wake_requires_probed_offline_matching_identity_and_delivery(self):
+        self.assertIn("if addresses.isEmpty { return .checking }", MODEL)
+        card = body(VIEW, "struct PhonePCCardView:")
+        self.assertIn("hostState == .offline", body(card, "var showsWakeAsPrimary:"))
+        readiness = body(card, "func refreshWakeReadiness(")
+        self.assertIn("isCurrent(pin)", readiness)
+        self.assertIn("refreshWakeReadiness()", body(card, ".task(id: hostState)"))
+        self.assertIn("PowerCardModel.delivery(", readiness)
+        self.assertIn("delivery.relay != nil || delivery.internet != nil", readiness)
+        notification = body(card, ".onReceive(NotificationCenter.default.publisher(for: RemoteWakeStore.changed)")
+        self.assertLess(notification.index("refreshWakeReadiness()"), notification.index("note.object"))
+        self.assertIn("hostState != .online && !showsWakeAsPrimary", card)
+
+    def test_saved_options_keep_target_and_handoff_on_dismissal(self):
+        dashboard = body(VIEW, "struct DisconnectedDashboard:")
+        self.assertIn("onDismiss: optionsDismissed", dashboard)
+        self.assertIn("savedTarget: request.target", dashboard)
+        self.assertIn("savedPCName: request.name", dashboard)
+        options = body(VIEW, "struct PadSessionOptionsSheet:")
+        self.assertNotIn("DispatchQueue.main.async", options)
+        self.assertIn(".id(savedOptionTarget)", dashboard)
+        self.assertIn("ProgressView(", body(SETTINGS, "struct SavedRemoteVideoPicker:"))
+
+    def test_companion_and_card_fit_local_space(self):
+        layout = body(VIEW, "func dashboardBody(")
+        self.assertIn("DashboardLayout.stacksCompanion(width:", layout)
+        self.assertIn("companionControls(stacked:", layout)
+        self.assertIn("ViewThatFits(in: .horizontal)", body(VIEW, "var headerRow:"))
+        self.assertIn("headerInfo.frame(minWidth:", VIEW)
+        tab = body(VIEW, "struct PhonePCTabView:")
+        self.assertLess(tab.index("ScrollView {"), tab.index("PhoneConnectionBanner("))
+
+    def test_phone_modal_hides_tabs_and_only_selected_tab_announces(self):
+        phone = body(VIEW, "struct PhoneRootView:")
+        self.assertIn(".accessibilityHidden(network.connectionState.isPairing)", phone)
+        self.assertIn("selectedTab == PhoneConnectTab(route: route)", phone)
+        self.assertIn("if isSelected, let text", body(VIEW, "struct PhoneConnectionBanner:"))
+
+    def test_empty_pad_has_one_add_one_search_and_remote_usb_stop(self):
+        self.assertIn("showsAddButton: false", body(VIEW, "struct PadPCListSection:"))
+        self.assertNotIn("ProgressView()", body(VIEW, "struct PadRoutePicker:"))
+        self.assertIn("owner.dashboardTab == .secondDisplay", body(VIEW, "struct StatusLine:"))
+        self.assertNotIn("Short names use LAN", VIEW)
+        self.assertIn("PhonePCRoute.classify(host: parsed.host).phoneTabTitle", VIEW)
+
+    def test_both_removal_paths_check_both_slots_before_teardown(self):
+        pair = (APP / "PairSession.swift").read_text(encoding="utf-8")
+        for source in (VIEW, SETTINGS):
+            self.assertIn("RemoveSecondPCButton(focus: focus, scene:", source)
+        removal = body(pair, "func remove(scene:")
+        for slot in ("one", "two"):
+            self.assertIn(f"focus.manager(.{slot}).transferStopCheck()", pair)
+            self.assertLess(removal.index(f"allowsTransferStop(check.{slot})"), removal.index("store.forget"))
+            self.assertIn(f"focus.model[.{slot}].ticket", removal)
+        button = body(pair, "struct RemoveSecondPCButton:")
+        self.assertIn("if check.message != nil", button)
+        self.assertIn('Button("Cancel", role: .cancel)', button)
+        self.assertIn("prompt?.secondName", button)
+        self.assertIn("PhonePCNameStore.title", pair)
+        # The selected PC is cancelled last, so a refusal by the other one leaves its files usable.
+        self.assertIn("focus.model.selected == .one ? [.two, .one] : [.one, .two]", removal)
+        self.assertLess(removal.index("cancelFileSlotFocus(epoch: epoch, confirmed: stop)"), removal.index("store.forget"))
+
+    def test_pin_has_one_scrollable_editor_and_shared_validation(self):
+        entry = body(VIEW, "struct PINEntryView:")
+        self.assertIn("PairingCardScroll { cardContent }", entry)
+        self.assertNotIn("ViewThatFits", entry)
+        self.assertEqual(entry.count("SecureField("), 1)
+        self.assertIn("PairingPIN.digits(", entry)
+        self.assertIn("isFocused.wrappedValue = true", entry)
+        self.assertIn(".onSubmit { submit() }", entry)
+        self.assertIn('Button("Confirm PIN", action: owner.submit)', entry)
+        self.assertIn("guard canSubmit", entry)
+        self.assertIn("PairingPIN.valid(enteredPIN)", VIEW)
+
+    def test_rejected_pin_clears_without_delayed_edits(self):
+        entry = body(VIEW, "struct PINEntryView:")
+        failure = body(entry, ".onChange(of: authFailed")
+        self.assertIn('pin = ""', failure)
+        self.assertNotIn("asyncAfter", failure)
+        self.assertIn("showsError = false", entry)
+        self.assertIn("showsError = true", failure)
+        self.assertIn("guard !submitting", entry)
+
+    def test_identity_and_pin_are_reachable_at_large_type(self):
+        identity = body(VIEW, "struct HostIdentityConfirmationView:")
+        self.assertIn("PairingCardScroll", identity)
+        self.assertIn("ScrollView", body(VIEW, "struct PairingCardScroll"))
+        self.assertNotIn(".dynamicTypeSize(", identity)
+        self.assertIn(".fixedSize(horizontal: false, vertical: true)", identity.split("Text(identityCode)")[1])
+
     def test_confirmation_is_the_only_destructive_entry(self):
         for source in (body(VIEW, "var connectionControls:"), body(VIEW, "func tabContent(")):
             self.assertIn("onForget: { pendingForgetCard = $0 }", source)
@@ -164,18 +270,20 @@ class DashboardActions(unittest.TestCase):
         action = body(VIEW, "struct AddPCAction:")
         self.assertIn('LabeledContent("Destination tab"', action)
         self.assertRegex(action, r"requiresConfirmation\(from: origin\) \{\s+pendingHost = parsed.host\s+\} else \{\s+submit\(parsed.host\)")
-        self.assertRegex(action, r'Button\("Switch to LAN and connect"\) \{ submit\(host\) \}')
+        self.assertRegex(action, r'Button\("Switch to Local and connect"\) \{ submit\(host\) \}')
         self.assertIn('Button("Cancel", role: .cancel) {}', action)
         overlay = body(VIEW, "struct PadDashboardOverlays:")
         self.assertEqual(overlay.count("owner.connectPadManual("), 1)
         self.assertIn("guard let host = pendingManualHost", overlay)
 
     def test_add_destination_and_hit_areas(self):
-        self.assertIn('confirmationDialog("Connect using LAN?"', body(VIEW, "struct AddPCAction:"))
+        self.assertIn('confirmationDialog("Connect using Local?"', body(VIEW, "struct AddPCAction:"))
         card = body(VIEW, "struct PhonePCCardView:")
         self.assertIn("if typeSize >= .xLarge", card)
         self.assertIn(".dashboardHitArea()", body(card, "var connectButton:"))
-        self.assertIn('Image(systemName: "plus").dashboardHitArea()', body(VIEW, "struct PhonePCTabView:"))
+        phone_tab = body(VIEW, "struct PhonePCTabView:")
+        self.assertIn(".dashboardHitArea()", body(phone_tab, "var addPCButton:"))
+        self.assertNotIn('Image(systemName: "plus")', phone_tab)
         for component in ("PhoneLANDiscoveryNotice", "PhonePCEmptyStateView"):
             notice = body(VIEW, "struct " + component + ":")
             self.assertNotIn('Link("Open Settings"', notice)

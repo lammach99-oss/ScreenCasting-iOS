@@ -1,9 +1,23 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+private extension View {
+    func transferHitArea() -> some View {
+        frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+    }
+}
+
 @MainActor struct TransferCenterSheet: View {
     @ObservedObject var networkManager: NetworkManager
     var receivedOnly = false
+    @State private var staysDark: Bool
+
+    init(networkManager: NetworkManager, receivedOnly: Bool = false, inSession: Bool? = nil) {
+        self.networkManager = networkManager
+        self.receivedOnly = receivedOnly
+        _staysDark = State(initialValue: inSession ?? networkManager.isConnected)
+    }
+
     @Environment(\.dismiss) private var dismiss
     @State private var importing = false
     @State private var importScope: NetworkManager.TransferActionScope?
@@ -33,9 +47,9 @@ import UniformTypeIdentifiers
             exportLease = token; exportFile = ExportFile(id: token, url: url, share: share)
         }
     }
-    private let background = Color(uiColor: SessionInk.canvas)
-    /// White on the accent fails contrast; prominent buttons use the dark on-accent ink.
-    private let onAccent = Color(uiColor: SessionInk.onAccent)
+    private var background: Color { DesignTokens.Colors.canvas }
+    /// Prominent buttons pair the semantic accent with its matching on-accent ink.
+    private var onAccent: Color { DesignTokens.Colors.onAccent }
     private var state: DataTransferManager.Snapshot { networkManager.transferSnapshot }
 
     var body: some View {
@@ -43,7 +57,7 @@ import UniformTypeIdentifiers
             Group {
                 if receivedOnly {
                     ScrollView {
-                        if let localError { Text(localError) }
+                        if let localError { Text(localError).foregroundStyle(DesignTokens.Colors.warning) }
                         received.padding(12)
                     }
                 } else {
@@ -56,13 +70,13 @@ import UniformTypeIdentifiers
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button { dismiss() } label: { Image(systemName: "xmark") }.accessibilityLabel(receivedOnly ? "Close Received Files" : "Close File Transfer")
-                        .frame(minWidth: 44, minHeight: 44)
+                    Button { dismiss() } label: { Image(systemName: "xmark").transferHitArea() }
+                        .accessibilityLabel(receivedOnly ? "Close Received Files" : "Close File Transfer")
                 }
             }
         }
-        .preferredColorScheme(.dark)
-        .tint(Color(uiColor: SessionInk.accent))
+        .preferredColorScheme(staysDark ? .dark : nil)
+        .tint(DesignTokens.Colors.accent)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data,.content], allowsMultipleSelection: true) { result in
             let scope = importScope
             importScope = nil
@@ -129,14 +143,15 @@ import UniformTypeIdentifiers
             if let stopped = networkManager.interruptedRemoteFiles {
                 Text("Transfer interrupted").font(.headline)
                 Text(stopped.outgoing ? "Files confirmed by PC · \(stopped.published)" : "Files received · \(stopped.published)")
-                Button("Choose files again") {
+                Button {
                     if stopped.outgoing {
                         importScope = scope
                         importing = true
                     } else {
                         networkManager.requestRemoteFiles(scope: scope)
                     }
-                }.buttonStyle(.bordered).disabled(!canStart).frame(minHeight: 44)
+                } label: { Text("Choose files again").transferHitArea() }
+                .buttonStyle(.bordered).disabled(!canStart)
             }
             Button { networkManager.requestRemoteFiles(scope: scope) } label: {
                 Label("Request files", systemImage: "arrow.down.doc").frame(minHeight: 44)
@@ -182,7 +197,7 @@ import UniformTypeIdentifiers
                 ScrollView {
                     VStack(alignment: .leading, spacing: 24) {
                         Label(owner.networkManager.isConnected ? "Connected to PC · \(owner.state.transport)" : "PC disconnected", systemImage: owner.networkManager.isConnected ? "checkmark.circle.fill" : "wifi.slash")
-                            .foregroundStyle(Color(uiColor: owner.networkManager.isConnected ? SessionInk.positive : SessionInk.secondary))
+                            .foregroundStyle(owner.networkManager.isConnected ? DesignTokens.Colors.positive : DesignTokens.Colors.textSecondary)
                         ViewThatFits(in: .horizontal) {
                             HStack { owner.sendButton; owner.receivedButton { reader.scrollTo("received", anchor: .top) } }.fixedSize(horizontal: true, vertical: false)
                             VStack(alignment: .leading) { owner.sendButton; owner.receivedButton { reader.scrollTo("received", anchor: .top) } }
@@ -190,13 +205,13 @@ import UniformTypeIdentifiers
                         if owner.networkManager.isRemoteControlSession { owner.remoteActions }
                         else if owner.networkManager.capabilities.allowsCasting { CastingConsent(owner: owner) }
                         if !owner.networkManager.isConnected {
-                            Text("Connect to your PC before sending or accepting files. Saved files remain available.").foregroundStyle(.secondary)
+                            Text("Connect to your PC before sending or accepting files. Saved files remain available.").foregroundStyle(DesignTokens.Colors.textSecondary)
                         }
-                        if let error = owner.localError { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(Color(uiColor: SessionInk.warning)) }
+                        if let error = owner.localError { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(DesignTokens.Colors.warning) }
                         if owner.state.phase == .awaitingDecision { owner.incoming }
                         else if owner.state.count > 0 { owner.transfer }
                         else if owner.state.phase == .failed {
-                            Text(TransferPresentation.failure(owner.state)).foregroundStyle(Color(uiColor: SessionInk.warning))
+                            Text(TransferPresentation.failure(owner.state)).foregroundStyle(DesignTokens.Colors.warning)
                         }
                         owner.received.id("received")
                     }.padding(owner.networkManager.capabilities.family == .phone ? 12 : 24).frame(maxWidth: 700, alignment: .leading).frame(maxWidth: .infinity)
@@ -222,7 +237,9 @@ import UniformTypeIdentifiers
     // Nominal view types bound metadata expansion across independently rendered sections.
     @MainActor private struct IncomingSection: View {
         let owner: TransferCenterSheet
+        @Environment(\.colorSchemeContrast) private var contrast
         var body: some View {
+            let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
             VStack(alignment: .leading, spacing: 14) {
                 Label("Incoming from PC", systemImage: "arrow.down.doc").font(.headline)
                 let manifest = owner.state.manifest
@@ -230,31 +247,34 @@ import UniformTypeIdentifiers
                     let file = manifest[index]
                     VStack(alignment: .leading) {
                         Text(verbatim: TransferPresentation.fileName(file.name)).fixedSize(horizontal: false, vertical: true)
-                        Text(TransferPresentation.size(file.length)).font(.subheadline).foregroundStyle(.secondary)
+                        Text(TransferPresentation.size(file.length)).font(.subheadline).foregroundStyle(DesignTokens.Colors.textSecondary)
                     }
                 }
                 Text("Total · \(TransferPresentation.size(owner.state.total))").font(.headline)
-                Text("Files are saved in this app.").font(.subheadline).foregroundStyle(.secondary)
+                Text("Files are saved in this app.").font(.subheadline).foregroundStyle(DesignTokens.Colors.textSecondary)
                 ViewThatFits(in: .horizontal) {
                     HStack { owner.consentButtons }.fixedSize(horizontal: true, vertical: false)
                     VStack(alignment: .leading) { owner.consentButtons }
                 }
-            }.padding(18).background(Color(uiColor: SessionInk.raised), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }.padding(18).background(DesignTokens.Colors.raised, in: shape)
+                .overlay { if contrast == .increased { shape.strokeBorder(DesignTokens.Colors.hairline, lineWidth: 1) } }
         }
     }
 
     @MainActor private struct TransferSection: View {
         let owner: TransferCenterSheet
+        @Environment(\.colorSchemeContrast) private var contrast
         var body: some View {
+            let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
             VStack(alignment: .leading, spacing: 12) {
                 Label(owner.state.outgoing ? "Sending to PC" : "Receiving from PC", systemImage: owner.state.outgoing ? "arrow.up.doc" : "arrow.down.doc").font(.headline)
                 Text(verbatim: TransferPresentation.fileName(owner.state.name)).font(.title3).fixedSize(horizontal: false, vertical: true)
-                Text("\(min(owner.state.index+1,owner.state.count)) of \(owner.state.count) files · \(TransferPresentation.size(owner.state.total))").foregroundStyle(.secondary)
+                Text("\(min(owner.state.index+1,owner.state.count)) of \(owner.state.count) files · \(TransferPresentation.size(owner.state.total))").foregroundStyle(DesignTokens.Colors.textSecondary)
                 Text(owner.state.phase.rawValue).font(.headline)
                 if let rejection = TransferPresentation.rejection(owner.state) {
                     Text(rejection).font(.subheadline)
                 } else if owner.state.phase == .failed {
-                    Label(TransferPresentation.failure(owner.state), systemImage: "exclamationmark.triangle.fill").foregroundStyle(Color(uiColor: SessionInk.warning))
+                    Label(TransferPresentation.failure(owner.state), systemImage: "exclamationmark.triangle.fill").foregroundStyle(DesignTokens.Colors.warning)
                     Text(TransferPresentation.nextAction(owner.state)).font(.subheadline)
                     DisclosureGroup("Diagnostics") {
                         Text("Stage: \(owner.state.stage)\nReason: \(owner.state.failure?.reason ?? "UNKNOWN")\n\(owner.state.failure?.domain ?? "Transfer") / \(owner.state.failure?.code ?? 0)")
@@ -263,17 +283,22 @@ import UniformTypeIdentifiers
                 } else if TransferPresentation.active(owner.state.phase) {
                     ProgressView(value: TransferPresentation.progress(owner.state))
                         .accessibilityLabel(owner.state.outgoing ? "Sending progress" : "Receiving progress")
-                    Text("\(TransferPresentation.size(owner.state.bytes)) of \(TransferPresentation.size(owner.state.total))").font(.subheadline).foregroundStyle(.secondary)
+                    Text("\(TransferPresentation.size(owner.state.bytes)) of \(TransferPresentation.size(owner.state.total))").font(.subheadline).foregroundStyle(DesignTokens.Colors.textSecondary)
                     TransferSpeedLabel(state: owner.state)
                     let scope = owner.networkManager.transferActionScope
-                    Button("Cancel transfer", role: .destructive) { owner.networkManager.cancelTransfer(scope: scope) }.frame(minHeight: 44)
+                    Button(role: .destructive) { owner.networkManager.cancelTransfer(scope: scope) } label: {
+                        Text("Cancel transfer").transferHitArea()
+                    }
                 }
                 if owner.state.retryCount > 0, owner.networkManager.isRemoteControlSession {
                     let scope = owner.networkManager.transferActionScope
-                    Button("Resend missing files") { owner.networkManager.retryRemoteFiles(scope: scope) }
-                        .disabled(!owner.canStart).frame(minHeight: 44)
+                    Button { owner.networkManager.retryRemoteFiles(scope: scope) } label: {
+                        Text("Resend missing files").transferHitArea()
+                    }
+                    .disabled(!owner.canStart)
                 }
-            }.padding(18).background(Color(uiColor: SessionInk.raised), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }.padding(18).background(DesignTokens.Colors.raised, in: shape)
+                .overlay { if contrast == .increased { shape.strokeBorder(DesignTokens.Colors.hairline, lineWidth: 1) } }
         }
     }
 
@@ -287,7 +312,9 @@ import UniformTypeIdentifiers
                 }
                 if !owner.retained.loaded {
                     Text(owner.retained.storageWarning ?? "Loading saved files…").foregroundStyle(.secondary)
-                    Button("Refresh Received Files") { owner.networkManager.refreshReceivedFiles() }.frame(minHeight: 44)
+                    Button { owner.networkManager.refreshReceivedFiles() } label: {
+                        Text("Refresh Received Files").transferHitArea()
+                    }
                 } else {
                     Text("\(owner.retained.retainedCount) of 256 files · \(TransferPresentation.size(owner.retained.retainedBytes)) retained")
                     if owner.retained.busy { Text("Wait for the current file action to finish.").foregroundStyle(.secondary) }

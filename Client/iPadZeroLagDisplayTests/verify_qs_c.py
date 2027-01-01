@@ -55,8 +55,8 @@ class CaptureTargetSourceChecks(unittest.TestCase):
     def test_f5_shared_section_order_and_accessibility(self):
         panel = (APP / 'SessionPanelOverlay.swift').read_text(encoding='utf-8')
         self.assertIn('private var panelSections:', panel)
-        body = panel.split('struct PanelSections: View', 1)[1].split('struct PanelHeader: View', 1)[0].replace('owner.', '')
-        positions = [body.index(x) for x in ('{ screens }', 'connectionPicker', 'tools', 'touchSection', 'remoteActions')]
+        body = panel.split('struct ClassicSections: View', 1)[1].split('struct PanelHeader: View', 1)[0]
+        positions = [body.index('owner.' + x) for x in ('connectionPicker', 'tools', 'screens', 'touchSection', 'remoteActions')]
         self.assertEqual(positions, sorted(positions))
         header = panel.split('struct PanelHeader: View', 1)[1].split('private struct', 1)[0]
         self.assertIn('CastingControlSection(owner: owner, action: .ask)', header)
@@ -65,6 +65,97 @@ class CaptureTargetSourceChecks(unittest.TestCase):
         self.assertIn('@AccessibilityFocusState', panel)
         self.assertIn('accessibilityReduceMotion', panel)
         self.assertNotIn('minimumScaleFactor', panel)
+
+    def test_panel_keeps_one_scroll_tree_and_fits_its_content(self):
+        panel = (APP / 'SessionPanelOverlay.swift').read_text(encoding='utf-8')
+        layout = panel.split('struct PanelContent: View', 1)[1].split('struct PanelSections:', 1)[0]
+        self.assertIn('extension SessionPanelLayout {', panel)
+        self.assertEqual(layout.count('owner.panelSections'), 1)
+        self.assertEqual(layout.count('ScrollView {'), 1)
+        self.assertIn('.scrollBounceBehavior(.basedOnSize)', layout)
+        self.assertIn('.frame(maxHeight: scrollHeight)', layout)
+        self.assertIn('let panelWidth = min(340, availableWidth)', panel)
+        self.assertNotIn('maxHeight: max(120,', panel)
+
+    def test_panel_scrolls_header_and_footer_only_when_space_runs_out(self):
+        panel = (APP / 'SessionPanelOverlay.swift').read_text(encoding='utf-8')
+        layout = panel.split('struct PanelContent: View', 1)[1].split('struct PanelSections:', 1)[0]
+        self.assertIn('ClassicSections(owner: owner).top', layout)
+        classic = panel.split('struct ClassicSections:', 1)[1].split('struct PanelHeader:', 1)[0]
+        self.assertIn('if owner.healthExpanded { owner.connectionPicker.details }', classic)
+        self.assertLess(classic.index('owner.tools'), classic.index('owner.connectionPicker.details'))
+        self.assertRegex(layout, r'if pinned \{ header \}\s+ScrollView \{')
+        self.assertRegex(layout, r'if !pinned \{ header \}\s+owner.panelSections\s+if !pinned \{ panelBottom \}')
+        self.assertIn('if pinned { panelBottom }', layout)
+
+    def test_phone_rail_scrolls_at_every_size_and_handle_fits(self):
+        panel = (APP / 'SessionPanelOverlay.swift').read_text(encoding='utf-8')
+        rail = panel.split('func controls(landscape:', 1)[1].split('func setCollapsed', 1)[0]
+        self.assertNotIn('typeSize.isAccessibilitySize', rail)
+        self.assertIn('ScrollView(landscape ? .vertical : .horizontal)', rail)
+        self.assertIn('.scrollBounceBehavior(.basedOnSize)', rail)
+        self.assertIn('height: handleHeight', rail)
+        self.assertNotIn('height: 52', rail)
+        self.assertIn('keyboardAvailable: keyboardSpace.available', panel)
+        self.assertIn('min(height, keyboardAvailable)', panel)
+
+    def test_phone_quality_shares_live_readout_and_pc_name(self):
+        panel = (APP / 'SessionPanelOverlay.swift').read_text(encoding='utf-8')
+        detail = panel.split('struct PhoneQualityDetail: View', 1)[1].split('struct PhoneTransportDetail:', 1)[0]
+        popover = panel.split('struct PhoneRailQuality: View', 1)[1].split('struct BitrateControl:', 1)[0]
+        for page in [detail, popover]:
+            self.assertIn('Readout(network: network, stream: stream)', page)
+            self.assertIn('Controls(network: network, pcName: pcName)', page)
+        self.assertIn('Text(pcName)', popover)
+        self.assertIn('stream.currentFPS', popover)
+        self.assertIn('LabeledContent("Bitrate in use"', popover)
+        self.assertEqual(panel.count('PhoneQualityDetail(network: network, stream: stream, pcName: pcName)'), 2)
+
+    def test_pill_resets_drag_and_offers_non_drag_actions(self):
+        panel = (APP / 'SessionPanelOverlay.swift').read_text(encoding='utf-8')
+        self.assertIn('@GestureState private var dragOffset', panel)
+        self.assertIn('.updating($dragOffset)', panel)
+        self.assertIn('clamp(clamp(stored) + translation)', panel)
+        for action in ['Move left', 'Move to center', 'Move right']:
+            self.assertIn('Button("' + action + '")', panel)
+        self.assertEqual(panel.count('.accessibilityActions { owner.pillMoves('), 2)
+        self.assertNotIn('Opens screens, keyboard', panel)
+        self.assertIn('Close session controls', panel)
+
+    def test_health_summaries_name_the_figures(self):
+        panel = (APP / 'SessionPanelOverlay.swift').read_text(encoding='utf-8')
+        self.assertIn(r'figures.map(\.accessibleText)', panel)
+        self.assertIn('.accessibilityLabel(summary.accessibleText)', panel)
+        self.assertEqual(panel.count('SessionConnectionSummary(health: health)'), 2)
+
+    def test_display_target_stop_label(self):
+        panel = (APP / 'SessionPanelOverlay.swift').read_text(encoding='utf-8')
+        self.assertIn('"Stop display"', panel)
+        self.assertIn('SessionStopCopy.isDisplayOnly(', panel)
+        self.assertIn('Button(copy.action, role: .destructive)', panel)
+
+    def test_panel_and_guide_touch_targets(self):
+        panel = (APP / 'SessionPanelOverlay.swift').read_text(encoding='utf-8')
+        guide = (APP / 'GestureHelp.swift').read_text(encoding='utf-8')
+        for title in ['Scroll inertia', 'Reverse scroll direction']:
+            self.assertRegex(panel, r'Text\("' + title + r'"\)\s*\.frame\(minWidth: 44, minHeight: 44\)\s*\.contentShape\(Rectangle\(\)\)')
+        self.assertRegex(guide, r"""Text\("Don't show again"\)\s*\.frame\(minWidth: 44, minHeight: 44\)\s*\.contentShape\(Rectangle\(\)\)""")
+        labels = panel.split('Text(action.title).font(.footnote)')[1:]
+        self.assertEqual(len(labels), 2)
+        for label in labels:
+            self.assertIn('.contentShape(Rectangle())', label.split('}', 1)[0])
+
+    def test_button_press_changes_only_the_fill(self):
+        tokens = (APP / 'DesignTokens.swift').read_text(encoding='utf-8')
+        self.assertIn('.opacity(isEnabled ? 1 : 0.45)', tokens)
+        self.assertIn('if configuration.isPressed { shape.fill(variant.pressedOverlay) }', tokens)
+
+    def test_video_notices_have_dark_backing(self):
+        panel = (APP / 'SessionPanelOverlay.swift').read_text(encoding='utf-8')
+        for marker in ['struct CaptureAvailabilityNotice:', 'Label("Control paused by the PC", systemImage: "eye")']:
+            notice = panel.split(marker, 1)[1].split('.allowsHitTesting(false)', 1)[0]
+            self.assertIn('.background(Color(ink: SessionInk.canvas)', notice)
+            self.assertNotIn('if contrast == .increased', notice)
 
     def test_f5_input_extras_gestures_and_shared_stats(self):
         panel = (APP / 'SessionPanelOverlay.swift').read_text(encoding='utf-8')

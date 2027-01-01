@@ -3,6 +3,25 @@ import SwiftUI
 
 // MARK: - SettingsView
 
+private enum SessionPCNameKey: EnvironmentKey {
+    static let defaultValue: String? = nil
+}
+
+extension EnvironmentValues {
+    var sessionPCName: String? {
+        get { self[SessionPCNameKey.self] }
+        set { self[SessionPCNameKey.self] = newValue }
+    }
+}
+
+enum SettingsLayout {
+    static let sidebarWidth: CGFloat = 264
+
+    static func usesSplit(width: CGFloat, regular: Bool, accessibility: Bool) -> Bool {
+        regular && !accessibility && width - sidebarWidth - 1 >= 440
+    }
+}
+
 /// Settings for the ScreenCasting iPad client, grouped by how often they are used.
 ///
 /// ## State Ownership
@@ -25,12 +44,16 @@ import SwiftUI
     var pairScene: String = ""
     var showsDoneButton: Bool = true
     var initialFocus: HealthControlAction? = nil
+    var inSession = false
+    @Environment(\.sessionPCName) private var sessionPCName
     @State private var diagnosticsURL: URL?
     @State private var exportIssue: String?
 
     // MARK: Local UI State
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @State private var selectedCategory: PadSettingsCategory = .displayAndQuality
 
     /// Client-owned desired values. Host reports are displayed separately.
     @State private var draftAudioEnabled = true
@@ -89,14 +112,12 @@ import SwiftUI
     @AppStorage(RemoteUdpLane.preferenceKey) private var phoneVideoUDP = true
     @AppStorage(ClientPreferenceKeys.showPerformanceHUD)
     private var showPerformanceHUD: Bool = true
-    @AppStorage(ClientPreferenceKeys.castingFrameRate)
-    private var castingFrameRate = CastingFrameRate.load()
     @AppStorage(ClientPreferenceKeys.clientDebugLoggingEnabled)
     private var clientDebugLoggingEnabled: Bool = false
 
-    private var rowBackground: Color { phone ? Color(uiColor: .secondarySystemGroupedBackground) : Color(uiColor: SessionInk.surface) }
-    private var secondary: Color { phone ? .secondary : Color(uiColor: SessionInk.secondary) }
-    private var switchTint: Color { networkManager.capabilities.remoteTint }
+    private var rowBackground: Color { DesignTokens.Colors.surface }
+    private var secondary: Color { DesignTokens.Colors.textSecondary }
+    private var switchTint: Color { DesignTokens.Colors.accent }
     private var supportsAudioAndAuto: Bool {
         ClientStreamSettingsPreference.supportsAudioAndAuto(remote: networkManager.isRemoteControlSession)
     }
@@ -112,25 +133,63 @@ import SwiftUI
         }
     }
 
-    @ViewBuilder private var padSections: some View {
-        displaySection
-        streamSection
-        ClipboardSection(manager: networkManager, pasteboard: networkManager.remoteClipboardPasteboard,
-                         isTransferPresented: $isTransferPresented)
-        if let focus = pairFocus {
-            Section("Remote control") {
-                Text(PairSession.shared.name(.one))
-                Text(PairSession.shared.name(.two))
-                Button("Remove second PC", role: .destructive) {
-                    PairSession.shared.remove(scene: pairScene)
-                    dismiss()
-                }
-                Button("Export diagnostics") { exportPair(focus) }
-                if let exportIssue { Text(exportIssue) }
+    private enum PadSettingsCategory: String, CaseIterable, Identifiable {
+        case displayAndQuality
+        case clipboardAndFiles
+        case connectionAndSecurity
+        case troubleshooting
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .displayAndQuality: "Display & quality"
+            case .clipboardAndFiles: "Clipboard & files"
+            case .connectionAndSecurity: "Connection & security"
+            case .troubleshooting: "Troubleshooting"
             }
         }
-        connectionSection
-        advancedSection
+
+        var systemImage: String {
+            switch self {
+            case .displayAndQuality: "slider.horizontal.3"
+            case .clipboardAndFiles: "doc.on.clipboard"
+            case .connectionAndSecurity: "lock.shield"
+            case .troubleshooting: "wrench.and.screwdriver"
+            }
+        }
+    }
+
+    @ViewBuilder private func padCategorySections(_ category: PadSettingsCategory, inlineTroubleshooting: Bool) -> some View {
+        switch category {
+        case .displayAndQuality:
+            displaySection
+            streamSection
+        case .clipboardAndFiles:
+            ClipboardSection(manager: networkManager, pasteboard: networkManager.remoteClipboardPasteboard,
+                             isTransferPresented: $isTransferPresented)
+        case .connectionAndSecurity:
+            if let focus = pairFocus {
+                Section("Two-PC session") {
+                    Text(PairSession.shared.name(.one))
+                    Text(PairSession.shared.name(.two))
+                    RemoveSecondPCButton(focus: focus, scene: pairScene, onRemoved: { dismiss() })
+                    Button("Export diagnostics") { exportPair(focus) }
+                    if let exportIssue { Text(exportIssue) }
+                }
+                .listRowBackground(rowBackground)
+            }
+            connectionSection
+        case .troubleshooting:
+            AdvancedSection(owner: self, inline: inlineTroubleshooting)
+        }
+    }
+
+    @ViewBuilder private var padSections: some View {
+        padCategorySections(.displayAndQuality, inlineTroubleshooting: false)
+        padCategorySections(.clipboardAndFiles, inlineTroubleshooting: false)
+        padCategorySections(.connectionAndSecurity, inlineTroubleshooting: false)
+        padCategorySections(.troubleshooting, inlineTroubleshooting: false)
     }
 
     private var phoneSections: some View {
@@ -200,54 +259,62 @@ import SwiftUI
             case .diagnostics:
                 Section {
                     DisclosureGroup("Advanced", isExpanded: $showAdvanced) {
-                        NavigationLink("Quality settings") { Form { streamSection }.navigationTitle("Quality") }
+                        NavigationLink("Quality settings") { Form { streamSection }.scrollContentBackground(.hidden).background(DesignTokens.Colors.canvas).navigationTitle("Quality") }
                         AdvancedSection(owner: self)
                         PhoneLogExport()
                     }
                 }
             }
         }
+        .listRowBackground(rowBackground)
     }
 
     // MARK: Body
 
     public var body: some View {
-        NavigationStack {
-            FocusedForm(target: initialFocus) {
-                if phone {
-                    phoneSections
-                } else {
-                    padSections
-                }
-            }
-            .modifier(PhonePCRenameAlert(pin: $phoneRenamePin, draft: $phoneRenameDraft, canChooseHost: { canChooseHost }) {
-                phoneCustomNames = PhonePCNameStore().all
-            })
-            .scrollContentBackground(.hidden)
-            .background(phone ? Color(uiColor: .systemGroupedBackground) : Color(uiColor: SessionInk.canvas))
-            .sheet(isPresented: $isTransferPresented) {
-                TransferCenterSheet(networkManager: networkManager, receivedOnly: phone)
-            }
-            .sheet(isPresented: Binding(get: { diagnosticsURL != nil }, set: { if !$0 { diagnosticsURL = nil } })) {
-                if let url = diagnosticsURL {
-                    TransferExporter(url: url) { try? FileManager.default.removeItem(at: url) }
-                }
-            }
-            .navigationTitle("Settings")
-            .navigationBarTitleDisplayMode(phone && !showsDoneButton ? .large : .inline)
-            .toolbar {
-                if showsDoneButton {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Done") { dismiss() }
-                            .fontWeight(.semibold)
+        GeometryReader { proxy in
+            if SettingsLayout.usesSplit(width: proxy.size.width, regular: !phone && horizontalSizeClass == .regular,
+                                        accessibility: typeSize.isAccessibilitySize) {
+                PadSplitSettings(owner: self, selectedCategory: $selectedCategory)
+            } else {
+                NavigationStack {
+                    FocusedForm(target: initialFocus) {
+                        if phone {
+                            phoneSections
+                        } else {
+                            padSections
+                        }
+                    }
+                    .scrollContentBackground(.hidden)
+                    .background(DesignTokens.Colors.canvas)
+                    .navigationTitle(sessionPCName.map { "\($0) · Settings" } ?? "Settings")
+                    .navigationBarTitleDisplayMode(phone && !showsDoneButton ? .large : .inline)
+                    .toolbar {
+                        if showsDoneButton {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { dismiss() }
+                                    .fontWeight(.semibold)
+                            }
+                        }
                     }
                 }
+            }
+        }
+        .modifier(PhonePCRenameAlert(pin: $phoneRenamePin, draft: $phoneRenameDraft, canChooseHost: { canChooseHost }) {
+            phoneCustomNames = PhonePCNameStore().all
+        })
+        .sheet(isPresented: $isTransferPresented) {
+            TransferCenterSheet(networkManager: networkManager, receivedOnly: phone, inSession: inSession)
+        }
+        .sheet(isPresented: Binding(get: { diagnosticsURL != nil }, set: { if !$0 { diagnosticsURL = nil } })) {
+            if let url = diagnosticsURL {
+                TransferExporter(url: url) { try? FileManager.default.removeItem(at: url) }
             }
         }
         .alert("The PC disconnected. No pairing was removed.", isPresented: $forgetUnavailable) {
             Button("OK", role: .cancel) {}
         }
-        .preferredColorScheme(phone ? nil : .dark)
+        .preferredColorScheme(inSession ? .dark : nil)
         .tint(switchTint)
         .transferReconnectAlert(reconnect, network: networkManager, enabled: !isTransferPresented && diagnosticsURL == nil)
         .trustedHostForgetAlert(networkManager, visible: !isTransferPresented && diagnosticsURL == nil && reconnect.prompt == nil)
@@ -296,17 +363,13 @@ import SwiftUI
         ConnectionSection(owner: self)
     }
 
-    private var advancedSection: AdvancedSection {
-        AdvancedSection(owner: self)
-    }
-
     /// A timing in words and colour together, so the colour never carries the meaning alone.
     private func latencyRow(_ title: String, _ ms: Double) -> some View {
         let reading = SettingsCopy.latency(ms)
         let color: Color = switch reading.level {
-        case .good: Color(uiColor: SessionInk.positive)
-        case .fair: Color(uiColor: SessionInk.warning)
-        case .slow: Color(uiColor: SessionInk.danger)
+        case .good: DesignTokens.Colors.positive
+        case .fair: DesignTokens.Colors.warning
+        case .slow: DesignTokens.Colors.danger
         case .none: secondary
         }
         return LabeledContent(title) {
@@ -367,6 +430,102 @@ import SwiftUI
     }
 
     // Nominal view types bound metadata expansion across independently rendered sections.
+    @MainActor private struct PadSplitSettings: View {
+        let owner: SettingsView
+        @Binding var selectedCategory: PadSettingsCategory
+        @State private var didSwitchCategory = false
+        @Environment(\.colorSchemeContrast) private var contrast
+
+        var body: some View {
+            HStack(spacing: 0) {
+                PadSettingsSidebar(selected: $selectedCategory)
+                    .frame(width: SettingsLayout.sidebarWidth)
+                Rectangle()
+                    .fill(DesignTokens.Colors.hairline)
+                    .frame(width: DesignTokens.borderWidth(increasedContrast: contrast == .increased))
+                    .ignoresSafeArea()
+                NavigationStack {
+                    FocusedForm(target: didSwitchCategory ? nil : owner.initialFocus) {
+                        owner.padCategorySections(selectedCategory, inlineTroubleshooting: true)
+                    }
+                    .id(selectedCategory)
+                    .scrollContentBackground(.hidden)
+                    .background(DesignTokens.Colors.canvas)
+                    .navigationTitle(owner.sessionPCName.map { "\($0) · \(selectedCategory.title)" } ?? selectedCategory.title)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        if owner.showsDoneButton {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Done") { owner.dismiss() }
+                                    .fontWeight(.semibold)
+                            }
+                        }
+                    }
+                }
+            }
+            .background(DesignTokens.Colors.canvas)
+            .onChange(of: selectedCategory) { _, _ in didSwitchCategory = true }
+        }
+    }
+
+    @MainActor private struct PadSettingsSidebar: View {
+        @Binding var selected: PadSettingsCategory
+        @Environment(\.colorScheme) private var colorScheme
+        @Environment(\.colorSchemeContrast) private var contrast
+
+        private var highContrast: Bool { contrast == .increased }
+
+        var body: some View {
+            ScrollView {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
+                    Text("Settings")
+                        .font(DesignTokens.Typography.display)
+                        .foregroundStyle(DesignTokens.Colors.textPrimary)
+                        .padding(.horizontal, DesignTokens.Spacing.md)
+                        .padding(.top, DesignTokens.Spacing.lg)
+                        .accessibilityAddTraits(.isHeader)
+                    VStack(spacing: DesignTokens.Spacing.xs) {
+                        ForEach(PadSettingsCategory.allCases) { category in
+                            let isSelected = selected == category
+                            let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
+                            Button { selected = category } label: {
+                                HStack(spacing: DesignTokens.Spacing.md) {
+                                    Image(systemName: category.systemImage)
+                                        .font(.body.weight(isSelected ? .semibold : .regular))
+                                        .foregroundStyle(isSelected ? DesignTokens.Colors.accent : DesignTokens.Colors.textSecondary)
+                                        .frame(width: 24)
+                                        .accessibilityHidden(true)
+                                    Text(category.title)
+                                        .font(isSelected ? DesignTokens.Typography.control : DesignTokens.Typography.body)
+                                        .foregroundStyle(isSelected ? DesignTokens.Colors.accent : DesignTokens.Colors.textPrimary)
+                                        .multilineTextAlignment(.leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, DesignTokens.Spacing.md)
+                                .padding(.vertical, DesignTokens.Spacing.sm)
+                                .frame(maxWidth: .infinity, minHeight: DesignTokens.ControlHeight.minTap, alignment: .leading)
+                                .background(isSelected ? DesignTokens.Colors.accent.opacity(colorScheme == .dark ? 0.18 : 0.12) : Color.clear,
+                                            in: shape)
+                                .overlay {
+                                    if isSelected && highContrast {
+                                        shape.strokeBorder(DesignTokens.Colors.accent.opacity(0.6), lineWidth: 1)
+                                    }
+                                }
+                                .contentShape(shape)
+                            }
+                            .buttonStyle(.plain)
+                            .hoverEffect(.highlight)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                        }
+                    }
+                    .padding(.horizontal, DesignTokens.Spacing.md)
+                }
+            }
+            .background(DesignTokens.Colors.canvas)
+        }
+    }
+
     /// Opens at the setting that the connection panel points to.
     @MainActor private struct FocusedForm<Content: View>: View {
         let target: HealthControlAction?
@@ -388,47 +547,9 @@ import SwiftUI
     @MainActor private struct DisplaySection: View {
         let owner: SettingsView
 
-        private var selectedRate: CastingFrameRate {
-            owner.castingFrameRate.forPanel(supports120: owner.networkManager.supportsCasting120)
-        }
-
-        private var performancePicker: some View {
-            Picker("Frame rate", selection: Binding(
-                get: { selectedRate },
-                set: { owner.castingFrameRate = $0 })) {
-                Text("Automatic").accessibilityLabel("Automatic").tag(CastingFrameRate.automatic)
-                Text("60 fps").accessibilityLabel("Smooth, 60 frames per second").tag(CastingFrameRate.fps60)
-                if owner.networkManager.supportsCasting120 {
-                    Text("120 fps").accessibilityLabel("Fast motion, up to 120 frames per second").tag(CastingFrameRate.fps120)
-                }
-            }
-            .accessibilityLabel("Frame rate")
-            .frame(minHeight: 44)
-        }
-
         var body: some View {
             Section {
-                if owner.typeSize.isAccessibilitySize {
-                    performancePicker.pickerStyle(.menu)
-                } else {
-                    performancePicker.pickerStyle(.segmented)
-                }
-                Group {
-                    if !owner.networkManager.supportsCasting120 {
-                        Text("This iPad shows up to 60 fps.")
-                    } else {
-                        switch selectedRate {
-                        case .automatic:
-                            Text("Second display: up to 120 fps on the same network or a cable, 60 fps over VPN. Set when you connect.")
-                        case .fps60:
-                            Text("Second display: 60 fps on every connection.")
-                        case .fps120:
-                            Text("Second display: up to 120 fps on every connection.")
-                        }
-                    }
-                }
-                .font(.footnote)
-                .foregroundStyle(owner.secondary)
+                CastingFrameRateRows(network: owner.networkManager)
                 if owner.networkManager.displayCapabilities != nil {
                     // Only a user's pick sends a request; drafts synced from the PC never do.
                     Picker("Orientation", selection: Binding(
@@ -459,15 +580,15 @@ import SwiftUI
                     if let failure = owner.networkManager.displayConfigurationFailureMessage {
                         Label(failure, systemImage: "exclamationmark.triangle")
                             .font(.footnote)
-                            .foregroundStyle(Color(uiColor: SessionInk.warning))
+                            .foregroundStyle(DesignTokens.Colors.warning)
                     }
                 } else {
-                    Text("Connect to your PC to change the display.")
+                    Text("Connect in Second display to change orientation.")
                         .foregroundStyle(owner.secondary)
                 }
                 Toggle("Show frame rate on screen", isOn: owner.$showPerformanceHUD).tint(owner.switchTint)
             } header: {
-                Text("Picture")
+                Text("Second display")
             }
             .listRowBackground(owner.rowBackground)
         }
@@ -476,20 +597,11 @@ import SwiftUI
     @MainActor private struct StreamSection: View {
         let owner: SettingsView
         var body: some View {
-            let manualFallback = owner.networkManager.legacyAutomaticBitrateUnavailable
-            let automaticBitrate = owner.draftAdaptiveBitrateEnabled && owner.supportsAudioAndAuto && !manualFallback
+            let automaticBitrate = !owner.phone && owner.draftAdaptiveBitrateEnabled && owner.supportsAudioAndAuto
+                && !owner.networkManager.legacyAutomaticBitrateUnavailable
             Section {
                 RemoteVideoPicker(network: owner.networkManager)
                 AdaptiveQualityControls(network: owner.networkManager, switchTint: owner.switchTint)
-                Toggle("Automatic bitrate", isOn: Binding(
-                    get: { automaticBitrate },
-                    set: { value in
-                        guard owner.supportsAudioAndAuto, !manualFallback else { return }
-                        owner.draftAdaptiveBitrateEnabled = value
-                        owner.saveDesiredSettings()
-                    }))
-                    .tint(owner.switchTint)
-                    .disabled(!owner.supportsAudioAndAuto || manualFallback)
                 BitrateControl(network: owner.networkManager, audioEnabled: owner.draftAudioEnabled,
                                secondary: owner.secondary, showsLimits: true)
                     .id(HealthControlAction.quality)
@@ -519,7 +631,9 @@ import SwiftUI
                         .foregroundStyle(owner.secondary)
                 }
             } header: {
-                Text("Quality")
+                let title = owner.networkManager.isRemoteControlSession ? "Remote control" : "Video & audio"
+                Text(owner.sessionPCName.map { "\($0) · \(title)" } ?? title)
+                    .fixedSize(horizontal: false, vertical: true)
             } footer: {
                 if automaticBitrate || owner.networkManager.autoQualityEnabled {
                     Text("Video adapts to your connection.")
@@ -541,7 +655,7 @@ import SwiftUI
                     get: { manager.remoteClipboardEnabled }, set: { manager.setRemoteClipboardEnabled($0) }))
                 if manager.remoteClipboardEnabled, manager.isRemoteControlSession {
                     if pasteboard.reason == .hostDisallowed {
-                        Text("Clipboard sync is off on the PC.").font(.footnote).foregroundStyle(manager.capabilities.remoteCaption)
+                        Text("Clipboard sync is off on the PC.").font(.footnote).foregroundStyle(DesignTokens.Colors.textSecondary)
                     } else {
                         RemoteReconnectHint(network: manager, feature: RemoteClipboardProtocol.features)
                     }
@@ -551,7 +665,7 @@ import SwiftUI
                     .disabled(!manager.remoteClipboardEnabled)
                 if manager.isRemoteControlSession, manager.remoteClipboardEnabled, manager.automaticClipboardSending,
                    pasteboard.canSend, let pause = pasteboard.automaticPause {
-                    Text(pause).font(.footnote).foregroundStyle(manager.capabilities.remoteCaption).fixedSize(horizontal: false, vertical: true)
+                    Text(pause).font(.footnote).foregroundStyle(DesignTokens.Colors.textSecondary).fixedSize(horizontal: false, vertical: true)
                 }
                 if !manager.isRemoteControlSession, pasteboard.canSend {
                     VStack(alignment: .leading, spacing: 8) {
@@ -568,10 +682,10 @@ import SwiftUI
                             Spacer()
                             Image(systemName: "chevron.right")
                                 .font(.footnote.weight(.semibold))
-                                .foregroundStyle(Color(uiColor: SessionInk.secondary))
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
                                 .accessibilityHidden(true)
                         }
-                        .foregroundStyle(Color(uiColor: SessionInk.text))
+                        .foregroundStyle(DesignTokens.Colors.textPrimary)
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
                     }
@@ -581,7 +695,7 @@ import SwiftUI
             } footer: {
                 Text("Automatic sending can copy passwords to your PC.")
             }
-            .listRowBackground(Color(uiColor: showsFiles ? SessionInk.surface : .secondarySystemGroupedBackground))
+            .listRowBackground(DesignTokens.Colors.surface)
         }
     }
 
@@ -589,7 +703,7 @@ import SwiftUI
         let owner: SettingsView
         var body: some View {
             Section {
-                IdleTimeoutSettings()
+                IdleTimeoutSettings(family: owner.networkManager.capabilities.family)
                 if owner.networkManager.isRemoteControlSession {
                     SecurityScreenPreference(network: owner.networkManager)
                 }
@@ -635,7 +749,7 @@ import SwiftUI
                     Text(owner.forgetMessage)
                 }
             } header: {
-                Text("Connection")
+                Text("Connection & security")
             }
             .listRowBackground(owner.rowBackground)
         }
@@ -643,9 +757,17 @@ import SwiftUI
 
     @MainActor private struct AdvancedSection: View {
         let owner: SettingsView
+        var inline = false
         var body: some View {
             if owner.phone {
                 rows
+            } else if inline {
+                Section {
+                    rows
+                } header: {
+                    Text("Troubleshooting")
+                }
+                .listRowBackground(owner.rowBackground)
             } else {
                 Section {
                     DisclosureGroup("Advanced", isExpanded: owner.$showAdvanced) { rows }
@@ -656,7 +778,37 @@ import SwiftUI
             }
         }
 
+        private func automaticBitrateDetail(manualFallback: Bool) -> String {
+            if manualFallback {
+                return "Second display legacy mode. Paused while Automatic quality or manual fallback is active."
+            }
+            return "Second display legacy mode. Lets the PC adjust bitrate when Automatic quality is off."
+        }
+
+        private var legacyBitrate: some View {
+            let manualFallback = owner.networkManager.legacyAutomaticBitrateUnavailable
+            let automaticBitrate = owner.draftAdaptiveBitrateEnabled && owner.supportsAudioAndAuto && !manualFallback
+            return Toggle(isOn: Binding(
+                get: { automaticBitrate },
+                set: { value in
+                    guard owner.supportsAudioAndAuto, !manualFallback else { return }
+                    owner.draftAdaptiveBitrateEnabled = value
+                    owner.saveDesiredSettings()
+                })) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Automatic bitrate")
+                    Text(automaticBitrateDetail(manualFallback: manualFallback))
+                        .font(.footnote)
+                        .foregroundStyle(owner.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+                .tint(owner.switchTint)
+                .disabled(!owner.supportsAudioAndAuto || manualFallback)
+        }
+
         @ViewBuilder private var rows: some View {
+                    if !owner.phone && owner.supportsAudioAndAuto { legacyBitrate }
                     if !owner.networkManager.fixedRemoteBitrate,
                        !owner.networkManager.isRemoteControlSession || owner.networkManager.effectiveQualitySummary == nil {
                         LabeledContent("PC is using", value: owner.networkManager.remoteBitrateUnconfirmed
@@ -712,7 +864,15 @@ import SwiftUI
     @ObservedObject var network: NetworkManager
     let switchTint: Color
     var body: some View {
-        Toggle("Automatic quality", isOn: Binding(get: { network.autoQualityEnabled }, set: { network.setAutoQualityEnabled($0) }))
+        Toggle(isOn: Binding(get: { network.autoQualityEnabled }, set: { network.setAutoQualityEnabled($0) })) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Automatic quality")
+                Text("Adapts sharpness, frame rate, and bitrate for this PC.")
+                    .font(.footnote)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
             .disabled(!network.adaptiveQualityAvailable)
             .tint(switchTint)
         if !network.adaptiveQualityAvailable {
@@ -943,9 +1103,9 @@ enum ConnectionHealthCopy {
         let connected = network.connectionState == .streaming
         let status = ConnectionHealthCopy.phoneStatus(for: network.connectionHealth.verdict)
         let color: Color = switch status.tone {
-        case .good: .green
-        case .warning: .orange
-        case .waiting: .secondary
+        case .good: DesignTokens.Colors.positive
+        case .warning: DesignTokens.Colors.warning
+        case .waiting: DesignTokens.Colors.textSecondary
         }
         LabeledContent("Connection") {
             HStack(spacing: 6) {
@@ -994,10 +1154,11 @@ private extension Notification.Name {
 
     var body: some View {
         Section("Connection") {
-            IdleTimeoutSettings()
+            IdleTimeoutSettings(family: network.capabilities.family)
             PhoneConnectionQuality(network: network)
             SecurityScreenPreference(network: network)
         }
+        .listRowBackground(DesignTokens.Colors.surface)
     }
 }
 
@@ -1006,8 +1167,8 @@ enum PhoneSettingsSection: String, CaseIterable {
 }
 
 extension ClientDeviceCapabilities {
-    var remoteTint: Color { family == .phone ? Color(uiColor: .systemBlue) : Color(uiColor: SessionInk.accent) }
-    var remoteCaption: Color { family == .phone ? .secondary : Color(uiColor: SessionInk.secondary) }
+    var remoteTint: Color { family == .phone ? DesignTokens.Colors.accent : Color(uiColor: SessionInk.accent) }
+    var remoteCaption: Color { family == .phone ? DesignTokens.Colors.textSecondary : Color(uiColor: SessionInk.secondary) }
 }
 
 @MainActor final class TransferReconnectPresenter: ObservableObject {
@@ -1126,7 +1287,7 @@ extension View {
                 }
             }
             .font(.footnote)
-            .foregroundStyle(network.capabilities.remoteCaption)
+            .foregroundStyle(DesignTokens.Colors.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -1140,7 +1301,7 @@ extension View {
             Text("Reconnect").frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
-        .foregroundStyle(network.capabilities.remoteTint)
+        .foregroundStyle(DesignTokens.Colors.accent)
         .accessibilityHint(controls ? "Reconnects to use controls." :
             (feature == RemoteClipboardProtocol.features ? "Reconnects to use clipboard sync." : "Reconnects to use security screens."))
     }
@@ -1158,8 +1319,8 @@ extension View {
     let setSize: (RemoteDisplaySettings.Size) -> Void
     let setRefreshRate: (RemoteDisplaySettings.RefreshRate) -> Void
 
-    private var accent: Color { live ? Color(uiColor: SessionInk.accent) : .accentColor }
-    private var captionColor: Color { live ? Color(uiColor: SessionInk.secondary) : .secondary }
+    private var accent: Color { DesignTokens.Colors.accent }
+    private var captionColor: Color { DesignTokens.Colors.textSecondary }
 
     private func label(_ title: String, value: String, disabled: Bool = false) -> some View {
         let name = Text(title).foregroundStyle(disabled ? captionColor : Color.primary)
@@ -1311,6 +1472,7 @@ extension View {
     @ObservedObject var network: NetworkManager
     let target: WifiReconnectTarget
     @State private var settings: RemoteVideoSettings?
+    @State private var loading = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1320,6 +1482,10 @@ extension View {
                                 setSize: { update(size: $0) }, setRefreshRate: { update(refreshRate: $0) })
                     .font(.subheadline)
                 Divider()
+            } else if loading {
+                ProgressView("Loading…")
+            } else {
+                Text("Video settings unavailable.").foregroundStyle(DesignTokens.Colors.textSecondary)
             }
         }
         .onAppear { update() }
@@ -1328,8 +1494,9 @@ extension View {
     private func update(codec: RemoteVideoPreference? = nil, udp: Bool? = nil,
                         size: RemoteDisplaySettings.Size? = nil,
                         refreshRate: RemoteDisplaySettings.RefreshRate? = nil) {
-        guard let endpoint = target.endpoint else { return }
+        guard let endpoint = target.endpoint else { loading = false; return }
         network.savedRemoteVideo(for: endpoint, setting: codec, udp: udp, size: size, refreshRate: refreshRate) {
+            loading = false
             settings = $0
         }
     }
@@ -1349,9 +1516,51 @@ extension View {
                             setRefreshRate: { network.setRemoteRefreshRate($0, generation: video.generation, confirm: confirm) })
             Text(video.status)
                 .font(.footnote)
-                .foregroundStyle(Color(uiColor: SessionInk.secondary))
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityHidden(video.status == video.transportHint)
         }
+    }
+}
+
+/// The Second display rate, shared by Settings and the home screen options.
+@MainActor struct CastingFrameRateRows: View {
+    @ObservedObject var network: NetworkManager
+    @AppStorage(ClientPreferenceKeys.castingFrameRate) private var castingFrameRate = CastingFrameRate.load()
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var selectedRate: CastingFrameRate {
+        castingFrameRate.forPanel(supports120: network.supportsCasting120)
+    }
+
+    private var performancePicker: some View {
+        Picker("Frame rate", selection: Binding(get: { selectedRate }, set: { castingFrameRate = $0 })) {
+            Text("Automatic").accessibilityLabel("Automatic").tag(CastingFrameRate.automatic)
+            Text("60 fps").accessibilityLabel("Smooth, 60 frames per second").tag(CastingFrameRate.fps60)
+            if network.supportsCasting120 {
+                Text("120 fps").accessibilityLabel("Fast motion, up to 120 frames per second").tag(CastingFrameRate.fps120)
+            }
+        }
+        .accessibilityLabel("Frame rate")
+        .frame(minHeight: 44)
+    }
+
+    private var caption: String {
+        guard network.supportsCasting120 else { return "This iPad shows up to 60 fps." }
+        switch selectedRate {
+        case .automatic:
+            return "Second display: up to 120 fps on the same network or a cable, 60 fps over VPN. Set when you connect."
+        case .fps60: return "Second display: 60 fps on every connection."
+        case .fps120: return "Second display: up to 120 fps on every connection."
+        }
+    }
+
+    var body: some View {
+        if typeSize.isAccessibilitySize {
+            performancePicker.pickerStyle(.menu)
+        } else {
+            performancePicker.pickerStyle(.segmented)
+        }
+        Text(caption).font(.footnote).foregroundStyle(DesignTokens.Colors.textSecondary)
     }
 }

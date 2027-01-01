@@ -4,6 +4,51 @@ import XCTest
 import Network
 @testable import iPadCasting
 
+final class DashboardPresentationTests: XCTestCase {
+    func testCompanionStacksByItsOwnWidthAndType() {
+        XCTAssertTrue(DashboardLayout.stacksCompanion(width: 320, largeText: false))
+        XCTAssertTrue(DashboardLayout.stacksCompanion(width: 376, largeText: true))
+        XCTAssertFalse(DashboardLayout.stacksCompanion(width: 376, largeText: false))
+    }
+
+    func testSplitNeedsRoomForTheDetail() {
+        XCTAssertFalse(SettingsLayout.usesSplit(width: 600, regular: true, accessibility: false))
+        XCTAssertFalse(SettingsLayout.usesSplit(width: 900, regular: true, accessibility: true))
+        XCTAssertFalse(SettingsLayout.usesSplit(width: 900, regular: false, accessibility: false))
+        XCTAssertTrue(SettingsLayout.usesSplit(width: 768, regular: true, accessibility: false))
+    }
+
+    func testOnlyAuthenticationHidesPhoneTabs() {
+        for state in [ConnectionState.awaitingHostIdentity, .awaitingPIN, .submittingPIN, .authFailed(reason: "")] {
+            XCTAssertTrue(state.isPairing)
+        }
+        for state in [ConnectionState.idle, .connecting, .streaming, .disconnected(reason: "")] {
+            XCTAssertFalse(state.isPairing)
+        }
+    }
+
+    func testDecimalPINUsesFourASCIIDigits() {
+        XCTAssertEqual(PairingPIN.digits("０ ١x२3-4"), "0123")
+        XCTAssertEqual(PairingPIN.digits("Ⅳ½²三"), "")
+        XCTAssertTrue(PairingPIN.valid("0001"))
+        for invalid in ["", "123", "12345", "１２３４", "123x"] {
+            XCTAssertFalse(PairingPIN.valid(invalid))
+        }
+    }
+
+    func testRemovalNamesEveryAffectedSlotIncludingPendingRequests() {
+        let idle = NetworkManager.TransferStopCheck(generation: 1, activities: [], owner: nil, state: .init())
+        let pending = NetworkManager.TransferStopCheck(generation: 1, activities: [UUID()], owner: nil, state: .init())
+        XCTAssertNil(PairRemovalCheck.promptText(one: idle, two: idle, first: "1", second: "2"))
+        XCTAssertEqual(PairRemovalCheck.promptText(one: pending, two: idle, first: "1", second: "2"),
+                       "1 — The pending file request will stop.")
+        XCTAssertEqual(PairRemovalCheck.promptText(one: idle, two: pending, first: "1", second: "2"),
+                       "2 — The pending file request will stop.")
+        XCTAssertEqual(PairRemovalCheck.promptText(one: pending, two: pending, first: "1", second: "2"),
+                       "1 — The pending file request will stop.\n2 — The pending file request will stop.")
+    }
+}
+
 // Some integration conditions combine state from multiple queues without a publisher.
 // Sample those on the main actor and stop sampling as soon as the waiter returns.
 @MainActor
@@ -285,6 +330,8 @@ final class ConnectScreenTests: XCTestCase {
 
         let allOffline = Dictionary(uniqueKeysWithValues: addresses.map { ($0, HostPresence.offline) })
         let saved = model.cards(discovered: [], names: [:])
+        XCTAssertEqual(saved[0].presence(in: [:]), .checking)
+        XCTAssertEqual(saved[0].presence(in: allOffline), .offline)
         let offlineOrder = PhonePCCard.listOrder(saved, primary: hosts[4], states: allOffline)
         XCTAssertEqual(offlineOrder.cards.map(\.host), hosts)
         XCTAssertNil(offlineOrder.prominentID)
@@ -928,7 +975,8 @@ final class PadConnectDashboardTests: DashboardFixtureTests {
     func testSavedServiceWithoutLiveRowHasDefinedStatus() throws {
         let card = try XCTUnwrap(PadConnectScreenModel(mode: .secondDisplay, history: []).tabCards(
             for: .lan, savedReconnectTarget: service(1), hasReconnectTarget: true).first)
-        XCTAssertEqual(card.presence(in: [:]), .offline)
+        XCTAssertEqual(card.presence(in: [:]), .checking)
+        XCTAssertEqual(PhoneStatusBadge(card.presence(in: [:]), checkingSeconds: 0, probing: false), .notChecked)
     }
 
     func testCastMergedResumeAndExplicitLiveStayDistinct() throws {

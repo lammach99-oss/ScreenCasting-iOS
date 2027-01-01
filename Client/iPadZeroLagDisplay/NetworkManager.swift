@@ -1242,6 +1242,7 @@ public class NetworkManager: ObservableObject {
             screenSwitchPermissionRequest = nil
             screenSwitchPermissionTimedOut = false
             deferredSourceDisplay = nil
+            deferredSourceRate = false
             captureTargetVideo.reset();captureTargetDecodeStarted=false
             captureTargetH264ParameterSets=nil
             cancelCaptureTargetRecoveryOnQueue()
@@ -9028,11 +9029,6 @@ public class NetworkManager: ObservableObject {
                   let mode = PipelineMode.decode(payload),
                   committedPipelineMode.acknowledge(mode) else { return }
             if !remoteInputConnection { decoder.configureRefreshRate(UInt32(mode.targetFps)) }
-            // The USB request already reconciled source ownership. An FPS echo
-            // can arrive between retirement and the confirming catalogue.
-            if (activeTransportKind != .usb || connectionHandoffInProgress) && captureTargetOwnsPresentation {
-                abandonCaptureTargetPresentationOnQueue()
-            }
             transportTelemetry.beginFreshFrameRate(generation: generation)
             return
 
@@ -10397,8 +10393,12 @@ public class NetworkManager: ObservableObject {
         guard capabilities.allowsCasting else { return }
         dispatchPrecondition(condition: .onQueue(networkQueue))
         guard wireAuthenticatedGeneration == connectionGeneration else { return }
-        if activeTransportKind == .usb && !connectionHandoffInProgress { releasePresentedSourceOnQueue() }
-        if captureTargets.pending != nil || captureTargets.applied != nil { abandonCaptureTargetPresentationOnQueue() }
+        if captureTargets.pending != nil || captureTargets.applied != nil && captureTargets.inputBlocked {
+            deferredSourceRate = true
+            return
+        }
+        deferredSourceRate = false
+        if !connectionHandoffInProgress { releasePresentedSourceOnQueue() }
         committedPipelineMode.request(desiredPipelineMode)
         sendWireMessage(
             type: .pipelineMode,
@@ -10408,9 +10408,15 @@ public class NetworkManager: ObservableObject {
             "[IPAD][PIPELINE_MODE] mode=\(desiredPipelineMode) reason=\(reason)")
     }
 
+    private var deferredSourceRate = false
     private var deferredSourceDisplay: (preference: DisplayPreference, orientation: ClientDisplayOrientation)?
 
     private func flushDeferredSourceDisplayOnQueue() {
+        if deferredSourceRate {
+            // Choose the sender now: a quality baseline may have arrived while the source was switching.
+            deferredSourceRate = false
+            requestPipelineModeOnQueue(desiredPipelineMode)
+        }
         guard !captureTargets.isSwitching, let deferred = deferredSourceDisplay else { return }
         deferredSourceDisplay = nil
         requestDisplayConfiguration(preference: deferred.preference, interfaceOrientation: deferred.orientation)
@@ -10675,6 +10681,7 @@ public class NetworkManager: ObservableObject {
         orientationDebounceWorkItem?.cancel()
         orientationDebounceWorkItem = nil
         deferredSourceDisplay = nil
+        deferredSourceRate = false
         activeDisplayCapabilities = nil
         pendingDisplayPreference = nil
         latestDisplayPreference = nil
@@ -11318,8 +11325,11 @@ public class NetworkManager: ObservableObject {
             guard adaptiveIncomingOnQueue(data, sequence: sequence, isIDR: isIDR,
                                           receivedAt: receivedAt, receiveUs: nil) else { return }
             captureAvailability.noteFrameReceived(sequence: sequence)
-            _=consumeCaptureTargetVideoOnQueue(data, sequence: sequence, isIDR: isIDR,
-                                               lengthPrefixed: true, receivedAt: receivedAt)
+            if consumeCaptureTargetVideoOnQueue(data, sequence: sequence, isIDR: isIDR,
+                                                lengthPrefixed: true, receivedAt: receivedAt) { return }
+            guard mirrorControl.permitsVideoSequence(sequence),
+                  admitCaptureContinuationOnQueue(sequence: sequence, decoder: decoder.currentSessionGeneration, isIDR: isIDR) else { return }
+            captureTargetDecodeForTesting?(data, sequence, decoder.currentSessionGeneration)
         }
     }
     func receiveRemoteMonitorContextForTesting(_ context: RemoteInputContextCommand, keyframe: Bool) {

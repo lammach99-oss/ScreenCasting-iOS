@@ -65,6 +65,7 @@
 		30011111111111111111110A /* DiscoveryManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 201111111111111111111111 /* DiscoveryManager.swift */; };
 		30011111111111111111110B /* AudioManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 201211111111111111111112 /* AudioManager.swift */; };
 		30011111111111111111110C /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 201311111111111111111113 /* SettingsView.swift */; };
+		DE5100000000000000000001 /* DesignTokens.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE5100000000000000000002 /* DesignTokens.swift */; };
 		AD17400000000000000000B0 /* IdleAutoLock.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD17400000000000000000B1 /* IdleAutoLock.swift */; };
 		D1EC00000000000000000000 /* IPhoneDirectAddress.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1EC00000000000000000001 /* IPhoneDirectAddress.swift */; };
 		D1EC00000000000000000100 /* IPhoneDirectDisplay.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1EC00000000000000000101 /* IPhoneDirectDisplay.swift */; };
@@ -277,6 +278,7 @@
 		201111111111111111111111 /* DiscoveryManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscoveryManager.swift; sourceTree = "<group>"; };
 		201211111111111111111112 /* AudioManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioManager.swift; sourceTree = "<group>"; };
 		201311111111111111111113 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		DE5100000000000000000002 /* DesignTokens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignTokens.swift; sourceTree = "<group>"; };
 		AD17400000000000000000B1 /* IdleAutoLock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IdleAutoLock.swift; sourceTree = "<group>"; };
 		D1EC00000000000000000001 /* IPhoneDirectAddress.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPhoneDirect/IPhoneDirectAddress.swift; sourceTree = "<group>"; };
 		D1EC00000000000000000101 /* IPhoneDirectDisplay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPhoneDirect/IPhoneDirectDisplay.swift; sourceTree = "<group>"; };
@@ -526,6 +528,7 @@
 				201111111111111111111111 /* DiscoveryManager.swift */,
 				201211111111111111111112 /* AudioManager.swift */,
 				201311111111111111111113 /* SettingsView.swift */,
+				DE5100000000000000000002 /* DesignTokens.swift */,
 				AD17400000000000000000B1 /* IdleAutoLock.swift */,
 				D1EC00000000000000000001 /* IPhoneDirectAddress.swift */,
 				D1EC00000000000000000101 /* IPhoneDirectDisplay.swift */,
@@ -844,6 +847,7 @@
 				30011111111111111111110A /* DiscoveryManager.swift in Sources */,
 				30011111111111111111110B /* AudioManager.swift in Sources */,
 				30011111111111111111110C /* SettingsView.swift in Sources */,
+				DE5100000000000000000001 /* DesignTokens.swift in Sources */,
 				AD17400000000000000000B0 /* IdleAutoLock.swift in Sources */,
 				D1EC00000000000000000000 /* IPhoneDirectAddress.swift in Sources */,
 				D1EC00000000000000000100 /* IPhoneDirectDisplay.swift in Sources */,

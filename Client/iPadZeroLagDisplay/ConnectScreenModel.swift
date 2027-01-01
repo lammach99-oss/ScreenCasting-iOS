@@ -863,6 +863,13 @@ enum PhonePCPreferences {
 }
 
 extension ConnectionState {
+    var isPairing: Bool {
+        switch self {
+        case .awaitingHostIdentity, .awaitingPIN, .submittingPIN, .authFailed: return true
+        default: return false
+        }
+    }
+
     var canChooseHost: Bool {
         switch self {
         case .idle, .disconnected: return true
@@ -1318,7 +1325,7 @@ struct PhonePCCard: Identifiable {
     func presence(in states: [RemoteHostAddress: HostPresence]) -> HostPresence {
         if seen { return .online }
         let addresses = presenceAddresses
-        if addresses.isEmpty { return .offline }
+        if addresses.isEmpty { return .checking }
         if addresses.contains(where: { states[$0] == .online }) { return .online }
         return addresses.allSatisfy { states[$0] == .offline } ? .offline : .checking
     }

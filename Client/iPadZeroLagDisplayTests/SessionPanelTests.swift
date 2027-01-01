@@ -8,8 +8,8 @@ final class SessionPanelTests: XCTestCase {
     @MainActor func testSharedRemoteColorsAccessibleStatusAndContainerAlerts() throws {
         let phone = ClientDeviceCapabilities(family: .phone)
         let pad = ClientDeviceCapabilities(family: .pad)
-        XCTAssertEqual(phone.remoteCaption, Color.secondary)
-        XCTAssertEqual(phone.remoteTint, Color(uiColor: .systemBlue))
+        XCTAssertEqual(phone.remoteCaption, DesignTokens.Colors.textSecondary)
+        XCTAssertEqual(phone.remoteTint, DesignTokens.Colors.accent)
         XCTAssertEqual(pad.remoteCaption, Color(uiColor: SessionInk.secondary))
         XCTAssertEqual(pad.remoteTint, Color(uiColor: SessionInk.accent))
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
@@ -29,6 +29,93 @@ final class SessionPanelTests: XCTestCase {
         XCTAssertTrue(settings.contains("Stop the file transfer and reconnect?"))
         XCTAssertTrue(settings.contains("Button(\"Reconnect\", role: .destructive) { prompt.reconnect() }"))
         XCTAssertTrue(settings.contains("Button(\"Cancel\", role: .cancel) { prompt.cancel() }"))
+    }
+
+    func testPanelReservesRoomForScrollingBelowTools() {
+        XCTAssertFalse(SessionPanelLayout.canPin(available: 528, header: 0, footer: 80))
+        XCTAssertFalse(SessionPanelLayout.canPin(available: 528, header: 300, footer: 0))
+        XCTAssertTrue(SessionPanelLayout.canPin(available: 528, header: 300, footer: 80))
+        XCTAssertFalse(SessionPanelLayout.canPin(available: 527, header: 300, footer: 80))
+        XCTAssertFalse(SessionPanelLayout.canPin(available: 528, header: 420, footer: 100))
+    }
+
+    func testPhoneRailOrder() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appendingPathComponent("iPadZeroLagDisplay/SessionPanelOverlay.swift"),
+                                encoding: .utf8)
+        let rail = try XCTUnwrap(source.components(separatedBy: "func railItems(").last?
+            .components(separatedBy: "func controls(").first)
+        let items = rail.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { $0.hasPrefix("PhoneRailHealthControl(") || $0.hasPrefix("railItem(") || $0.hasPrefix("screenMenu(") }
+        XCTAssertEqual(items.count, 5)
+        for (line, prefix) in zip(items, ["PhoneRailHealthControl(", "railItem(\"keyboard\"", "railItem(\"computermouse\"",
+                                         "screenMenu(", "railItem(\"ellipsis\""]) {
+            XCTAssertTrue(line.hasPrefix(prefix), line)
+        }
+    }
+
+    func testPhoneHandleFitsAboveKeyboard() {
+        XCTAssertEqual(PhoneRailLayout.handleHeight(available: 169), 52)
+        XCTAssertEqual(PhoneRailLayout.handleHeight(available: 48), 48)
+        XCTAssertEqual(PhoneRailLayout.handleHeight(available: 36), 36)
+    }
+
+    func testPillStartsEachDragAtTheVisibleEdge() {
+        XCTAssertEqual(SessionPillPresentation.offset(stored: 357, translation: -100, width: 600), -40)
+        XCTAssertEqual(SessionPillPresentation.offset(stored: -357, translation: 100, width: 600), 40)
+        XCTAssertEqual(SessionPillPresentation.offset(stored: 357, translation: 0, width: 600), 60)
+        XCTAssertEqual(SessionPillPresentation.offset(stored: 0, translation: -600, width: 600), -60)
+        XCTAssertEqual(SessionPillPresentation.offset(stored: 100, translation: 20, width: 480), 0)
+        XCTAssertEqual(SessionPillPresentation.hint(isOpen: true), "Close session controls")
+        XCTAssertEqual(SessionPillPresentation.hint(isOpen: false), "Open session controls")
+    }
+
+    func testHealthSummaryNamesFallbackFiguresForVoiceOver() {
+        func summary(_ figures: [HealthFigure]) -> SessionConnectionSummary? {
+            SessionConnectionSummary(health: ConnectionHealthPresentation(verdict: .good, tone: .good, symbol: "",
+                verdictText: "", adviceText: nil, action: nil, actionLabel: nil, figures: figures))
+        }
+        let received = HealthFigure(id: "received", label: "Received", value: "8 Mbps", accessibleText: "Received 8 Mbps")
+        let bitrate = HealthFigure(id: "bitrate", label: "Bitrate", value: "10 Mbps", accessibleText: "Bitrate 10 Mbps")
+        let fps = HealthFigure(id: "fps", label: "Frame rate", value: "60 FPS", accessibleText: "Frame rate 60 FPS")
+        XCTAssertNil(summary([]))
+        XCTAssertEqual(summary([received, bitrate])?.text, "8 Mbps \u{00B7} 10 Mbps")
+        XCTAssertEqual(summary([received, bitrate])?.accessibleText, "Received 8 Mbps, Bitrate 10 Mbps")
+        XCTAssertEqual(summary([received, fps])?.accessibleText, "Frame rate 60 FPS")
+    }
+
+    func testDisplayStopCopyKeepsConfirmationAndClassicDisconnect() {
+        XCTAssertFalse(SessionStopCopy.isDisplayOnly(access: nil, inputRevoked: false))
+        XCTAssertFalse(SessionStopCopy.isDisplayOnly(access: .control, inputRevoked: false))
+        XCTAssertTrue(SessionStopCopy.isDisplayOnly(access: .control, inputRevoked: true))
+        XCTAssertTrue(SessionStopCopy.isDisplayOnly(access: .view, inputRevoked: false))
+        let display = SessionStopCopy(displayOnly: true, pc: "PC")
+        XCTAssertEqual(display.action, "Stop display")
+        XCTAssertEqual(display.question, "Stop display on PC?")
+        let classic = SessionStopCopy(displayOnly: false, pc: "PC")
+        XCTAssertEqual(classic.action, "Disconnect")
+        XCTAssertEqual(classic.question, "Disconnect from PC?")
+    }
+
+    func testPressedFillsUseExistingPalette() {
+        XCTAssertEqual(DesignButtonStyle.Variant.primary.pressedOverlay, DesignTokens.Colors.textPrimary.opacity(0.12))
+        XCTAssertEqual(DesignButtonStyle.Variant.quiet.pressedOverlay, DesignTokens.Colors.textPrimary.opacity(0.12))
+        XCTAssertEqual(DesignButtonStyle.Variant.secondary.pressedOverlay, DesignTokens.Colors.surface.opacity(0.5))
+        XCTAssertEqual(DesignButtonStyle.Variant.destructive.pressedOverlay,
+                       Color(uiColor: DesignTokens.DarkUIColors.canvas).opacity(0.12))
+    }
+
+    func testPhoneRailFitsTheClearRegionBesideAFloatingKeyboard() {
+        let bounds = CGRect(x: 0, y: 0, width: 667, height: 375)
+        let frame = CGRect(x: 360, y: 40, width: 307, height: 180)
+        let space = SessionKeyboardSpace.measure(bounds: bounds, keyboard: frame)
+        for collapsed in [false, true] {
+            let layout = PhoneRailLayout(size: bounds.size, landscape: true, video: .zero,
+                                         keyboardInset: space.bottom, collapsed: collapsed,
+                                         keyboardAvailable: space.available)
+            XCTAssertEqual(layout.rail.minY, frame.maxY)
+            XCTAssertEqual(layout.rail.maxY, bounds.maxY)
+        }
     }
 
     func testPhonePanelOnlyOffersRemoteTools() {
@@ -350,7 +437,7 @@ final class SessionPanelTests: XCTestCase {
             encoding: .utf8)
         let footer = try XCTUnwrap(source.components(separatedBy: "struct PanelFooter: View").last?
             .components(separatedBy: "struct PanelActionButton: View").first)
-        XCTAssertTrue(footer.contains("\"Disconnect\""))
+        XCTAssertTrue(footer.contains("SessionStopCopy("))
         XCTAssertFalse(footer.contains("Gestures"))
         let moreInput = try XCTUnwrap(source.components(separatedBy: "struct MoreInputSection: View").last?
             .components(separatedBy: "struct ConnectionSection: View").first)
@@ -985,12 +1072,12 @@ final class SessionPanelTests: XCTestCase {
         XCTAssertTrue(shell.contains("if owner.networkManager.remoteInputReady { owner.touchSection }"))
         let sections = try XCTUnwrap(shell.components(separatedBy: "struct ClassicSections").last)
         var previous = sections.startIndex
-        for name in ["owner.screens", "connectionPicker", "tools", "touchSection", "remoteActions"] {
+        for name in ["connectionPicker", "tools", "owner.screens", "touchSection", "remoteActions"] {
             let range = try XCTUnwrap(sections.range(of: name))
             XCTAssertGreaterThanOrEqual(range.lowerBound, previous)
             previous = range.upperBound
         }
-        XCTAssertTrue(panel.contains("min(420, proxy.size.width - 24)"))
+        XCTAssertTrue(panel.contains("min(340, availableWidth)"))
         XCTAssertTrue(panel.contains("footer(owner.session)"))
         XCTAssertFalse(panel.contains("minimumScaleFactor"))
     }

@@ -2,6 +2,13 @@ import XCTest
 @testable import iPadCasting
 
 final class IdleAutoLockTests: XCTestCase {
+    func testOnlyIdleSinglePCSettingsUseTheFullScreenCover() {
+        XCTAssertEqual(SettingsOrigin(live: false, paired: false), .home)
+        XCTAssertEqual(SettingsOrigin(live: true, paired: false), .session)
+        XCTAssertEqual(SettingsOrigin(live: false, paired: true), .session)
+        XCTAssertEqual(SettingsOrigin(live: true, paired: true), .session)
+    }
+
     func testOnlyActiveStreamingPictureKeepsAwake() {
         let states: [ConnectionState] = [.idle, .listening, .connecting, .awaitingHostIdentity,
             .awaitingPIN, .submittingPIN, .authFailed(reason: ""), .disconnected(reason: ""), .streaming]

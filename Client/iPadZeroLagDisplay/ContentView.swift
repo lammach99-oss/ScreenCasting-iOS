@@ -41,10 +41,40 @@ private extension Color {
     static let inkHairline = Color(uiColor: SessionInk.hairline)
     static let inkText = Color(uiColor: SessionInk.text)
     static let inkSecondary = Color(uiColor: SessionInk.secondary)
-    static let inkWarning = Color(uiColor: SessionInk.warning)
-    static let inkDanger = Color(uiColor: SessionInk.danger)
     static let inkAccent = Color(uiColor: SessionInk.accent)
     static let inkOnAccent = Color(uiColor: SessionInk.onAccent)
+}
+
+enum PairingPIN {
+    static func digits(_ text: String) -> String {
+        var result = ""
+        for scalar in text.unicodeScalars where scalar.properties.numericType == .decimal {
+            if let value = scalar.properties.numericValue { result += String(Int(value)) }
+            if result.count == 4 { break }
+        }
+        return result
+    }
+
+    static func valid(_ text: String) -> Bool {
+        text.utf8.count == 4 && text.utf8.allSatisfy { (48...57).contains($0) }
+    }
+}
+
+private struct PairingCardScroll<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    @State private var height: CGFloat?
+
+    var body: some View {
+        ScrollView {
+            content().background {
+                GeometryReader { proxy in
+                    Color.clear.onChange(of: proxy.size.height, initial: true) { _, value in height = value }
+                }
+            }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(maxHeight: height)
+    }
 }
 
 @MainActor struct PINEntryView: View {
@@ -55,146 +85,219 @@ private extension Color {
     let onSubmit: () -> Void
     let onCancel: () -> Void
 
-    private var canSubmit: Bool { pin.count == 4 && !submitting }
+    private var canSubmit: Bool { PairingPIN.valid(pin) && !submitting }
+    @State private var showsError = false
+
+    private var pinInput: Binding<String> {
+        Binding(get: { pin }, set: { value in
+            guard !submitting else { return }
+            pin = PairingPIN.digits(value)
+            if !pin.isEmpty { showsError = false }
+        })
+    }
+
+    private func submit() {
+        guard canSubmit else { return }
+        onSubmit()
+    }
 
     @FocusState private var isFocused: Bool
     @State private var shakeAttempts: CGFloat = 0
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
         ZStack {
-            Color.black.opacity(0.7)
+            Color.black.opacity(colorScheme == .dark ? 0.7 : 0.35)
                 .ignoresSafeArea()
                 .onTapGesture { } // Consume taps to block dismissal
 
-            VStack(spacing: 24) {
-                PINHeading(owner: self)
-
-                PINProgress(owner: self)
-
-                // Invisible SecureField capturing keyboard input
-                SecureField("", text: $pin)
-                    .keyboardType(.numberPad)
-                    .focused($isFocused)
-                    .frame(width: 1, height: 1)
-                    .opacity(0.01)
-                    .accessibilityLabel("PIN")
-                    .onChange(of: pin) { _, newValue in
-                        if newValue.count > 4 {
-                            pin = String(newValue.prefix(4))
-                        }
-                        let filtered = newValue.filter(\.isNumber)
-                        if filtered != newValue { pin = filtered }
-                    }
-
-                Button(action: { isFocused = true }) {
-                    Text("Show the number pad")
-                        .font(.footnote)
-                        .foregroundStyle(Color.inkSecondary)
-                        .frame(minHeight: 44)
-                }
-
-                if authFailed {
-                    Label(failureReason, systemImage: "exclamationmark.triangle")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(Color.inkDanger)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(Color.inkDanger.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .transition(.opacity.combined(with: .scale(scale: 0.95)))
-                }
-
-                PINActions(owner: self)
-            }
-            .padding(28)
-            .frame(maxWidth: 360)
-            .background(Color.inkSurface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Color.inkHairline, lineWidth: 0.5))
-            .shadow(color: .black.opacity(0.4), radius: 30, x: 0, y: 10)
-            .accessibilityAddTraits(.isModal)
+            PairingCardScroll { cardContent }
+                .frame(maxWidth: 380)
+                .background(DesignTokens.Colors.surface, in: shape)
+                .overlay(shape.strokeBorder(DesignTokens.Colors.hairline,
+                                            lineWidth: DesignTokens.borderWidth(increasedContrast: contrast == .increased)))
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.4 : 0.18), radius: 30, x: 0, y: 10)
+                .padding(DesignTokens.Spacing.lg)
+                .accessibilityAddTraits(.isModal)
         }
-        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .onAppear {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 isFocused = true
             }
         }
-        .onChange(of: authFailed) { _, newValue in
-            if newValue {
-                withAnimation(.default) {
-                    shakeAttempts += 1
+        .onChange(of: authFailed, initial: true) { previous, newValue in
+            if !newValue { showsError = false }
+            if newValue && (!previous || pin.isEmpty) {
+                showsError = true
+                if !reduceMotion {
+                    withAnimation(.default) {
+                        shakeAttempts += 1
+                    }
                 }
-                // Clear PIN after failed attempt so user can retype
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                    pin = ""
-                }
-            }
-        }
-    }
-    @MainActor private struct PINHeading: View {
-        let owner: PINEntryView
-        var body: some View {
-            VStack(spacing: 8) {
-                Image(systemName: "lock.shield")
-                    .font(.system(size: 40))
-                    .foregroundStyle(Color.inkText)
-                    .accessibilityHidden(true)
-                Text("Enter pairing PIN")
-                    .font(.title2.weight(.semibold))
-                    .foregroundStyle(Color.inkText)
-                Text("Type the 4-digit PIN shown on your Windows PC.")
-                    .font(.subheadline)
-                    .multilineTextAlignment(.center)
-                    .foregroundStyle(Color.inkSecondary)
+                pin = ""
+                isFocused = true
             }
         }
     }
 
-    @MainActor private struct PINProgress: View {
-        let owner: PINEntryView
-        var body: some View {
-            HStack(spacing: 20) {
-                ForEach(0..<4, id: \.self) { index in
-                    ZStack {
-                        Circle()
-                            .stroke(index < owner.pin.count ? Color.inkAccent : Color.inkHairline, lineWidth: 2)
-                            .frame(width: 22, height: 22)
-                        if index < owner.pin.count {
-                            Circle()
-                                .fill(Color.inkAccent)
-                                .frame(width: 12, height: 12)
-                                .transition(.scale.combined(with: .opacity))
+    private var cardContent: some View {
+        VStack(spacing: DesignTokens.Spacing.xl) {
+            PINHeading()
+
+            PINCodeField(
+                pin: pinInput,
+                isFocused: $isFocused,
+                authFailed: showsError,
+                shakeAttempts: shakeAttempts,
+                submit: submit
+            )
+
+            if showsError {
+                let errorShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+                Label(failureReason.isEmpty ? "Incorrect PIN. Try again." : failureReason,
+                      systemImage: "exclamationmark.triangle")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(DesignTokens.Colors.danger)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(DesignTokens.Colors.danger.opacity(0.12), in: errorShape)
+                    .overlay {
+                        if contrast == .increased {
+                            errorShape.strokeBorder(DesignTokens.Colors.danger, lineWidth: 1)
                         }
                     }
-                    .animation(.spring(response: 0.2, dampingFraction: 0.7), value: owner.pin.count)
+                    .transition(DesignTokens.Motion.scaleOpacityTransition(reduceMotion: reduceMotion, scale: 0.95))
+            }
+
+            PINActions(owner: self)
+        }
+        .padding(DesignTokens.Spacing.xxl)
+    }
+
+    @MainActor private struct PINHeading: View {
+        var body: some View {
+            VStack(spacing: DesignTokens.Spacing.sm) {
+                Image(systemName: "lock.shield")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(DesignTokens.Colors.accent)
+                    .frame(width: 48, height: 48)
+                    .background(DesignTokens.Colors.accent.opacity(0.12),
+                                in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .accessibilityHidden(true)
+                Text("Enter pairing PIN")
+                    .font(DesignTokens.Typography.display)
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                Text("Type the 4-digit PIN shown on your Windows PC.")
+                    .font(.subheadline)
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @MainActor private struct PINCodeField: View {
+        @Binding var pin: String
+        var isFocused: FocusState<Bool>.Binding
+        let authFailed: Bool
+        let shakeAttempts: CGFloat
+        let submit: () -> Void
+
+        @Environment(\.colorScheme) private var colorScheme
+        @Environment(\.colorSchemeContrast) private var contrast
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+        private var highContrast: Bool { contrast == .increased }
+        private var focused: Bool { isFocused.wrappedValue }
+
+        var body: some View {
+            HStack(spacing: DesignTokens.Spacing.md) {
+                ForEach(0..<4, id: \.self) { index in
+                    box(at: index)
                 }
             }
-            .modifier(ShakeEffect(animatableData: owner.shakeAttempts))
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("\(owner.pin.count) of 4 digits entered")
+            .accessibilityHidden(true)
+            .overlay {
+                // Full-size transparent SecureField keeps tap focus, paste, hardware keyboard, and secure entry.
+                SecureField("", text: $pin)
+                    .textFieldStyle(.plain)
+                    .keyboardType(.numberPad)
+                    .textContentType(.oneTimeCode)
+                    .focused(isFocused)
+                    .foregroundStyle(.clear)
+                    .tint(.clear)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(TapGesture().onEnded { isFocused.wrappedValue = true })
+                    .onSubmit { submit() }
+                    .accessibilityLabel("PIN")
+                    .accessibilityValue("\(pin.count) of 4 digits entered")
+                    .accessibilityHint("Enter or paste the 4-digit PIN shown on your PC.")
+            }
+            .modifier(ShakeEffect(animatableData: reduceMotion ? 0 : shakeAttempts))
+        }
+
+        private func box(at index: Int) -> some View {
+            let filled = index < pin.count
+            let active = focused && !authFailed && index == min(pin.count, 3)
+            let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
+            let fill: Color = authFailed ? DesignTokens.Colors.danger.opacity(0.08)
+                : active ? DesignTokens.Colors.accent.opacity(colorScheme == .dark ? 0.14 : 0.08)
+                : filled ? DesignTokens.Colors.surface : DesignTokens.Colors.raised
+            let stroke: Color = authFailed ? DesignTokens.Colors.danger
+                : active ? DesignTokens.Colors.accent
+                : filled ? DesignTokens.Colors.accent.opacity(highContrast ? 0.8 : 0.45)
+                : DesignTokens.Colors.hairline
+            let lineWidth: CGFloat = (authFailed || active) ? (highContrast ? 2.5 : 2) : (highContrast ? 1.5 : 1)
+
+            return ZStack {
+                shape.fill(fill)
+                if filled {
+                    Circle()
+                        .fill(DesignTokens.Colors.textPrimary)
+                        .frame(width: 12, height: 12)
+                        .transition(DesignTokens.Motion.scaleOpacityTransition(reduceMotion: reduceMotion, scale: 0.6))
+                }
+            }
+            .frame(maxWidth: 56, minHeight: 56)
+            .overlay(shape.strokeBorder(stroke, lineWidth: lineWidth))
+            .overlay {
+                if active {
+                    RoundedRectangle(cornerRadius: DesignTokens.Radius.md + 2, style: .continuous)
+                        .stroke(DesignTokens.Colors.accent.opacity(highContrast ? 0.55 : 0.35), lineWidth: 2)
+                        .padding(-3)
+                }
+            }
+            .animation(DesignTokens.Motion.optional(.spring(response: 0.2, dampingFraction: 0.75), reduceMotion: reduceMotion),
+                       value: pin.count)
         }
     }
 
     @MainActor private struct PINActions: View {
         let owner: PINEntryView
         var body: some View {
-            VStack(spacing: 8) {
-                Button(action: owner.onSubmit) {
-                    Text("Confirm PIN")
-                        .font(.headline)
-                        .foregroundStyle(owner.canSubmit ? Color.inkOnAccent : Color.inkSecondary)
-                        .frame(maxWidth: .infinity, minHeight: 50)
-                        .background(owner.canSubmit ? Color.inkAccent : Color.inkRaised,
-                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                }
-                .disabled(!owner.canSubmit)
-                .animation(.easeInOut(duration: 0.2), value: owner.canSubmit)
+            VStack(spacing: DesignTokens.Spacing.sm) {
+                Button("Confirm PIN", action: owner.submit)
+                    .buttonStyle(.designPrimary(fullWidth: true, minHeight: DesignTokens.ControlHeight.hero))
+                    .disabled(!owner.canSubmit)
 
                 Button(action: owner.onCancel) {
                     Text("Cancel")
                         .font(.subheadline)
-                        .foregroundStyle(Color.inkSecondary)
-                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .frame(maxWidth: .infinity, minHeight: DesignTokens.ControlHeight.minTap)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             }
         }
     }
@@ -207,61 +310,67 @@ struct HostIdentityConfirmationView: View {
     let identityCode: String
     let onConfirm: () -> Void
     let onCancel: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         ZStack {
-            Color.black.opacity(0.7)
+            Color.black.opacity(colorScheme == .dark ? 0.7 : 0.35)
                 .ignoresSafeArea()
                 .onTapGesture { }
 
-            VStack(spacing: 22) {
-                VStack(spacing: 8) {
-                    Image(systemName: "checkmark.shield")
-                        .font(.system(size: 40))
-                        .foregroundStyle(Color.inkWarning)
-                        .accessibilityHidden(true)
-                    Text("Verify your Windows PC")
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(Color.inkText)
-                    Text("Compare this code with the one on the PC. Continue only if they match.")
-                        .font(.subheadline)
-                        .multilineTextAlignment(.center)
-                        .foregroundStyle(Color.inkSecondary)
+            PairingCardScroll { identityContent }
+                .frame(maxWidth: 360)
+                .background(DesignTokens.Colors.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(DesignTokens.Colors.hairline, lineWidth: DesignTokens.borderWidth(increasedContrast: contrast == .increased)))
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.4 : 0.18), radius: 30, x: 0, y: 10)
+                .accessibilityAddTraits(.isModal)
+        }
+    }
+
+    private var identityContent: some View {
+        VStack(spacing: 22) {
+            VStack(spacing: 8) {
+                Image(systemName: "checkmark.shield")
+                    .font(.system(size: 40))
+                    .foregroundStyle(DesignTokens.Colors.warning)
+                    .accessibilityHidden(true)
+                Text("Verify your Windows PC")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                Text("Compare this code with the one on the PC. Continue only if they match.")
+                    .font(.subheadline)
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+            }
+
+            Text(identityCode)
+                .font(.system(.title2, design: .monospaced).weight(.bold))
+                .foregroundStyle(DesignTokens.Colors.warning)
+                .tracking(1.5)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 16)
+                .frame(maxWidth: .infinity)
+                .background(DesignTokens.Colors.warning.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .accessibilityLabel("Identity code \(identityCode)")
+
+            VStack(spacing: 8) {
+                Button(action: onConfirm) {
+                    Text("The codes match")
+                        .font(.headline)
+                        .foregroundStyle(DesignTokens.Colors.onAccent)
+                        .frame(maxWidth: .infinity, minHeight: 50)
+                        .background(DesignTokens.Colors.accent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
-
-                Text(identityCode)
-                    .font(.system(.title2, design: .monospaced).weight(.bold))
-                    .foregroundStyle(Color.inkWarning)
-                    .tracking(1.5)
-                    .padding(.vertical, 16)
-                    .frame(maxWidth: .infinity)
-                    .background(Color.inkWarning.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .accessibilityLabel("Identity code \(identityCode)")
-
-                VStack(spacing: 8) {
-                    Button(action: onConfirm) {
-                        Text("The codes match")
-                            .font(.headline)
-                            .foregroundStyle(Color.inkOnAccent)
-                            .frame(maxWidth: .infinity, minHeight: 50)
-                            .background(Color.inkAccent, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-                    Button(action: onCancel) {
-                        Text("Cancel")
-                            .font(.subheadline)
-                            .foregroundStyle(Color.inkSecondary)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                    }
+                Button(action: onCancel) {
+                    Text("Cancel")
+                        .font(.subheadline)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .frame(maxWidth: .infinity, minHeight: 44)
                 }
             }
-            .padding(28)
-            .frame(maxWidth: 360)
-            .background(Color.inkSurface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).stroke(Color.inkHairline, lineWidth: 0.5))
-            .shadow(color: .black.opacity(0.4), radius: 30, x: 0, y: 10)
-            .accessibilityAddTraits(.isModal)
         }
-        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
+        .padding(28)
     }
 }
 
@@ -319,7 +428,7 @@ struct RemoteAddressField: View {
             } else if restored {
                 SessionScreen(manager: primary, focus: nil, scene: scene)
             } else {
-                Color.black.ignoresSafeArea()
+                DesignTokens.Colors.canvas.ignoresSafeArea()
             }
         }
         .onAppear {
@@ -332,6 +441,120 @@ struct RemoteAddressField: View {
                 Color.black.ignoresSafeArea().accessibilityLabel("Session hidden").transition(.identity)
             }
         }
+    }
+}
+
+@MainActor private struct SessionErrorCard<Content: View>: View {
+    @Environment(\.colorSchemeContrast) private var contrast
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
+        ViewThatFits(in: .vertical) {
+            content().fixedSize(horizontal: false, vertical: true)
+            ScrollView { content() }
+        }
+        .frame(maxWidth: 420)
+        .background(DesignTokens.Colors.surface, in: shape)
+        .overlay(shape.strokeBorder(DesignTokens.Colors.hairline,
+                                    lineWidth: DesignTokens.borderWidth(increasedContrast: contrast == .increased)))
+        .foregroundStyle(DesignTokens.Colors.textPrimary)
+        .tint(DesignTokens.Colors.accent)
+        .environment(\.colorScheme, .dark)
+        .clipShape(shape)
+        .padding(DesignTokens.Spacing.lg)
+    }
+}
+
+@MainActor private struct PairRecoveryCover: View {
+    @ObservedObject var focus: FocusCoordinator
+    @ObservedObject var manager: NetworkManager
+    let scene: String
+
+    @ViewBuilder var body: some View {
+        let selected = focus.model[focus.model.selected]
+        let other = focus.model[focus.model.selected.alternate]
+        if selected.phase == .offline && selected.retryRequested {
+            card(symbol: "wifi.slash", spinning: false, title: "Connection unavailable.",
+                 subtitle: PairSession.shared.name(selected.ordinal)) {
+                Button("Retry") { PairSession.shared.retry(selected.ordinal) }
+                    .buttonStyle(.designPrimary(fullWidth: true))
+                if other.phase == .parked {
+                    PairSwitchButton(focus: focus, scene: scene) {
+                        Text("Back to \(PairSession.shared.name(other.ordinal))")
+                    }
+                    .buttonStyle(.designQuiet(fullWidth: true))
+                }
+            }
+        } else if (selected.phase == .offline || selected.phase == .refused || selected.phase == .connecting)
+            && other.phase == .parked {
+            card(symbol: selected.phase == .connecting ? nil : "exclamationmark.triangle",
+                 spinning: selected.phase == .connecting,
+                 title: PairPanelModel.reason(selected.lastError), subtitle: nil) {
+                PairSwitchButton(focus: focus, scene: scene) {
+                    Text(PairPanelModel.switchLabel(PairSession.shared.name(other.ordinal)))
+                }
+                .buttonStyle(.designPrimary(fullWidth: true))
+            }
+        } else if selected.phase == .resuming && !manager.remoteSecureDesktopCovered {
+            let detail = other.phase == .refused ? PairPanelModel.reason(other.lastError) : PairPanelModel.label(other.phase)
+            card(symbol: nil, spinning: focus.binding != nil || other.phase == .connecting,
+                 title: focus.binding == nil ? PairSession.shared.name(other.ordinal) : nil,
+                 subtitle: focus.binding == nil ? detail : nil) {
+                if focus.binding == nil {
+                    if other.phase == .offline {
+                        Button("Retry") { PairSession.shared.retry(other.ordinal) }
+                            .buttonStyle(.designPrimary(fullWidth: true))
+                    }
+                    RemoveSecondPCButton(focus: focus, scene: scene)
+                        .buttonStyle(other.phase == .offline ? .designQuiet(fullWidth: true) : .designDestructive(fullWidth: true))
+                }
+            }
+        }
+    }
+
+    private func card<Actions: View>(
+        symbol: String?,
+        spinning: Bool,
+        title: String?,
+        subtitle: String?,
+        @ViewBuilder actions: @escaping () -> Actions
+    ) -> some View {
+        ZStack {
+            DesignTokens.Colors.canvas.ignoresSafeArea()
+            SessionErrorCard {
+                VStack(spacing: DesignTokens.Spacing.lg) {
+                    if spinning {
+                        ProgressView().accessibilityLabel("Connecting")
+                    } else if let symbol {
+                        Image(systemName: symbol)
+                            .font(.title2)
+                            .foregroundStyle(DesignTokens.Colors.warning)
+                            .accessibilityHidden(true)
+                    }
+                    if title != nil || subtitle != nil {
+                        VStack(spacing: DesignTokens.Spacing.xs) {
+                            if let title {
+                                Text(title)
+                                    .font(DesignTokens.Typography.cardTitle)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .accessibilityAddTraits(.isHeader)
+                            }
+                            if let subtitle {
+                                Text(subtitle)
+                                    .font(.subheadline)
+                                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    VStack(spacing: DesignTokens.Spacing.sm) { actions() }
+                }
+                .multilineTextAlignment(.center)
+                .padding(DesignTokens.Spacing.xl)
+            }
+        }
+        .environment(\.colorScheme, .dark)
     }
 }
 
@@ -351,46 +574,22 @@ struct RemoteAddressField: View {
                         PairTransportObserver(manager: focus.secondary, slot: .two)
                     }
                     .overlay {
-                        let selected = focus.model[focus.model.selected]
-                        let other = focus.model[focus.model.selected.alternate]
-                        if selected.phase == .offline && selected.retryRequested {
-                            VStack {
-                                Text("Connection unavailable.")
-                                Button("Retry") { PairSession.shared.retry(selected.ordinal) }
-                                if other.phase == .parked {
-                                    PairSwitchButton(focus: focus, scene: scene) {
-                                        Text("Back to \(PairSession.shared.name(other.ordinal))")
-                                    }
-                                }
-                            }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)
-                        } else if (selected.phase == .offline || selected.phase == .refused || selected.phase == .connecting)
-                            && other.phase == .parked {
-                            VStack {
-                                Text(PairPanelModel.reason(selected.lastError))
-                                PairSwitchButton(focus: focus, scene: scene) {
-                                    Text(PairPanelModel.switchLabel(PairSession.shared.name(other.ordinal))).frame(minHeight: 44)
-                                }
-                            }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)
-                        } else if selected.phase == .resuming && !manager.remoteSecureDesktopCovered {
-                            VStack(spacing: 12) {
-                                if focus.binding != nil || other.phase == .connecting {
-                                    ProgressView().accessibilityLabel("Connecting")
-                                }
-                                if focus.binding == nil {
-                                    Text(PairSession.shared.name(other.ordinal))
-                                    Text(other.phase == .refused ? PairPanelModel.reason(other.lastError) : PairPanelModel.label(other.phase))
-                                    if other.phase == .offline {
-                                        Button("Retry") { PairSession.shared.retry(other.ordinal) }
-                                    }
-                                    Button("Remove second PC") { PairSession.shared.remove(scene: scene) }
-                                }
-                            }.frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.black)
-                        }
+                        PairRecoveryCover(focus: focus, manager: manager, scene: scene)
                         PairEnrollmentOverlay(manager: focus.manager(focus.model.selected.alternate),
                                               slot: focus.model.selected.alternate)
                     }
             } else {
-                Color.black.ignoresSafeArea().overlay { Text("Session open in another window") }
+                ZStack {
+                    DesignTokens.Colors.canvas.ignoresSafeArea()
+                    SessionErrorCard {
+                        Text("Session open in another window")
+                            .font(DesignTokens.Typography.cardTitle)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(DesignTokens.Spacing.xl)
+                    }
+                }
+                .environment(\.colorScheme, .dark)
             }
         }
         .onAppear { lifecycle(scenePhase == .active) }
@@ -438,10 +637,12 @@ struct RemoteAddressField: View {
             case .awaitingHostIdentity:
                 HostIdentityConfirmationView(identityCode: manager.hostIdentityCode ?? "Unavailable",
                                              onConfirm: { manager.confirmHostIdentity() }, onCancel: cancel)
+                    .environment(\.colorScheme, .dark)
             case .awaitingPIN, .submittingPIN:
                 PINEntryView(pin: $pin, authFailed: false, failureReason: "",
                              submitting: manager.connectionState == .submittingPIN,
                              onSubmit: { manager.sendAuthPIN(pin) }, onCancel: cancel)
+                    .environment(\.colorScheme, .dark)
             default: EmptyView()
             }
         }
@@ -503,6 +704,21 @@ extension NetworkManager {
 
 // MARK: - SessionScreen
 
+enum SettingsOrigin {
+    case home, session
+
+    init(live: Bool, paired: Bool) {
+        self = live || paired ? .session : .home
+    }
+}
+
+private struct SettingsRequest: Identifiable {
+    let id = UUID()
+    let origin: SettingsOrigin
+    let name: String?
+    let target: HealthControlAction?
+}
+
 @MainActor private struct SessionScreen: View {
     @StateObject private var dashboardReconnect = TransferReconnectPresenter()
     private struct DashboardPCRename: Equatable {
@@ -512,6 +728,7 @@ extension NetworkManager {
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private static let geometryLogger = Logger(
         subsystem: Bundle.main.bundleIdentifier ?? "com.iPadZeroLagDisplay.client",
         category: "presentation")
@@ -553,8 +770,7 @@ extension NetworkManager {
     @State private var rendererGeometrySnapshot: RendererGeometrySnapshot?
     @State private var presentationGeometry: PresentationSurfaceGeometry?
     @State private var lastGeometrySnapshotLine = ""
-    @State private var isSettingsPresented = false
-    @State private var settingsTarget: HealthControlAction?
+    @State private var settingsRequest: SettingsRequest?
     @State private var targetDial: DashboardDial?
     @State private var choosingRemoteFlow = false
     @State private var isTransferPresented = false
@@ -595,24 +811,20 @@ extension NetworkManager {
         .allowsHitTesting(networkManager.targetSession?.active ?? true)
         .accessibilityHidden(networkManager.targetSession.map { !$0.active } ?? false)
         .environmentObject(inputSession)
-        .ignoresSafeArea()
-        .statusBarHidden(true)
-        .persistentSystemOverlays(.hidden)
+        .ignoresSafeArea(.all, edges: showsSelectedSurface ? .all : [])
+        .statusBarHidden(showsSelectedSurface)
+        .persistentSystemOverlays(showsSelectedSurface ? .hidden : .automatic)
         .background {
-            RootGeometryObserver(owner: self)
+            RootGeometryObserver(owner: self).ignoresSafeArea()
         }
         .modifier(SessionLifecycle(owner: self))
         .modifier(idleOverlay)
         .modifier(TargetFlow(owner: self))
-        .overlay {
-            CastingDisplayFailureOverlay(networkManager: networkManager)
-        }
-        .animation(.easeInOut(duration: 0.3), value: streamManager.isConnected)
+        .overlay { CastingDisplayFailureOverlay(networkManager: networkManager) }
+        .animation(DesignTokens.Motion.transition(reduceMotion: reduceMotion), value: streamManager.isConnected)
         // PIN entry overlay: shown when awaiting PIN or after auth failure
-        .overlay {
-            AuthenticationOverlay(owner: self)
-        }
-        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: isPINPhase)
+        .overlay { AuthenticationOverlay(owner: self) }
+        .animation(DesignTokens.Motion.spring(reduceMotion: reduceMotion), value: isPINPhase)
         .onChange(of: networkManager.connectionState) { _, newState in connectionStateChanged(newState) }
         .onChange(of: remoteControlMode) { _, _ in
             updateWifiBrowsing(for: networkManager.connectionState)
@@ -661,12 +873,35 @@ extension NetworkManager {
             offerGestureGuideIfNew()
         }
         .onChange(of: networkManager.mirrorControlState?.mode) { _, _ in offerGestureGuideIfNew() }
-        .sheet(isPresented: $isSettingsPresented, onDismiss: { settingsTarget = nil }) {
-            SettingsView(networkManager: networkManager, pairFocus: focus, pairScene: scene, initialFocus: settingsTarget)
-        }
+        .fullScreenCover(item: settingsBinding(.home), content: settings)
+        .sheet(item: settingsBinding(.session), content: settings)
         .sheet(isPresented: $isTransferPresented) {
-            TransferCenterSheet(networkManager: networkManager)
+            TransferCenterSheet(networkManager: networkManager, inSession: true)
         }
+    }
+
+    private var sessionPCName: String {
+        let label = focus.map { PairSession.shared.name($0.model.selected) }
+            ?? SessionPanelSnapshot.sessionHost(current: lastHostLabel, lastWifi: lastWifiHostLabel, usb: usbChosen)
+        let pin = networkManager.hostFingerprint ?? focus.flatMap { $0.model[$0.model.selected].peer?.fingerprint }
+        return PhonePCNameStore.title(defaultTitle: label.isEmpty ? "Your PC" : label, pin: pin, names: customPCNames)
+    }
+
+    private func openSettings(_ target: HealthControlAction? = nil) {
+        guard settingsRequest == nil else { return }
+        let origin = SettingsOrigin(live: networkManager.isConnected || streamManager.isConnected, paired: focus != nil)
+        settingsRequest = SettingsRequest(origin: origin, name: origin == .session ? sessionPCName : nil, target: target)
+    }
+
+    private func settingsBinding(_ origin: SettingsOrigin) -> Binding<SettingsRequest?> {
+        Binding(get: { settingsRequest?.origin == origin ? settingsRequest : nil },
+                set: { if $0 == nil && settingsRequest?.origin == origin { settingsRequest = nil } })
+    }
+
+    private func settings(_ request: SettingsRequest) -> some View {
+        SettingsView(networkManager: networkManager, pairFocus: focus, pairScene: scene,
+                     initialFocus: request.target, inSession: request.origin == .session)
+            .environment(\.sessionPCName, request.name)
     }
 
     @MainActor private struct CastingDisplayFailureOverlay: View {
@@ -679,17 +914,9 @@ extension NetworkManager {
         var body: some View {
             if networkManager.connectionState == .streaming, !networkManager.isRemoteControlSession,
                networkManager.effectiveDisplayState == nil, let reason = networkManager.displayOverlayFailure {
-                ViewThatFits(in: .vertical) {
-                    card(reason).fixedSize(horizontal: false, vertical: true)
-                    ScrollView { card(reason) }
+                SessionErrorCard {
+                    card(reason)
                 }
-                .frame(maxWidth: 420)
-                .background(Color.inkSurface, in: RoundedRectangle(cornerRadius: 14))
-                .foregroundStyle(Color.inkText)
-                .tint(Color.inkAccent)
-                .environment(\.colorScheme, .dark)
-                .clipShape(RoundedRectangle(cornerRadius: 14))
-                .padding()
                 // Outside ViewThatFits: its alternatives would present the same dialog twice.
                 .confirmationDialog("Disconnect from your PC?", isPresented: Binding(
                     get: { stopCheck != nil }, set: { if !$0 { stopCheck = nil } }),
@@ -800,6 +1027,8 @@ extension NetworkManager {
                 }
             }
             .foregroundStyle(Color.inkText)
+            .tint(DesignTokens.Colors.accent)
+            .environment(\.colorScheme, .dark)
             .buttonStyle(.bordered)
             .controlSize(.large)
         }
@@ -862,7 +1091,7 @@ extension NetworkManager {
     // MARK: - Computed Helpers
 
     /// Settings and File Transfer both pause local input to the PC while they cover the stream.
-    private var isSheetPresented: Bool { isSettingsPresented || isTransferPresented }
+    private var isSheetPresented: Bool { settingsRequest != nil || isTransferPresented }
 
     private var isHostIdentityPhase: Bool {
         networkManager.connectionState == .awaitingHostIdentity
@@ -977,7 +1206,7 @@ extension NetworkManager {
                         topInset: max(sessionPillHeight + 24, safe.top), bottomInset: safe.bottom)
                 }
         } else {
-            Color.inkCanvas
+            DesignTokens.Colors.canvas
                 .ignoresSafeArea()
         }
     }
@@ -1117,7 +1346,7 @@ extension NetworkManager {
             picture: showsSelectedSurface && presentedGeneration == networkManager.remoteKeyboardGeneration,
             disconnect: {
                 isSessionPanelOpen = false
-                isSettingsPresented = false
+                settingsRequest = nil
                 isTransferPresented = false
                 remoteInput.suspend(reason: 1)
                 networkManager.stop()
@@ -1125,8 +1354,8 @@ extension NetworkManager {
     }
 
     private func connectionStateChanged(_ newState: ConnectionState) {
-        if !newState.canChooseHost && newState != .streaming { isSettingsPresented = false }
-        if newState == .awaitingPIN, enteredPIN.count == 4 {
+        if !newState.canChooseHost && newState != .streaming { settingsRequest = nil }
+        if newState == .awaitingPIN, PairingPIN.valid(enteredPIN) {
             networkManager.sendAuthPIN(enteredPIN)
         }
         if newState == .streaming {
@@ -1168,10 +1397,11 @@ extension NetworkManager {
     /// so text is not squeezed beside its button.
     private var stacksRowsVertically: Bool {
         typeSize.isAccessibilitySize || horizontalSizeClass == .compact
+            || (rootSurfaceSize.width > 0 && rootSurfaceSize.width < 600)
     }
 
-    private var rowLayout: AnyLayout {
-        stacksRowsVertically ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+    private func layout(stacked: Bool) -> AnyLayout {
+        stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
             : AnyLayout(HStackLayout(alignment: .center, spacing: 12))
     }
 
@@ -1207,80 +1437,90 @@ extension NetworkManager {
         DisconnectedDashboard(owner: self)
     }
 
-    private var iPadAddressChip: some View {
-        Button {
-            UIPasteboard.general.string = streamManager.localIPAddress
-            copiedIP = true
-            UIAccessibility.post(notification: .announcement, argument: "Copied")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedIP = false }
-        } label: {
-            Label(copiedIP ? "Copied" : "This iPad \(streamManager.localIPAddress)",
-                  systemImage: copiedIP ? "checkmark" : "doc.on.doc")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .frame(minHeight: 32)
-                .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
-                .overlay(Capsule().stroke(Color(uiColor: .separator).opacity(0.4), lineWidth: 0.5))
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+    private func iPadAddressFooter(stacked: Bool) -> some View {
+        let row = layout(stacked: stacked)
+        return row {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("This iPad")
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                Text(streamManager.localIPAddress)
+                    .font(DesignTokens.Typography.metric)
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+            Button {
+                UIPasteboard.general.string = streamManager.localIPAddress
+                copiedIP = true
+                UIAccessibility.post(notification: .announcement, argument: "Copied")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copiedIP = false }
+            } label: {
+                Label(copiedIP ? "Copied" : "Copy address",
+                      systemImage: copiedIP ? "checkmark" : "doc.on.doc")
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(hasIPv4Address ? DesignTokens.Colors.accent : DesignTokens.Colors.textSecondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .fixedSize(horizontal: !stacked, vertical: false)
+            .hoverEffect(.highlight)
+            .disabled(!hasIPv4Address)
+            .accessibilityLabel(copiedIP ? "Copied" : "Copy address, This iPad \(streamManager.localIPAddress)")
+            .accessibilityHint("Copies the address")
         }
-        .buttonStyle(.plain)
-        .hoverEffect(.highlight)
-        .disabled(!hasIPv4Address)
-        .accessibilityLabel(copiedIP ? "Copied" : "This iPad's address \(streamManager.localIPAddress)")
-        .accessibilityHint("Copies the address")
     }
 
-    private var usbCard: some View {
+    private func usbCard(stacked: Bool) -> some View {
         let listening = networkManager.connectionState == .listening
-        return rowLayout {
-            Image(systemName: "cable.connector")
-                .font(.title3.weight(.medium))
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 38, height: 38)
-                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("USB-C cable")
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let recommendation = dashboardTab.usbRecommendation(networkManager.connectionSwitchState) {
-                    Text(recommendation)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("connectionRecommendation")
+        let buttonVariant: DesignButtonStyle.Variant = listening ? .quiet : .secondary
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
+            let row = layout(stacked: stacked)
+            row {
+                HStack(alignment: .center, spacing: DesignTokens.Spacing.md) {
+                    Image(systemName: "cable.connector")
+                        .font(.title3.weight(.medium))
+                        .foregroundStyle(DesignTokens.Colors.accent)
+                        .frame(width: 40, height: 40)
+                        .background(DesignTokens.Colors.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("USB-C cable")
+                            .font(DesignTokens.Typography.cardTitle)
+                            .foregroundStyle(DesignTokens.Colors.textPrimary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let recommendation = dashboardTab.usbRecommendation(networkManager.connectionSwitchState) {
+                            Text(recommendation)
+                                .font(DesignTokens.Typography.caption)
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityIdentifier("connectionRecommendation")
+                        }
+                        Text(listening ? "Waiting. On the PC, pick USB-C Direct. This iPad shows as \(UIDevice.current.name)."
+                             : "Plug in, tap Start, then pick USB-C Direct on the PC.")
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Text(listening ? "Waiting. On the PC, pick USB-C Direct. This iPad shows as \(UIDevice.current.name)."
-                     : "Plug in, tap Start, then pick USB-C Direct on the PC.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Button(listening ? "Stop" : "Start") {
+                    if listening { networkManager.stop() } else { startUSB() }
+                }
+                .buttonStyle(DesignButtonStyle(variant: buttonVariant, cornerRadius: DesignTokens.Radius.pill))
+                .fixedSize(horizontal: !stacked, vertical: false)
+                .hoverEffect(.highlight)
+                .disabled(isConnectBusy && !listening)
             }
-            if !stacksRowsVertically { Spacer(minLength: 8) }
-            Button(listening ? "Stop" : "Start") {
-                if listening { networkManager.stop() } else { startUSB() }
-            }
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.capsule)
-            .controlSize(.regular)
-            .fixedSize()
-            .frame(minWidth: 44, minHeight: 44)
-            .hoverEffect(.highlight)
-            .tint(listening ? .primary : Color.accentColor)
-            .disabled(isConnectBusy && !listening)
+            Divider().overlay(DesignTokens.Colors.hairline)
+            iPadAddressFooter(stacked: stacked)
         }
-        .padding(16)
+        .padding(DesignTokens.Spacing.lg)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            Color(uiColor: .secondarySystemGroupedBackground),
-            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-        )
+        .modifier(PadCardChrome())
     }
 
     // MARK: - Streaming HUD
@@ -1296,7 +1536,8 @@ extension NetworkManager {
                     Image(systemName: status.symbol)
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(Color(uiColor: SessionInk.warning))
-                        .shadow(color: Color(uiColor: SessionInk.canvas), radius: 0.5, x: 0, y: 1)
+                        .padding(4)
+                        .background(Color.inkCanvas, in: RoundedRectangle(cornerRadius: DesignTokens.Radius.sm))
                         .accessibilityLabel(status.verdictText)
                         .accessibilityIdentifier("session.performance.warning")
                 }
@@ -1403,6 +1644,7 @@ extension NetworkManager {
 
     @MainActor private struct AuthenticationOverlay: View {
         let owner: SessionScreen
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @ViewBuilder var body: some View {
             if owner.isHostIdentityPhase {
                 HostIdentityConfirmationView(
@@ -1415,7 +1657,7 @@ extension NetworkManager {
                         owner.networkManager.stop()
                     }
                 )
-                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                .transition(DesignTokens.Motion.scaleOpacityTransition(reduceMotion: reduceMotion))
                 .zIndex(10)
             } else if owner.isPINPhase {
                 PINEntryView(
@@ -1431,7 +1673,7 @@ extension NetworkManager {
                         owner.networkManager.stop()
                     }
                 )
-                .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                .transition(DesignTokens.Motion.scaleOpacityTransition(reduceMotion: reduceMotion))
                 .zIndex(10)
             }
         }
@@ -1477,7 +1719,8 @@ extension NetworkManager {
                            owner.networkManager.effectiveQualitySummary?.contains("text sharpness reduced") == true {
                             Text("text sharpness reduced")
                                 .font(.caption.weight(.semibold)).foregroundStyle(Color.inkText)
-                                .shadow(color: .inkCanvas, radius: 0.5, x: 0, y: 1)
+                                .padding(DesignTokens.Spacing.xs)
+                                .background(Color.inkCanvas, in: RoundedRectangle(cornerRadius: DesignTokens.Radius.sm))
                                 .accessibilityIdentifier("session.reducedSharpness")
                         }
                         Spacer()
@@ -1485,8 +1728,7 @@ extension NetworkManager {
                     .allowsHitTesting(false)
                     SessionPanelOverlay(
                         networkManager: owner.networkManager,
-                        hostLabel: owner.focus.map { PairSession.shared.name($0.model.selected) } ?? SessionPanelSnapshot.sessionHost(current: owner.lastHostLabel, lastWifi: owner.lastWifiHostLabel,
-                                                                    usb: owner.usbChosen),
+                        hostLabel: owner.sessionPCName,
                         isOpen: owner.$isSessionPanelOpen,
                         remoteInput: owner.remoteInput,
                         tailnetTarget: owner.networkManager.dialedTailnet,
@@ -1494,10 +1736,7 @@ extension NetworkManager {
                             frameReceiveMs: Double(owner.streamManager.frameReceiveMs), videoRxMbps: owner.networkManager.hudTelemetry.videoRxMbps) : nil,
                         onPillHeightChange: { owner.sessionPillHeight = $0 },
                         onFiles: { owner.isTransferPresented = true },
-                        onSettings: { target in
-                            owner.settingsTarget = target
-                            owner.isSettingsPresented = true
-                        },
+                        onSettings: { target in owner.openSettings(target) },
                         onGestures: { owner.showGestureGuide = true },
                         pairFocus: owner.focus, pairScene: owner.scene)
                     VStack {
@@ -1594,24 +1833,15 @@ extension NetworkManager {
         }
     }
 
-    @MainActor private struct ConnectionModePicker: View {
-        @Binding var remoteControlMode: Bool
-        var body: some View {
-            Picker("Connection mode", selection: $remoteControlMode) {
-                Text("Second display").tag(false)
-                Text("Remote control").tag(true)
-            }
-            .pickerStyle(.segmented)
-            .controlSize(.large)
-            .frame(minHeight: 44)
-        }
-    }
-
     @MainActor private struct DisconnectedDashboard: View {
         let owner: SessionScreen
         @StateObject private var castingPresence = HostPresenceMonitor(port: 27015)
         @StateObject private var remotePresence = HostPresenceMonitor(port: 27020)
         @State private var pendingForgetCard: PhonePCCard?
+        @State private var showDirect = false
+        @State private var options: PadOptionsRequest?
+        @State private var openAllSettings = false
+        @State private var wakeSheet: WakeSheetRequest?
 
         private var savedTarget: WifiReconnectTarget? { owner.networkManager.dashboardReconnectTarget }
         private var activePresence: HostPresenceMonitor {
@@ -1678,27 +1908,59 @@ extension NetworkManager {
             )
         }
 
+        private var savedOptionTarget: WifiReconnectTarget? {
+            owner.dashboardTab.showsReconnect(savedTarget, available: owner.networkManager.hasReconnectTarget)
+                ? savedTarget : nil
+        }
+
+        private var savedPCName: String {
+            if let card = currentCards.first(where: \.usesResume) { return card.title }
+            if let host = savedOptionTarget?.host { return owner.pcDisplay(for: host).title }
+            return "Saved PC"
+        }
+
         var body: some View {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
+            GeometryReader { proxy in
+                let width = proxy.size.width
+                let twoColumns = width >= 900 && !owner.typeSize.isAccessibilitySize
+                let compact = width < 600 || owner.horizontalSizeClass == .compact
+                let margin = DesignTokens.Spacing.screenMargin(compact: compact)
+                let rightWidth = twoColumns ? min(376, max(320, width * 0.33)) : min(680, width - 2 * margin)
+                ScrollView {
                     PadDashboardHeader(
-                        stacksVertically: owner.stacksRowsVertically,
+                        width: width,
+                        stacksVertically: owner.typeSize.isAccessibilitySize || compact,
+                        showsModePicker: owner.focus == nil,
+                        showsAddPCButton: owner.focus == nil,
+                        canAddPC: !owner.isConnectBusy,
                         showsSettingsButton: owner.focus == nil && !owner.isConnectBusy,
-                        addressChip: { owner.iPadAddressChip },
-                        onOpenSettings: { if !owner.isConnectBusy { owner.settingsTarget = nil; owner.isSettingsPresented = true } }
+                        remoteControlMode: owner.$remoteControlMode,
+                        onAddPC: { owner.showAddPCSheet = true },
+                        onOpenSettings: { if !owner.isConnectBusy { owner.openSettings() } }
                     )
-                    if let focus = owner.focus {
-                        pairControls(focus: focus)
-                    } else {
-                        connectionControls
-                    }
+                    Divider().overlay(DesignTokens.Colors.hairline)
+                    dashboardBody(twoColumns: twoColumns, rightWidth: rightWidth)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, margin)
+                        .padding(.vertical, DesignTokens.Spacing.xxl)
                 }
-                .frame(maxWidth: 640, alignment: .leading)
-                .frame(maxWidth: .infinity)
-                .padding(.horizontal, owner.horizontalSizeClass == .compact ? 16 : 24)
-                .padding(.vertical, 28)
             }
-            .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+            .background(DesignTokens.Colors.canvas.ignoresSafeArea())
+            .sheet(item: $wakeSheet) { $0.content }
+            .fullScreenCover(isPresented: $showDirect, onDismiss: {
+                IPhoneDirectSession.shared.disconnect()
+                IPhoneDirectSession.shared.clearMessage()
+            }) {
+                IPhoneDirectView(network: owner.networkManager)
+            }
+            .sheet(item: $options, onDismiss: optionsDismissed) { request in
+                PadSessionOptionsSheet(networkManager: owner.networkManager, mode: request.mode,
+                                       savedTarget: request.target, savedPCName: request.name,
+                                       onOpenSettings: { openAllSettings = true })
+            }
+            .onChange(of: owner.isConnectBusy) { _, busy in
+                if busy { options = nil; openAllSettings = false }
+            }
             .accessibilityHidden(owner.isPINPhase || owner.isHostIdentityPhase)
             .transferReconnectAlert(owner.dashboardReconnect, network: owner.networkManager,
                                     enabled: owner.networkManager.connectionSwitchState.offersReconnect &&
@@ -1727,36 +1989,68 @@ extension NetworkManager {
             ))
         }
 
-        private func pairControls(focus: FocusCoordinator) -> some View {
-            VStack(alignment: .leading, spacing: 16) {
-                PairSwitcherRow(focus: focus, scene: owner.scene)
-                if let failure = focus.model[focus.model.selected].lastError {
-                    Text(PairPanelModel.reason(failure))
-                        .fixedSize(horizontal: false, vertical: true)
+        @ViewBuilder private func dashboardBody(twoColumns: Bool, rightWidth: CGFloat) -> some View {
+            if let focus = owner.focus {
+                pairControls(focus: focus)
+                    .frame(maxWidth: 560, alignment: .leading)
+            } else {
+                let columns = twoColumns
+                    ? AnyLayout(HStackLayout(alignment: .top, spacing: DesignTokens.Spacing.xxl))
+                    : AnyLayout(VStackLayout(alignment: .leading, spacing: DesignTokens.Spacing.xl))
+                let stacked = owner.stacksRowsVertically
+                    || DashboardLayout.stacksCompanion(width: rightWidth, largeText: owner.typeSize >= .xLarge)
+                columns {
+                    connectionControls
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    companionControls(stacked: stacked)
+                        .frame(width: twoColumns ? rightWidth : nil, alignment: .leading)
                 }
-                if focus.model[focus.model.selected].phase == .offline {
-                    Button("Retry selected PC") { PairSession.shared.retry(focus.model.selected) }
-                        .frame(minHeight: 44)
-                }
-                Button("Settings") { if !owner.isConnectBusy { owner.settingsTarget = nil; owner.isSettingsPresented = true } }
-                    .disabled(owner.isConnectBusy)
-                    .frame(minHeight: 44)
+                .frame(maxWidth: twoColumns ? 1200 : 680, alignment: .leading)
             }
         }
 
-        @ViewBuilder private var connectionControls: some View {
-            VStack(alignment: .leading, spacing: 16) {
-                ConnectionModePicker(remoteControlMode: owner.$remoteControlMode)
-                PadRoutePicker(selectedRoute: owner.$selectedRoute)
+        private func optionsDismissed() {
+            guard openAllSettings else { return }
+            openAllSettings = false
+            if !owner.isConnectBusy { owner.openSettings() }
+        }
+
+        private func pairControls(focus: FocusCoordinator) -> some View {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
+                PairSwitcherRow(focus: focus, scene: owner.scene)
+                if let failure = focus.model[focus.model.selected].lastError {
+                    Text(PairPanelModel.reason(failure))
+                        .font(DesignTokens.Typography.body)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: DesignTokens.Spacing.md) {
+                    if focus.model[focus.model.selected].phase == .offline {
+                        Button("Retry selected PC") { PairSession.shared.retry(focus.model.selected) }
+                            .buttonStyle(DesignButtonStyle(variant: .primary, cornerRadius: DesignTokens.Radius.pill))
+                    }
+                    Button("Settings") { if !owner.isConnectBusy { owner.openSettings() } }
+                        .buttonStyle(DesignButtonStyle(variant: .quiet, cornerRadius: DesignTokens.Radius.pill))
+                        .disabled(owner.isConnectBusy)
+                }
+            }
+            .padding(DesignTokens.Spacing.lg)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .modifier(PadCardChrome())
+        }
+
+        private var connectionControls: some View {
+            let cards = currentCards
+            let searching = owner.selectedRoute == .lan && owner.discoveryManager.status == .browsing
+                && cards.isEmpty && !owner.discoveryTimedOut
+            return VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
+                PadRoutePicker(selectedRoute: owner.$selectedRoute, cardsCount: cards.count,
+                               stacksVertically: owner.stacksRowsVertically)
                 connectionBanner
                 PadPCListSection(
-                    route: owner.selectedRoute,
-                    cards: currentCards,
-                    discoveryStatus: owner.discoveryManager.status,
-                    presence: activePresence,
-                    canChooseHost: !owner.isConnectBusy,
-                    wakeCandidates: wakeCandidates,
-                    relayPresence: remotePresence,
+                    wakeSheet: $wakeSheet, route: owner.selectedRoute, cards: cards, discoveryStatus: owner.discoveryManager.status,
+                    isSearching: searching, presence: activePresence, canChooseHost: !owner.isConnectBusy,
+                    wakeCandidates: wakeCandidates, relayPresence: remotePresence,
                     onConnect: { owner.connectPadCard($0, explicitLive: $1) },
                     onRename: { owner.beginRename(pin: $0.pin, currentTitle: $0.title) },
                     onShowInfo: { owner.padInfoCard = $0 },
@@ -1764,22 +2058,34 @@ extension NetworkManager {
                     onAddPC: { owner.showAddPCSheet = true },
                     onRetryDiscovery: { owner.dashboardTab.retryDiscovery(owner.discoveryManager) }
                 )
+            }
+        }
+
+        private func companionControls(stacked: Bool) -> some View {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
                 if owner.dashboardTab == .secondDisplay {
-                    owner.usbCard
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+                        PadSectionLabel("Wired & local")
+                        owner.usbCard(stacked: stacked)
+                    }
                 }
                 if owner.networkManager.capabilities.allowsIPhoneDirect {
-                    IPhoneDirectEntry(network: owner.networkManager, rowLayout: owner.rowLayout,
-                                      stacked: owner.stacksRowsVertically)
-                        .disabled(owner.isConnectBusy || owner.streamManager.isConnected)
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+                        PadSectionLabel("Direct devices")
+                        IPhoneDirectEntry(network: owner.networkManager, rowLayout: owner.layout(stacked: stacked),
+                                          stacked: stacked, presented: $showDirect)
+                            .disabled(owner.isConnectBusy || owner.streamManager.isConnected)
+                    }
                 }
-                PadSessionOptionsCard(
-                    networkManager: owner.networkManager,
-                    mode: owner.dashboardTab,
-                    savedTarget: owner.dashboardTab.showsReconnect(
-                        savedTarget, available: owner.networkManager.hasReconnectTarget
-                    ) ? savedTarget : nil,
-                    isConnectBusy: owner.isConnectBusy
-                )
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+                    PadSectionLabel("Options")
+                    PadSessionOptionsCard(
+                        networkManager: owner.networkManager, mode: owner.dashboardTab,
+                        savedTarget: savedOptionTarget, savedPCName: savedPCName,
+                        isConnectBusy: owner.isConnectBusy, stacksVertically: stacked, options: $options
+                    )
+                    .id(savedOptionTarget)
+                }
             }
         }
 
@@ -1797,10 +2103,7 @@ extension NetworkManager {
                     owner.enteredPIN = ""
                     owner.networkManager.reconnectConnectionOverWifi(confirm: owner.dashboardReconnect.confirm)
                 }
-                .buttonStyle(.borderedProminent)
-                .buttonBorderShape(.capsule)
-                .controlSize(.regular)
-                .frame(minHeight: 44)
+                .buttonStyle(DesignButtonStyle(variant: .primary, cornerRadius: DesignTokens.Radius.pill))
                 .hoverEffect(.highlight)
             }
         }
@@ -1863,14 +2166,15 @@ extension NetworkManager {
     @MainActor private struct StatusLine: View {
         let owner: SessionScreen
         let status: ConnectScreenStatus
+        @Environment(\.colorSchemeContrast) private var contrast
 
         private var tintColor: Color {
             switch status.tone {
-            case .warning: return .orange
-            case .danger: return .red
-            case .ready: return .green
-            case .busy: return Color.accentColor
-            case .neutral: return .secondary
+            case .warning: return DesignTokens.Colors.warning
+            case .danger: return DesignTokens.Colors.danger
+            case .ready: return DesignTokens.Colors.positive
+            case .busy: return DesignTokens.Colors.accent
+            case .neutral: return DesignTokens.Colors.textSecondary
             }
         }
 
@@ -1886,7 +2190,9 @@ extension NetworkManager {
 
         var body: some View {
             let tint = tintColor
-            return owner.rowLayout {
+            let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
+            let row = owner.layout(stacked: owner.stacksRowsVertically)
+            return row {
                 HStack(alignment: .center, spacing: 10) {
                     Group {
                         switch status.tone {
@@ -1901,21 +2207,21 @@ extension NetworkManager {
                     .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(status.text)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
+                            .font(DesignTokens.Typography.control)
+                            .foregroundStyle(DesignTokens.Colors.textPrimary)
                             .fixedSize(horizontal: false, vertical: true)
                         if let detail = status.detail {
                             Text(detail)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .font(DesignTokens.Typography.caption)
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .accessibilityElement(children: .combine)
                 }
-                if !owner.stacksRowsVertically { Spacer(minLength: 8) }
                 // A USB wait is stopped from the USB-C card, so the status line does not repeat its Stop.
-                if status.action != .none && !(status.action == .stop && owner.networkManager.connectionState == .listening) {
+                if status.action != .none && !(status.action == .stop && owner.dashboardTab == .secondDisplay && owner.networkManager.connectionState == .listening) {
                     Button(actionLabel) {
                         switch status.action {
                         case .connect, .retry:
@@ -1931,103 +2237,194 @@ extension NetworkManager {
                             break
                         }
                     }
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
-                    .fixedSize()
-                    .frame(minWidth: 44, minHeight: 44)
+                    .buttonStyle(DesignButtonStyle(variant: .quiet, cornerRadius: DesignTokens.Radius.pill))
+                    .fixedSize(horizontal: !owner.stacksRowsVertically, vertical: false)
                     .hoverEffect(.highlight)
                 }
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background(tint.opacity(contrast == .increased ? 0.18 : 0.12), in: shape)
+            .overlay {
+                if contrast == .increased { shape.strokeBorder(tint.opacity(0.6), lineWidth: 1) }
+            }
         }
     }
 }
 
-@MainActor private struct PadDashboardHeader<AddressChip: View>: View {
-    let stacksVertically: Bool
-    let showsSettingsButton: Bool
-    @ViewBuilder let addressChip: () -> AddressChip
-    let onOpenSettings: () -> Void
+private struct PadCardChrome: ViewModifier {
+    var enabled: Bool = true
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
+        content
+            .background { if enabled { shape.fill(DesignTokens.Colors.surface) } }
+            .overlay {
+                if enabled {
+                    shape.strokeBorder(DesignTokens.Colors.hairline,
+                                       lineWidth: DesignTokens.borderWidth(increasedContrast: contrast == .increased))
+                }
+            }
+    }
+}
+
+private struct PadSectionLabel: View {
+    let text: String
+    init(_ text: String) { self.text = text }
 
     var body: some View {
-        if stacksVertically {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .center, spacing: 12) {
-                    brandLabel
-                    Spacer(minLength: 8)
-                    if showsSettingsButton { settingsButton }
+        Text(text)
+            .font(DesignTokens.Typography.caption.weight(.semibold))
+            .textCase(.uppercase)
+            .foregroundStyle(DesignTokens.Colors.textSecondary)
+            .padding(.horizontal, DesignTokens.Spacing.xs)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+@MainActor private struct ConnectionModePicker: View {
+    @Binding var remoteControlMode: Bool
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var picker: some View {
+        Picker("Connection mode", selection: $remoteControlMode) {
+            Text("Second display").tag(false)
+            Text("Remote control").tag(true)
+        }
+        .frame(minHeight: DesignTokens.ControlHeight.minTap)
+    }
+
+    var body: some View {
+        if typeSize.isAccessibilitySize { picker.pickerStyle(.menu) }
+        else { picker.pickerStyle(.segmented).controlSize(.large) }
+    }
+}
+
+@MainActor private struct PadDashboardHeader: View {
+    let width: CGFloat
+    let stacksVertically: Bool
+    let showsModePicker: Bool
+    let showsAddPCButton: Bool
+    let canAddPC: Bool
+    let showsSettingsButton: Bool
+    @Binding var remoteControlMode: Bool
+    let onAddPC: () -> Void
+    let onOpenSettings: () -> Void
+
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        Group {
+            if width >= 820 && !stacksVertically && typeSize < .xLarge {
+                HStack(spacing: DesignTokens.Spacing.md) {
+                    brandLabel.frame(maxWidth: .infinity, alignment: .leading)
+                    if showsModePicker { ConnectionModePicker(remoteControlMode: $remoteControlMode).fixedSize() }
+                    actionButtons.frame(maxWidth: .infinity, alignment: .trailing)
                 }
-                addressChip()
-            }
-        } else {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .center, spacing: 12) {
-                    brandLabel
-                    Spacer(minLength: 8)
-                    addressChip()
-                    if showsSettingsButton { settingsButton }
-                }
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(alignment: .center, spacing: 12) {
-                        brandLabel
-                        Spacer(minLength: 8)
-                        if showsSettingsButton { settingsButton }
+            } else {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: DesignTokens.Spacing.md) { brandLabel; Spacer(minLength: 8); actionButtons }
+                        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) { brandLabel; actionButtons }
                     }
-                    addressChip()
+                    if showsModePicker { ConnectionModePicker(remoteControlMode: $remoteControlMode) }
                 }
             }
         }
+        .padding(.horizontal, DesignTokens.Spacing.screenMargin(compact: width < 600 || stacksVertically))
+        .padding(.vertical, DesignTokens.Spacing.md)
+        .background(DesignTokens.Colors.canvas)
     }
 
     private var brandLabel: some View {
-        Label {
-            Text("ScreenCasting").font(.title3.weight(.semibold))
-        } icon: {
-            Image(systemName: "rectangle.on.rectangle").foregroundStyle(Color.accentColor)
+        HStack(spacing: 10) {
+            Image(systemName: "rectangle.on.rectangle")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(DesignTokens.Colors.onAccent)
+                .frame(width: 30, height: 30)
+                .background(DesignTokens.Colors.accent, in: RoundedRectangle(cornerRadius: DesignTokens.Radius.sm, style: .continuous))
+                .accessibilityHidden(true)
+            Text("ScreenCasting").font(DesignTokens.Typography.title)
+                .foregroundStyle(DesignTokens.Colors.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    private var settingsButton: some View {
-        Button(action: onOpenSettings) {
-            Label("Settings", systemImage: "gearshape")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.primary)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .frame(minHeight: 32)
-                .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
-                .overlay(Capsule().stroke(Color(uiColor: .separator).opacity(0.4), lineWidth: 0.5))
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Rectangle())
+    private var actionButtons: some View {
+        HStack(spacing: DesignTokens.Spacing.sm) {
+            if showsAddPCButton {
+                Button(action: onAddPC) { Label("Add PC", systemImage: "plus") }
+                    .buttonStyle(DesignButtonStyle(variant: .secondary, cornerRadius: DesignTokens.Radius.pill))
+                    .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: false)
+                    .disabled(!canAddPC)
+                    .hoverEffect(.highlight)
+                    .accessibilityLabel("Add PC")
+            }
+            if showsSettingsButton {
+                Button(action: onOpenSettings) {
+                    Image(systemName: "gearshape")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(DesignTokens.Colors.textPrimary)
+                        .frame(width: DesignTokens.ControlHeight.minTap, height: DesignTokens.ControlHeight.minTap)
+                        .background(DesignTokens.Colors.surface, in: Circle())
+                        .overlay(Circle().strokeBorder(DesignTokens.Colors.hairline,
+                                                       lineWidth: DesignTokens.borderWidth(increasedContrast: contrast == .increased)))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .hoverEffect(.highlight)
+                .accessibilityLabel("Settings")
+            }
         }
-        .buttonStyle(.plain)
-        .hoverEffect(.highlight)
-        .accessibilityLabel("Settings")
     }
 }
 
 @MainActor private struct PadRoutePicker: View {
     @Binding var selectedRoute: PhonePCRoute
+    let cardsCount: Int
+    let stacksVertically: Bool
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    private func label(for route: PhonePCRoute) -> String {
+        route == .lan ? "Local" : "VPN"
+    }
 
     var body: some View {
-        HStack(spacing: 6) {
+        let layout = stacksVertically
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: DesignTokens.Spacing.sm))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: DesignTokens.Spacing.md))
+        layout {
+            segments.frame(maxWidth: stacksVertically ? .infinity : 280)
+            if !stacksVertically { Spacer(minLength: DesignTokens.Spacing.sm) }
+            if cardsCount > 0 {
+                Text("\(cardsCount) \(cardsCount == 1 ? "PC" : "PCs") on \(selectedRoute.displayDescription)")
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var segments: some View {
+        HStack(spacing: DesignTokens.Spacing.xs) {
             ForEach(PhonePCRoute.allCases, id: \.self) { route in
                 let isSelected = selectedRoute == route
-                Button {
-                    selectedRoute = route
-                } label: {
-                    Label(route.title, systemImage: route.systemImage)
-                        .font(.subheadline.weight(isSelected ? .semibold : .medium))
-                        .foregroundStyle(isSelected ? Color.accentColor : .secondary)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(
-                            isSelected ? Color(uiColor: .secondarySystemGroupedBackground) : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        )
-                        .shadow(color: isSelected ? .black.opacity(0.06) : .clear, radius: 2, x: 0, y: 1)
-                        .contentShape(Rectangle())
+                let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.sm, style: .continuous)
+                Button { selectedRoute = route } label: {
+                    Label(label(for: route), systemImage: route.systemImage)
+                        .font(DesignTokens.Typography.control)
+                        .foregroundStyle(isSelected ? DesignTokens.Colors.textPrimary : DesignTokens.Colors.textSecondary)
+                        .frame(maxWidth: .infinity, minHeight: DesignTokens.ControlHeight.minTap)
+                        .background(isSelected ? DesignTokens.Colors.surface : Color.clear, in: shape)
+                        .overlay {
+                            if isSelected {
+                                shape.strokeBorder(DesignTokens.Colors.hairline,
+                                                   lineWidth: DesignTokens.borderWidth(increasedContrast: contrast == .increased))
+                            }
+                        }
+                        .contentShape(shape)
                 }
                 .buttonStyle(.plain)
                 .hoverEffect(.highlight)
@@ -2035,39 +2432,87 @@ extension NetworkManager {
                 .accessibilityHint("Shows \(route.displayDescription) PCs")
             }
         }
-        .padding(4)
-        .background(
-            Color(uiColor: .tertiarySystemFill),
-            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-        )
+        .padding(3)
+        .background(DesignTokens.Colors.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
 
 @MainActor private struct PadAdmissionErrorBanner: View {
     let message: String
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
         HStack(alignment: .center, spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
+                .foregroundStyle(DesignTokens.Colors.warning)
                 .accessibilityHidden(true)
             Text(message)
-                .font(.subheadline)
-                .foregroundStyle(.primary)
+                .font(DesignTokens.Typography.control)
+                .foregroundStyle(DesignTokens.Colors.textPrimary)
                 .fixedSize(horizontal: false, vertical: true)
                 .multilineTextAlignment(.leading)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(DesignTokens.Colors.warning.opacity(contrast == .increased ? 0.18 : 0.12), in: shape)
+        .overlay {
+            if contrast == .increased { shape.strokeBorder(DesignTokens.Colors.warning.opacity(0.6), lineWidth: 1) }
+        }
         .accessibilityElement(children: .combine)
     }
 }
 
+enum DashboardLayout {
+    static func stacksCompanion(width: CGFloat, largeText: Bool) -> Bool {
+        width < 360 || largeText
+    }
+}
+
+@MainActor private struct PCSections: View {
+    let cards: [PhonePCCard]
+    let route: PhonePCRoute
+    let row: (PhonePCCard) -> PhonePCCardView
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        let firstOther = cards.first { !$0.isLastUsed }?.wakeViewID
+        let hasLast = cards.first?.isLastUsed == true
+        VStack(alignment: .leading, spacing: 0) {
+            if hasLast { PadSectionLabel("Last used").padding(.bottom, DesignTokens.Spacing.sm) }
+            // Keep one identity scope when a PC moves between groups.
+            ForEach(cards, id: \.wakeViewID) { card in
+                let first = card.wakeViewID == firstOther
+                let top = first ? DesignTokens.Radius.lg : 0
+                let bottom = card.wakeViewID == cards.last?.wakeViewID ? DesignTokens.Radius.lg : 0
+                let shape = UnevenRoundedRectangle(topLeadingRadius: top, bottomLeadingRadius: bottom,
+                                                   bottomTrailingRadius: bottom, topTrailingRadius: top)
+                VStack(alignment: .leading, spacing: 0) {
+                    if first {
+                        PadSectionLabel(hasLast ? "Other PCs" : (route == .lan ? "PCs on this network" : "Saved PCs"))
+                            .padding(.top, hasLast ? DesignTokens.Spacing.lg : 0)
+                            .padding(.bottom, DesignTokens.Spacing.sm)
+                    }
+                    row(card)
+                        .background { if !card.isLastUsed { shape.fill(DesignTokens.Colors.surface) } }
+                        .overlay {
+                            if !card.isLastUsed {
+                                shape.strokeBorder(DesignTokens.Colors.hairline,
+                                                   lineWidth: DesignTokens.borderWidth(increasedContrast: contrast == .increased))
+                            }
+                        }
+                }
+            }
+        }
+    }
+}
+
 @MainActor private struct PadPCListSection: View {
+    @Binding var wakeSheet: WakeSheetRequest?
     let route: PhonePCRoute
     let cards: [PhonePCCard]
     let discoveryStatus: DiscoveryManager.Status
+    let isSearching: Bool
     @ObservedObject var presence: HostPresenceMonitor
     let canChooseHost: Bool
     let wakeCandidates: [RemoteHostAddress]
@@ -2080,7 +2525,7 @@ extension NetworkManager {
     let onRetryDiscovery: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
             if route == .lan && !cards.isEmpty && (discoveryStatus == .denied || discoveryStatus == .failed) {
                 PhoneLANDiscoveryNotice(status: discoveryStatus, onRetry: onRetryDiscovery)
             }
@@ -2088,83 +2533,222 @@ extension NetworkManager {
                 PhonePCEmptyStateView(
                     emptyState: PadConnectScreenModel.emptyState(for: route, discoveryStatus: discoveryStatus),
                     canChooseHost: canChooseHost,
+                    isSearching: isSearching,
+                    showsAddButton: false,
                     onAddPC: onAddPC,
                     onRetryDiscovery: onRetryDiscovery
                 )
             } else {
-                ForEach(cards, id: \.wakeViewID) { card in
-                    PhonePCCardView(
-                        card: card,
-                        presence: presence,
-                        canChooseHost: canChooseHost,
-                        wakeCandidates: wakeCandidates,
-                        relayPresence: relayPresence,
-                        onConnect: { onConnect(card, $0) },
-                        onRename: { onRename(card) },
-                        onShowInfo: { onShowInfo(card) },
-                        onForget: { onForget(card) }
-                    )
-                }
-                addPCButton
+                PCSections(cards: cards, route: route, row: cardRow)
             }
         }
     }
 
-    private var addPCButton: some View {
-        Button(action: onAddPC) {
-            Label("Add PC", systemImage: "plus.circle.fill")
-                .font(.body.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .padding(.vertical, 6)
-                .background(
-                    Color(uiColor: .secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                )
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(Color.accentColor)
-        .hoverEffect(.highlight)
-        .disabled(!canChooseHost)
-        .opacity(canChooseHost ? 1 : 0.45)
-        .accessibilityLabel("Add PC")
+    private func cardRow(_ card: PhonePCCard) -> PhonePCCardView {
+        PhonePCCardView(
+            wakeSheet: $wakeSheet, card: card,
+            presence: presence,
+            canChooseHost: canChooseHost,
+            wakeCandidates: wakeCandidates,
+            relayPresence: relayPresence,
+            fillsPrimaryAction: card.isLastUsed,
+            promotesWake: true,
+            grouped: !card.isLastUsed,
+            onConnect: { onConnect(card, $0) },
+            onRename: { onRename(card) },
+            onShowInfo: { onShowInfo(card) },
+            onForget: { onForget(card) }
+        )
     }
+}
+
+private struct PadOptionsRequest: Identifiable {
+    let id = UUID()
+    let mode: DashboardTab
+    let target: WifiReconnectTarget?
+    let name: String
 }
 
 @MainActor private struct PadSessionOptionsCard: View {
     @ObservedObject var networkManager: NetworkManager
     let mode: DashboardTab
     let savedTarget: WifiReconnectTarget?
+    let savedPCName: String
     let isConnectBusy: Bool
+    let stacksVertically: Bool
+    @Binding var options: PadOptionsRequest?
+
+    @AppStorage(ClientPreferenceKeys.castingFrameRate) private var castingFrameRate = CastingFrameRate.load()
+    @AppStorage(RemoteSecureDesktopState.preferenceKey) private var remoteSecureDesktopEnabled = false
+    @State private var savedSettings: RemoteVideoSettings?
+    @State private var loading = false
+
+    private var titleText: String {
+        if mode == .secondDisplay { return "Second display" }
+        return savedTarget != nil ? "\(savedPCName) \u{00B7} Remote control" : "Remote control"
+    }
+
+    private var summaryText: String {
+        if mode == .secondDisplay {
+            let fps: String = switch castingFrameRate.forPanel(supports120: networkManager.supportsCasting120) {
+            case .automatic: networkManager.supportsCasting120 ? "Automatic frame rate" : "60 fps"
+            case .fps60: "60 fps"
+            case .fps120: "120 fps"
+            }
+            let orientation = networkManager.displayPreference.orientationMode.title
+            let clipboard = networkManager.remoteClipboardEnabled ? "Clipboard on" : "Clipboard off"
+            return "\(fps) · \(orientation) · \(clipboard)"
+        }
+        if loading { return "Loading..." }
+        if let settings = savedSettings {
+            var parts = [settings.codec == .compatibility ? "H.264" : "HEVC", settings.usesUDP ? "UDP" : "TCP"]
+            if let panel = networkManager.remoteDisplayPanel {
+                let size: String = switch settings.display.size {
+                case .match: "Match iPad"
+                case .largerText: "Larger text"
+                case .fullHD: "1920 × 1080"
+                }
+                parts.append(size)
+                if panel.refreshRates.contains(.hz120) {
+                    parts.append(settings.refreshRateRow().value == .hz120 ? "120 Hz" : "60 Hz")
+                }
+            }
+            return parts.joined(separator: " · ")
+        }
+        let clipboard = networkManager.remoteClipboardEnabled ? "Clipboard on" : "Clipboard off"
+        let security = remoteSecureDesktopEnabled ? "Security screens on" : "Security screens off"
+        return "\(clipboard) · \(security)"
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if mode == .remoteControl {
-                if let savedTarget, !isConnectBusy {
-                    SavedRemoteVideoPicker(network: networkManager, target: savedTarget)
-                        .id(savedTarget)
+        Button {
+            options = PadOptionsRequest(mode: mode, target: savedTarget, name: savedPCName)
+        } label: {
+            let layout = stacksVertically
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: DesignTokens.Spacing.sm))
+                : AnyLayout(HStackLayout(alignment: .center, spacing: DesignTokens.Spacing.md))
+            layout {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(titleText)
+                        .font(DesignTokens.Typography.control)
+                        .foregroundStyle(DesignTokens.Colors.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(summaryText)
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                SecurityScreenPreference(network: networkManager)
-                    .disabled(isConnectBusy)
-                Divider()
+                .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    Text("Change")
+                    Image(systemName: "chevron.right").imageScale(.small)
+                }
+                .font(DesignTokens.Typography.caption.weight(.semibold))
+                .foregroundStyle(DesignTokens.Colors.accent)
+                .fixedSize(horizontal: !stacksVertically, vertical: false)
+                .accessibilityHidden(true)
             }
-            Toggle("Allow clipboard sync in casting and Remote sessions", isOn: Binding(
-                get: { networkManager.remoteClipboardEnabled },
-                set: { networkManager.setRemoteClipboardEnabled($0) }
-            ))
-            .font(.subheadline)
-            .tint(Color.accentColor)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(minHeight: 44)
-            .disabled(isConnectBusy)
-            .accessibilityHint("Applies to paired PCs that support clipboard sync.")
+            .padding(DesignTokens.Spacing.lg)
+            .frame(maxWidth: .infinity, minHeight: DesignTokens.ControlHeight.minTap, alignment: .leading)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            Color(uiColor: .secondarySystemGroupedBackground),
-            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-        )
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .disabled(isConnectBusy)
+        .opacity(isConnectBusy ? 0.5 : 1)
+        .modifier(PadCardChrome())
+        .accessibilityLabel("\(titleText), \(summaryText)")
+        .accessibilityHint("Opens session options")
+        .onAppear { reloadSavedSettings() }
+        .onChange(of: options == nil) { _, closed in if closed { reloadSavedSettings() } }
+        .onChange(of: mode) { _, _ in reloadSavedSettings() }
+        .onChange(of: isConnectBusy) { _, _ in reloadSavedSettings() }
+    }
+
+    private func reloadSavedSettings() {
+        guard mode == .remoteControl, !isConnectBusy, let endpoint = savedTarget?.endpoint else {
+            savedSettings = nil
+            loading = false
+            return
+        }
+        loading = true
+        networkManager.savedRemoteVideo(for: endpoint) {
+            savedSettings = $0
+            loading = false
+        }
+    }
+}
+
+@MainActor private struct PadSessionOptionsSheet: View {
+    @ObservedObject var networkManager: NetworkManager
+    let mode: DashboardTab
+    let savedTarget: WifiReconnectTarget?
+    let savedPCName: String
+    let onOpenSettings: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if mode == .remoteControl {
+                    if let savedTarget {
+                        Section(savedPCName) {
+                            SavedRemoteVideoPicker(network: networkManager, target: savedTarget)
+                                .id(savedTarget)
+                        }
+                        .listRowBackground(DesignTokens.Colors.surface)
+                    }
+                    Section("Remote control") {
+                        SecurityScreenPreference(network: networkManager)
+                        clipboardToggle
+                    }
+                    .listRowBackground(DesignTokens.Colors.surface)
+                } else {
+                    Section {
+                        CastingFrameRateRows(network: networkManager)
+                        LabeledContent("Orientation", value: networkManager.displayPreference.orientationMode.title)
+                        clipboardToggle
+                    } header: {
+                        Text("Second display")
+                    } footer: {
+                        Text("Connect to your PC to change orientation.")
+                    }
+                    .listRowBackground(DesignTokens.Colors.surface)
+                }
+                Section {
+                    Button("All settings") {
+                        onOpenSettings()
+                        dismiss()
+                    }
+                    .frame(minHeight: DesignTokens.ControlHeight.minTap)
+                }
+                .listRowBackground(DesignTokens.Colors.surface)
+            }
+            .scrollContentBackground(.hidden)
+            .background(DesignTokens.Colors.canvas)
+            .navigationTitle(mode == .remoteControl ? "Remote control" : "Second display")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }.fontWeight(.semibold)
+                }
+            }
+        }
+        .tint(DesignTokens.Colors.accent)
+        .presentationDetents([.medium, .large])
+    }
+
+    private var clipboardToggle: some View {
+        Toggle("Allow clipboard sync in casting and Remote sessions", isOn: Binding(
+            get: { networkManager.remoteClipboardEnabled },
+            set: { networkManager.setRemoteClipboardEnabled($0) }
+        ))
+        .font(.subheadline)
+        .tint(DesignTokens.Colors.accent)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(minHeight: DesignTokens.ControlHeight.minTap)
+        .accessibilityHint("Applies to paired PCs that support clipboard sync.")
     }
 }
 
@@ -2191,7 +2775,7 @@ extension NetworkManager {
         case .lan:
             return "Enter the PC's IP address or local name on this network."
         case .remote:
-            return "Use the PC's VPN address or full VPN DNS name. Short names use LAN."
+            return "Use the PC's VPN address or full VPN DNS name. Short names use Local."
         }
     }
 
@@ -2210,7 +2794,7 @@ extension NetworkManager {
                         Text(routeHint)
                         if !address.isEmpty && parsed == nil {
                             Text("Enter an IPv4 or IPv6 address, or a PC name. If you include an IPv6 port, use brackets and port \(mode.port).")
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(DesignTokens.Colors.warning)
                         }
                     }
                 }
@@ -2235,7 +2819,7 @@ extension NetworkManager {
     var body: some View {
         Toggle("Allow Windows security screens", isOn: $remoteSecureDesktopEnabled)
             .font(.subheadline)
-            .tint(Color(uiColor: .systemBlue)) // Readable on the light dashboard and the dark cover.
+            .tint(DesignTokens.Colors.accent)
             .fixedSize(horizontal: false, vertical: true)
             .frame(minHeight: 44)
             .accessibilityHint("Applies to whole-PC connections. The PC must grant permission.")
@@ -2400,9 +2984,11 @@ struct SecureDesktopCover: View {
         ZStack {
             if network.connectionState == .streaming {
                 PhoneSessionView(network: network, host: shownName, destination: destination, foreground: confirmedActive && phase == .active)
+                    .environment(\.sessionPCName, shownName)
                     .id(network.remoteKeyboardGeneration)
             } else {
                 connectScreen
+                    .accessibilityHidden(network.connectionState.isPairing)
                 authentication
             }
             if phase != .active {
@@ -2536,10 +3122,10 @@ struct SecureDesktopCover: View {
     private var connectScreen: some View {
         TabView(selection: $selectedTab) {
             tabContent(for: .lan)
-                .tabItem { Label(PhonePCRoute.lan.title, systemImage: PhonePCRoute.lan.systemImage) }
+                .tabItem { Label(PhonePCRoute.lan.phoneTabTitle, systemImage: PhonePCRoute.lan.systemImage) }
                 .tag(PhoneConnectTab.lan)
             tabContent(for: .remote)
-                .tabItem { Label(PhonePCRoute.remote.title, systemImage: PhonePCRoute.remote.systemImage) }
+                .tabItem { Label(PhonePCRoute.remote.phoneTabTitle, systemImage: PhonePCRoute.remote.systemImage) }
                 .tag(PhoneConnectTab.remote)
             if canChooseHost {
                 SettingsView(networkManager: network, showsDoneButton: false)
@@ -2547,6 +3133,7 @@ struct SecureDesktopCover: View {
                     .tag(PhoneConnectTab.settings)
             }
         }
+        .tint(DesignTokens.Colors.accent)
         .modifier(PresenceTracking(
             monitor: presence,
             hosts: history.compactMap(\.presenceAddress) + [resumeHost.flatMap(RemoteHostAddress.parse)].compactMap { $0 } + wakeCandidates,
@@ -2598,6 +3185,7 @@ struct SecureDesktopCover: View {
             )
             PhonePCTabView(
                 route: route,
+                isSelected: selectedTab == PhoneConnectTab(route: route),
                 cards: cards,
                 discoveryStatus: discovery.status,
                 presence: presence,
@@ -2658,8 +3246,16 @@ struct SecureDesktopCover: View {
     }
 }
 
+private extension PhonePCRoute {
+    var phoneTabTitle: String {
+        self == .lan ? "Local" : "VPN"
+    }
+}
+
 @MainActor private struct PhonePCTabView: View {
     let route: PhonePCRoute
+    let isSelected: Bool
+    @State private var wakeSheet: WakeSheetRequest?
     let cards: [PhonePCCard]
     let discoveryStatus: DiscoveryManager.Status
     @ObservedObject var presence: HostPresenceMonitor
@@ -2676,17 +3272,34 @@ struct SecureDesktopCover: View {
     let onRetryConnect: (() -> Void)?
     let onCancelConnect: () -> Void
 
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @State private var discoveryTimedOut = false
+
+    private var isWaitingForLAN: Bool {
+        route == .lan && discoveryStatus == .browsing && cards.isEmpty
+    }
+
+    private var isSearching: Bool {
+        isWaitingForLAN && !discoveryTimedOut
+    }
+
+    private var pinsAddPCBar: Bool {
+        verticalSizeClass != .compact
+    }
+
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                PhoneConnectionBanner(
-                    network: network,
-                    shownName: shownName,
-                    onCancel: onCancelConnect,
-                    onRetry: onRetryConnect
-                )
                 ScrollView {
-                    VStack(spacing: 16) {
+                    PhoneConnectionBanner(
+                        isSelected: isSelected,
+                        network: network,
+                        shownName: shownName,
+                        onCancel: onCancelConnect,
+                        onRetry: onRetryConnect
+                    )
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
                         if route == .lan && !cards.isEmpty && (discoveryStatus == .denied || discoveryStatus == .failed) {
                             PhoneLANDiscoveryNotice(status: discoveryStatus, onRetry: onRetryDiscovery)
                         }
@@ -2694,117 +3307,157 @@ struct SecureDesktopCover: View {
                             PhonePCEmptyStateView(
                                 emptyState: PhoneEmptyState.resolve(route: route, discoveryStatus: discoveryStatus),
                                 canChooseHost: canChooseHost,
+                                isSearching: isSearching,
+                                showsAddButton: false,
                                 onAddPC: onAddPC,
                                 onRetryDiscovery: onRetryDiscovery
                             )
                         } else {
-                            VStack(spacing: 12) {
-                                ForEach(cards, id: \.wakeViewID) { card in
-                                    PhonePCCardView(
-                                        card: card,
-                                        presence: presence,
-                                        canChooseHost: canChooseHost,
-                                        wakeCandidates: wakeCandidates,
-                                        relayPresence: presence,
-                                        onConnect: { onConnect(card, $0) },
-                                        onRename: { onRename(card) },
-                                        onShowInfo: { onShowInfo(card) },
-                                        onForget: { onForget(card) }
-                                    )
-                                }
-                            }
+                            PCSections(cards: cards, route: route, row: cardRow)
+                        }
+                        if !pinsAddPCBar {
                             addPCButton
                         }
-                        if route == .lan && canChooseHost {
-                            IPhoneDirectHelpCard()
-                        }
                     }
-                    .padding(16)
+                    .padding(DesignTokens.Spacing.lg)
+                }
+                if pinsAddPCBar {
+                    addPCBar
                 }
             }
-            .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle(route.title)
+            .background(DesignTokens.Colors.canvas)
+            .sheet(item: $wakeSheet) { $0.content }
+            .navigationTitle(route.phoneTabTitle)
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    Button(action: onAddPC) {
-                        Image(systemName: "plus").dashboardHitArea()
+                if !cards.isEmpty && !typeSize.isAccessibilitySize {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Text("\(cards.count) \(cards.count == 1 ? "PC" : "PCs")")
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            .accessibilityHidden(true)
                     }
-                    .accessibilityLabel("Add PC")
-                    .disabled(!canChooseHost)
                 }
+            }
+            .task(id: isWaitingForLAN) {
+                discoveryTimedOut = false
+                guard isWaitingForLAN else { return }
+                do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { return }
+                guard !Task.isCancelled else { return }
+                discoveryTimedOut = true
             }
         }
     }
 
+    private func cardRow(_ card: PhonePCCard) -> PhonePCCardView {
+        PhonePCCardView(
+            wakeSheet: $wakeSheet, card: card,
+            presence: presence,
+            canChooseHost: canChooseHost,
+            wakeCandidates: wakeCandidates,
+            relayPresence: presence,
+            fillsPrimaryAction: card.isLastUsed,
+            promotesWake: true,
+            grouped: !card.isLastUsed,
+            onConnect: { onConnect(card, $0) },
+            onRename: { onRename(card) },
+            onShowInfo: { onShowInfo(card) },
+            onForget: { onForget(card) }
+        )
+    }
+
+    private var addPCBar: some View {
+        VStack(spacing: 0) {
+            Divider().overlay(DesignTokens.Colors.hairline)
+            addPCButton
+                .padding(.horizontal, DesignTokens.Spacing.lg)
+                .padding(.vertical, DesignTokens.Spacing.md)
+        }
+        .background(DesignTokens.Colors.canvas)
+    }
+
     private var addPCButton: some View {
         Button(action: onAddPC) {
-            Label("Add PC", systemImage: "plus.circle.fill")
-                .font(.body.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .padding(.vertical, 6)
-                .background(
-                    Color(uiColor: .secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                )
-                .contentShape(Rectangle())
+            Label("Add PC", systemImage: "plus")
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(Color.accentColor)
+        .buttonStyle(DesignButtonStyle(
+            variant: .secondary,
+            fullWidth: true,
+            minHeight: 48,
+            cornerRadius: DesignTokens.Radius.md
+        ))
+        .dashboardHitArea()
         .disabled(!canChooseHost)
-        .opacity(canChooseHost ? 1 : 0.45)
         .accessibilityLabel("Add PC")
     }
 }
 
 @MainActor private struct PhoneConnectionBanner: View {
+    let isSelected: Bool
     @ObservedObject var network: NetworkManager
     let shownName: String
     let onCancel: () -> Void
     let onRetry: (() -> Void)?
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.colorSchemeContrast) private var contrast
 
-    @ViewBuilder var body: some View {
-        VStack(spacing: 8) {
+    private var connectionBannerInfo: (symbol: String?, tint: Color, text: String, busy: Bool, actionTitle: String?, action: (() -> Void)?)? {
+        switch network.connectionState {
+        case .connecting:
+            return (nil, DesignTokens.Colors.accent, "Connecting to \(shownName)…", true, "Cancel", onCancel)
+        case .disconnected(let reason) where !reason.isEmpty && reason != "Connection cancelled.":
+            let hostEnded = reason == ConnectScreenStatus.hostEndedMessage
+            return (
+                hostEnded ? "info.circle.fill" : "exclamationmark.triangle.fill",
+                hostEnded ? DesignTokens.Colors.textSecondary : DesignTokens.Colors.danger,
+                hostEnded ? reason : "Couldn't connect to \(shownName). Check that the PC is available and try again.",
+                false,
+                onRetry != nil ? "Retry" : nil,
+                onRetry
+            )
+        default:
+            return nil
+        }
+    }
+
+    private var announcementText: String? {
+        network.admissionError?.phoneMessage ?? connectionBannerInfo?.text
+    }
+
+    var body: some View {
+        VStack(spacing: DesignTokens.Spacing.sm) {
             if let error = network.admissionError {
                 bannerRow(
                     symbol: "exclamationmark.triangle.fill",
-                    tint: .orange,
+                    tint: DesignTokens.Colors.warning,
                     text: error.phoneMessage,
                     busy: false,
                     actionTitle: nil,
                     action: nil
                 )
             }
-            switch network.connectionState {
-            case .connecting:
+            if let info = connectionBannerInfo {
                 bannerRow(
-                    symbol: nil,
-                    tint: Color.accentColor,
-                    text: "Connecting to \(shownName)…",
-                    busy: true,
-                    actionTitle: "Cancel",
-                    action: onCancel
+                    symbol: info.symbol,
+                    tint: info.tint,
+                    text: info.text,
+                    busy: info.busy,
+                    actionTitle: info.actionTitle,
+                    action: info.action
                 )
-            case .disconnected(let reason) where !reason.isEmpty && reason != "Connection cancelled.":
-                let hostEnded = reason == ConnectScreenStatus.hostEndedMessage
-                bannerRow(
-                    symbol: hostEnded ? "info.circle.fill" : "exclamationmark.triangle.fill",
-                    tint: hostEnded ? Color.secondary : .red,
-                    text: hostEnded ? reason : "Couldn't connect to \(shownName). Check that the PC is available and try again.",
-                    busy: false,
-                    actionTitle: onRetry != nil ? "Retry" : nil,
-                    action: onRetry
-                )
-            default:
-                EmptyView()
+            }
+        }
+        .onChange(of: announcementText) { _, text in
+            if isSelected, let text {
+                UIAccessibility.post(notification: .announcement, argument: text)
             }
         }
     }
 
     private func bannerRow(symbol: String?, tint: Color, text: String, busy: Bool,
                            actionTitle: String?, action: (() -> Void)?) -> some View {
-        Group {
+        let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
+        return Group {
             if typeSize >= .xLarge {
                 VStack(alignment: .leading, spacing: 10) {
                     bannerLabel(symbol: symbol, tint: tint, text: text, busy: busy)
@@ -2813,9 +3466,9 @@ struct SecureDesktopCover: View {
                     }
                 }
             } else {
-                HStack(alignment: .center, spacing: 12) {
+                HStack(alignment: .center, spacing: DesignTokens.Spacing.md) {
                     bannerLabel(symbol: symbol, tint: tint, text: text, busy: busy)
-                    Spacer(minLength: 8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     if let actionTitle, let action {
                         bannerActionButton(title: actionTitle, action: action)
                     }
@@ -2824,9 +3477,14 @@ struct SecureDesktopCover: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
+        .background(tint.opacity(contrast == .increased ? 0.18 : 0.12), in: shape)
+        .overlay {
+            if contrast == .increased {
+                shape.strokeBorder(tint.opacity(0.6), lineWidth: 1)
+            }
+        }
+        .padding(.horizontal, DesignTokens.Spacing.lg)
+        .padding(.top, DesignTokens.Spacing.sm)
     }
 
     private func bannerLabel(symbol: String?, tint: Color, text: String, busy: Bool) -> some View {
@@ -2840,8 +3498,8 @@ struct SecureDesktopCover: View {
                     .accessibilityHidden(true)
             }
             Text(text)
-                .font(.subheadline)
-                .foregroundStyle(.primary)
+                .font(DesignTokens.Typography.control)
+                .foregroundStyle(DesignTokens.Colors.textPrimary)
                 .fixedSize(horizontal: false, vertical: true)
                 .multilineTextAlignment(.leading)
         }
@@ -2849,11 +3507,12 @@ struct SecureDesktopCover: View {
     }
 
     private func bannerActionButton(title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) { Text(title).dashboardHitArea() }
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.capsule)
-            .fixedSize()
-            .frame(minWidth: 44, minHeight: 44)
+        Button(action: action) {
+            Text(title).fixedSize(horizontal: typeSize < .xLarge, vertical: false)
+        }
+        .buttonStyle(DesignButtonStyle(variant: .quiet, cornerRadius: DesignTokens.Radius.pill))
+        .dashboardHitArea()
+        .fixedSize(horizontal: typeSize < .xLarge, vertical: false)
     }
 }
 
@@ -2875,90 +3534,117 @@ private extension View {
                     : "Could not search this network for new PCs.",
                 systemImage: "wifi.exclamationmark"
             )
-            .font(.footnote)
-            .foregroundStyle(.secondary)
+            .font(DesignTokens.Typography.caption)
+            .foregroundStyle(DesignTokens.Colors.textSecondary)
             .fixedSize(horizontal: false, vertical: true)
             if status == .denied, let url = URL(string: UIApplication.openSettingsURLString) {
                 Link(destination: url) {
-                    Text("Open Settings").font(.footnote.weight(.semibold)).dashboardHitArea()
+                    Text("Open Settings")
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .foregroundStyle(DesignTokens.Colors.accent)
+                        .dashboardHitArea()
                 }
             } else if status == .failed {
                 Button(action: onRetry) {
-                    Text("Retry search").font(.footnote.weight(.semibold)).dashboardHitArea()
+                    Text("Retry search")
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .foregroundStyle(DesignTokens.Colors.accent)
+                        .dashboardHitArea()
                 }
             }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            Color(uiColor: .secondarySystemGroupedBackground),
-            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-        )
+        .modifier(PadCardChrome())
     }
 }
 
 @MainActor private struct PhonePCEmptyStateView: View {
     let emptyState: PhoneEmptyState
     let canChooseHost: Bool
+    var isSearching: Bool = false
+    var showsAddButton: Bool = true
     let onAddPC: () -> Void
     let onRetryDiscovery: () -> Void
 
     var body: some View {
         VStack(spacing: 16) {
-            Image(systemName: emptyState.symbol)
-                .font(.system(size: 38))
-                .foregroundStyle(Color.accentColor)
-                .accessibilityHidden(true)
+            if isSearching {
+                ProgressView()
+                    .controlSize(.large)
+                    .tint(DesignTokens.Colors.accent)
+                    .accessibilityHidden(true)
+            } else {
+                Image(systemName: emptyState.symbol)
+                    .font(.system(size: 38))
+                    .foregroundStyle(DesignTokens.Colors.accent)
+                    .accessibilityHidden(true)
+            }
             VStack(spacing: 6) {
-                Text(emptyState.title)
-                    .font(.headline)
-                    .foregroundStyle(.primary)
+                Text(isSearching ? "Looking for PCs on this network…" : emptyState.title)
+                    .font(DesignTokens.Typography.cardTitle)
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(emptyState.message)
+                Text(isSearching ? "Make sure ScreenCasting is open on your PC, or add it by address." : emptyState.message)
                     .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            VStack(spacing: 10) {
-                Button(action: onAddPC) {
-                    Label(emptyState.actionTitle, systemImage: "plus")
-                        .font(.body.weight(.semibold))
-                        .padding(.horizontal, 12)
+            if showsAddButton || emptyState.showsOpenSettings || emptyState.showsRetryDiscovery {
+                VStack(spacing: 10) {
+                    if showsAddButton {
+                        Button(action: onAddPC) {
+                            Label(emptyState.actionTitle, systemImage: "plus")
+                        }
+                        .buttonStyle(DesignButtonStyle(variant: .secondary, cornerRadius: DesignTokens.Radius.pill))
                         .dashboardHitArea()
-                }
-                .buttonStyle(.borderedProminent)
-                .buttonBorderShape(.capsule)
-                .frame(minHeight: 44)
-                .disabled(!canChooseHost)
-                if emptyState.showsOpenSettings, let url = URL(string: UIApplication.openSettingsURLString) {
-                    Link(destination: url) {
-                        Text("Open Settings").font(.subheadline.weight(.medium)).dashboardHitArea()
+                        .disabled(!canChooseHost)
                     }
-                }
-                if emptyState.showsRetryDiscovery {
-                    Button(action: onRetryDiscovery) {
-                        Text("Try again").font(.subheadline.weight(.medium)).dashboardHitArea()
+                    if emptyState.showsOpenSettings, let url = URL(string: UIApplication.openSettingsURLString) {
+                        Link(destination: url) {
+                            Text("Open Settings").font(.subheadline.weight(.medium)).dashboardHitArea()
+                        }
+                    }
+                    if emptyState.showsRetryDiscovery {
+                        Button(action: onRetryDiscovery) {
+                            Text("Try again").font(.subheadline.weight(.medium)).dashboardHitArea()
+                        }
                     }
                 }
             }
         }
         .padding(24)
         .frame(maxWidth: .infinity)
-        .background(
-            Color(uiColor: .secondarySystemGroupedBackground),
-            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-        )
+        .modifier(PadCardChrome())
+    }
+}
+
+private struct WakeSheetRequest: Identifiable {
+    let id: String
+    let name: String
+    let pin: String
+    let isCurrent: () -> Bool
+    let onWake: () -> Void
+
+    @MainActor var content: some View {
+        InternetWakeSheet(name: name, fingerprint: pin, isCurrent: isCurrent, onWake: onWake)
+            .modifier(PhonePrivacyCover())
+            .id(pin)
     }
 }
 
 @MainActor private struct PhonePCCardView: View {
+    @Binding var wakeSheet: WakeSheetRequest?
     let card: PhonePCCard
     @ObservedObject var presence: HostPresenceMonitor
     let canChooseHost: Bool
     let wakeCandidates: [RemoteHostAddress]
-    let relayPresence: HostPresenceMonitor
+    @ObservedObject var relayPresence: HostPresenceMonitor
+    var fillsPrimaryAction: Bool = true
+    var promotesWake: Bool = true
+    var grouped: Bool = false
     let onConnect: (Bool) -> Void
     let onRename: () -> Void
     let onShowInfo: () -> Void
@@ -2970,13 +3656,21 @@ private extension View {
     @State private var checkingSeconds: TimeInterval = 0
     @StateObject private var power = PowerCardModel()
     @State private var wakePort: UInt16?
-    @State private var editingWake = false
+    @State private var wakeReady = false
+    private func editWake() {
+        guard let pin = card.pin, canChooseHost else { return }
+        wakeSheet = WakeSheetRequest(id: card.wakeViewID, name: card.title, pin: pin,
+                                     isCurrent: { isCurrent(pin) }, onWake: { startWake(pin) })
+    }
+
+    private func dismissWake() {
+        if wakeSheet?.id == card.wakeViewID { wakeSheet = nil }
+    }
 
     private var hostState: HostPresence { card.presence(in: presence.states) }
 
     private var isActivelyProbing: Bool {
-        guard canChooseHost, !card.seen, let address = RemoteHostAddress.parse(card.host) else { return false }
-        return presence.states[address] != nil
+        canChooseHost && !card.seen && card.presenceAddresses.contains { presence.states[$0] == .checking }
     }
 
     private var statusBadge: PhoneStatusBadge {
@@ -2987,36 +3681,29 @@ private extension View {
         WakeCardOptions(pin: card.pin, presence: hostState, port: wakePort)
     }
 
+    private var showsWakeAsPrimary: Bool {
+        promotesWake && hostState == .offline && wake.showsWake && wakeReady
+    }
+
+    private var showsInlineWakeFailure: Bool {
+        power.failureHint != nil && wake.showsSettings && card.pin != nil
+    }
+
+    private var hidesHeaderPrimaryButton: Bool {
+        showsWakeAsPrimary && (power.busy || showsInlineWakeFailure)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if typeSize >= .xLarge {
-                VStack(alignment: .leading, spacing: 12) {
-                    headerInfo
-                    HStack(spacing: 8) {
-                        connectButton
-                        Spacer(minLength: 8)
-                        moreMenu
-                    }
-                }
-            } else {
-                HStack(alignment: .center, spacing: 12) {
-                    headerInfo
-                    HStack(spacing: 2) {
-                        connectButton
-                        moreMenu
-                    }
-                }
-            }
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
+            headerRow
             wakeDetails
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            Color(uiColor: .secondarySystemGroupedBackground),
-            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-        )
+        .modifier(PadCardChrome(enabled: !grouped))
         .contextMenu { cardMenuItems }
         .task(id: hostState) {
+            refreshWakeReadiness()
             checkingSeconds = 0
             power.update(PhonePresence(hostState, checkingSeconds: 0), fresh: false)
             guard hostState == .checking else { return }
@@ -3025,75 +3712,105 @@ private extension View {
         }
         .onChange(of: card.presenceAddresses) { _, addresses in
             power.updateWakeAliases(addresses, monitor: presence)
+            refreshWakeReadiness()
         }
         .onChange(of: card.discoveredCastingHost?.endpoint) { _, endpoint in
             power.updateWakeService(endpoint, monitor: presence)
+            refreshWakeReadiness()
         }
-        .onChange(of: card.pin, initial: true) { _, pin in
+        .onChange(of: card.host) { _, _ in refreshWakeReadiness() }
+        .onChange(of: card.pin) { _, _ in
             power.cancel()
-            editingWake = false
-            wakePort = pin.flatMap { RemoteWakeStore().internet(for: $0)?.port }
+            dismissWake()
+            refreshWakeReadiness()
         }
+        .onChange(of: relayPresence.states) { _, _ in refreshWakeReadiness() }
+        .onChange(of: wakeCandidates) { _, _ in refreshWakeReadiness() }
         .onChange(of: power.state) { previous, state in
             if state.shouldAnnounce(after: previous) {
                 let message = power.failureHint.map { "\(power.status). \($0)" } ?? power.status
                 UIAccessibility.post(notification: .announcement, argument: "\(card.title), \(message)")
             }
-            if state == .failed(reason: .noRoute), wakePort == nil { editingWake = true }
+            if state == .failed(reason: .noRoute), wakePort == nil, wakeSheet == nil { editWake() }
         }
         .onChange(of: canChooseHost) { _, enabled in
-            if !enabled { power.cancel(); editingWake = false }
+            if !enabled { power.cancel(); dismissWake() }
+            refreshWakeReadiness()
         }
         .onReceive(NotificationCenter.default.publisher(for: RemoteWakeStore.changed).receive(on: DispatchQueue.main)) { note in
+            refreshWakeReadiness()
             guard let pin = card.pin, note.object as? String == pin else { return }
-            wakePort = RemoteWakeStore().internet(for: pin)?.port
             if case .failed = power.state { power.cancel() }
-        }
-        .sheet(isPresented: $editingWake) {
-            if let pin = card.pin {
-                InternetWakeSheet(name: card.title, fingerprint: pin,
-                                  isCurrent: { isCurrent(pin) }, onWake: { startWake(pin) })
-                    .modifier(PhonePrivacyCover())
-                    .id(pin)
-            }
         }
         .onDisappear { power.cancel() }
     }
 
-    private var wakeWarningColor: Color {
-        if colorScheme == .dark {
-            return contrast == .increased ? Color(red: 1.0, green: 0.72, blue: 0.28) : .orange
+    @ViewBuilder private var headerRow: some View {
+        if typeSize >= .xLarge {
+            stackedHeader
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: DesignTokens.Spacing.md) {
+                    headerInfo.frame(minWidth: 196)
+                    HStack(spacing: 2) {
+                        if !hidesHeaderPrimaryButton {
+                            connectButton
+                        }
+                        moreMenu
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+                stackedHeader
+            }
         }
-        return contrast == .increased
-            ? Color(red: 0.50, green: 0.23, blue: 0.0)
-            : Color(red: 0.66, green: 0.33, blue: 0.0)
+    }
+
+    @ViewBuilder private var stackedHeader: some View {
+        if hidesHeaderPrimaryButton {
+            HStack(alignment: .top, spacing: DesignTokens.Spacing.sm) {
+                headerInfo
+                moreMenu.fixedSize(horizontal: true, vertical: false)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
+                headerInfo
+                HStack(spacing: DesignTokens.Spacing.sm) {
+                    connectButton
+                    Spacer(minLength: DesignTokens.Spacing.sm)
+                    moreMenu
+                }
+            }
+        }
+    }
+
+    private var wakeWarningColor: Color {
+        DesignTokens.Colors.warning(dark: colorScheme == .dark, increasedContrast: contrast == .increased)
     }
 
     @ViewBuilder private var wakeDetails: some View {
         let showsStatus = power.busy || power.failureHint != nil || power.state == .online(justWoke: true)
-        let showsHint = wake.hint != nil && (wake.showsSettings || card.isSaved)
+        let showsHint = !showsInlineWakeFailure && wake.hint != nil && (wake.showsSettings || card.isSaved)
         if showsStatus || showsHint {
-            VStack(alignment: .leading, spacing: 6) {
-                Divider()
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
                 if power.busy {
                     wakeBusyRow
                 } else if let failure = power.failureHint {
-                    wakeFailureRow(failure)
+                    wakeFailureSection(failure)
                 } else if power.state == .online(justWoke: true) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Image(systemName: "checkmark.circle.fill")
-                            .font(.footnote)
-                            .foregroundStyle(.green)
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(DesignTokens.Colors.positive)
                             .accessibilityHidden(true)
                         Text(power.status)
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(.secondary)
+                            .font(DesignTokens.Typography.caption.weight(.medium))
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    .padding(.top, 2)
                     .accessibilityElement(children: .combine)
                 }
-                if let hint = wake.hint {
+                if showsHint, let hint = wake.hint {
+                    if !showsStatus { Divider().overlay(DesignTokens.Colors.hairline) }
                     wakeHintRow(hint)
                 }
             }
@@ -3101,12 +3818,13 @@ private extension View {
     }
 
     private var wakeBusyStatus: some View {
-        HStack(alignment: .center, spacing: 8) {
+        HStack(alignment: .center, spacing: DesignTokens.Spacing.sm) {
             ProgressView()
                 .controlSize(.small)
+                .tint(DesignTokens.Colors.accent)
             Text(power.status)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
+                .font(DesignTokens.Typography.caption)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
                 .multilineTextAlignment(.leading)
         }
@@ -3115,70 +3833,129 @@ private extension View {
     private var wakeCancelButton: some View {
         Button { power.cancel() } label: {
             Text("Cancel")
-                .font(.subheadline.weight(.medium))
-                .frame(minWidth: 44, minHeight: 44)
+                .font(DesignTokens.Typography.control)
+                .foregroundStyle(DesignTokens.Colors.accent)
+                .frame(minWidth: DesignTokens.ControlHeight.minTap, minHeight: DesignTokens.ControlHeight.minTap)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
         .accessibilityLabel("Cancel wake for \(card.title)")
     }
 
-    @ViewBuilder private var wakeBusyRow: some View {
-        if typeSize >= .xLarge {
-            VStack(alignment: .leading, spacing: 2) {
-                wakeBusyStatus
-                    .padding(.top, 2)
-                wakeCancelButton
+    private var wakeBusyRow: some View {
+        let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
+        return Group {
+            if typeSize >= .xLarge {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                    wakeBusyStatus
+                    wakeCancelButton
+                }
+            } else {
+                HStack(alignment: .center, spacing: DesignTokens.Spacing.sm) {
+                    wakeBusyStatus.frame(maxWidth: .infinity, alignment: .leading)
+                    wakeCancelButton.fixedSize(horizontal: true, vertical: false)
+                }
             }
-        } else {
-            HStack(alignment: .center, spacing: 8) {
-                wakeBusyStatus
-                Spacer(minLength: 8)
-                wakeCancelButton
+        }
+        .padding(.horizontal, DesignTokens.Spacing.md)
+        .padding(.vertical, DesignTokens.Spacing.sm)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(DesignTokens.Colors.raised, in: shape)
+        .overlay {
+            if contrast == .increased {
+                shape.strokeBorder(DesignTokens.Colors.hairline, lineWidth: 1)
             }
         }
     }
 
-    private func wakeFailureRow(_ message: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+    private func wakeFailureSection(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
+            wakeFailureBanner(message)
+            if wake.showsSettings, let pin = card.pin {
+                wakeFailureActions(pin: pin)
+            }
+        }
+    }
+
+    private func wakeFailureBanner(_ message: String) -> some View {
+        let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
+        return HStack(alignment: .firstTextBaseline, spacing: DesignTokens.Spacing.sm) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .font(.footnote)
+                .font(DesignTokens.Typography.caption)
                 .foregroundStyle(wakeWarningColor)
                 .accessibilityHidden(true)
-            Text(message)
-                .font(.footnote)
-                .foregroundStyle(wakeWarningColor)
-                .fixedSize(horizontal: false, vertical: true)
-                .multilineTextAlignment(.leading)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(power.status)
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(wakeWarningColor)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(message)
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(wakeWarningColor)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .multilineTextAlignment(.leading)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.horizontal, DesignTokens.Spacing.md)
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            Color.orange.opacity(contrast == .increased ? 0.18 : 0.12),
-            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            DesignTokens.Colors.warning.opacity(contrast == .increased ? 0.18 : 0.12),
+            in: shape
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(
-                    wakeWarningColor.opacity(contrast == .increased ? 0.5 : 0),
-                    lineWidth: 1
-                )
-        )
-        .padding(.top, 2)
+        .overlay {
+            if contrast == .increased {
+                shape.strokeBorder(wakeWarningColor.opacity(0.6), lineWidth: 1)
+            }
+        }
         .accessibilityElement(children: .combine)
+    }
+
+    private func wakeFailureActions(pin: String) -> some View {
+        let retryVariant: DesignButtonStyle.Variant =
+            (fillsPrimaryAction && hidesHeaderPrimaryButton) ? .primary : .secondary
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: DesignTokens.Spacing.sm) {
+                Button { startWake(pin) } label: {
+                    Label("Try Wake again", systemImage: "power")
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .buttonStyle(DesignButtonStyle(variant: retryVariant, fullWidth: true, cornerRadius: DesignTokens.Radius.md))
+                .disabled(!canChooseHost)
+                .accessibilityLabel("Try Wake again for \(card.title)")
+                Button { editWake() } label: {
+                    Text("Wake settings")
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .buttonStyle(DesignButtonStyle(variant: .quiet, fullWidth: false, cornerRadius: DesignTokens.Radius.md))
+                .disabled(!canChooseHost)
+                .accessibilityLabel("Wake settings for \(card.title)")
+            }
+            VStack(spacing: DesignTokens.Spacing.sm) {
+                Button { startWake(pin) } label: {
+                    Label("Try Wake again", systemImage: "power")
+                }
+                .buttonStyle(DesignButtonStyle(variant: retryVariant, fullWidth: true, cornerRadius: DesignTokens.Radius.md))
+                .disabled(!canChooseHost)
+                .accessibilityLabel("Try Wake again for \(card.title)")
+                Button("Wake settings") { editWake() }
+                    .buttonStyle(DesignButtonStyle(variant: .quiet, fullWidth: true, cornerRadius: DesignTokens.Radius.md))
+                    .disabled(!canChooseHost)
+                    .accessibilityLabel("Wake settings for \(card.title)")
+            }
+        }
     }
 
     @ViewBuilder private func wakeHintRow(_ hint: String) -> some View {
         if wake.showsSettings {
-            Button { editingWake = true } label: {
+            Button { editWake() } label: {
                 if wakePort == nil {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Image(systemName: "info.circle")
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
                             .accessibilityHidden(true)
                         Text(hint)
-                            .foregroundStyle(canChooseHost ? Color.accentColor : Color.secondary)
+                            .foregroundStyle(canChooseHost ? DesignTokens.Colors.accent : DesignTokens.Colors.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                             .multilineTextAlignment(.leading)
                     }
@@ -3188,7 +3965,7 @@ private extension View {
                 } else {
                     Text(hint)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .multilineTextAlignment(.leading)
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
@@ -3206,36 +3983,31 @@ private extension View {
                     .multilineTextAlignment(.leading)
             }
             .font(.caption)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(DesignTokens.Colors.textSecondary)
             .padding(.top, 2)
             .accessibilityElement(children: .combine)
         }
     }
 
     private var headerInfo: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: "desktopcomputer")
+        let symbol = card.mode == .secondDisplay ? "rectangle.on.rectangle" : "desktopcomputer"
+        let activeHighlight = fillsPrimaryAction && statusBadge != .offline
+        let badgeTint = activeHighlight ? DesignTokens.Colors.accent : DesignTokens.Colors.textSecondary
+        let badgeFill = activeHighlight ? DesignTokens.Colors.accent.opacity(0.12) : DesignTokens.Colors.raised
+        return HStack(alignment: .center, spacing: 12) {
+            Image(systemName: symbol)
                 .font(.title3.weight(.medium))
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 38, height: 38)
-                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .foregroundStyle(badgeTint)
+                .frame(width: 40, height: 40)
+                .background(badgeFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(card.title)
-                    .font(.headline)
-                    .foregroundStyle(.primary)
+                    .font(DesignTokens.Typography.cardTitle)
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.leading)
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) {
-                        PhoneStatusPill(badge: statusBadge)
-                        PhoneCardSubtitleBadge(subtitle: card.subtitle)
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        PhoneStatusPill(badge: statusBadge)
-                        PhoneCardSubtitleBadge(subtitle: card.subtitle)
-                    }
-                }
+                padStatusLine
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -3244,21 +4016,51 @@ private extension View {
         .modifier(PhoneCardAccessibilityActions(canRename: card.canRename, onRename: onRename, onShowInfo: onShowInfo))
     }
 
-    private var connectButton: some View {
-        Button(action: { onConnect(false) }) {
-            Text(card.primaryActionTitle)
-                .font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 4)
-                .dashboardHitArea()
+    private var padStatusLine: some View {
+        let detail = card.isLastUsed ? card.route.displayDescription : card.subtitle.text
+        return HStack(alignment: .firstTextBaseline, spacing: 6) {
+            if statusBadge == .checking {
+                ProgressView().controlSize(.mini).accessibilityHidden(true)
+            } else if statusBadge != .notChecked {
+                Circle()
+                    .fill(statusBadge == .online ? DesignTokens.Colors.positive : DesignTokens.Colors.textSecondary.opacity(0.65))
+                    .frame(width: 8, height: 8)
+                    .accessibilityHidden(true)
+            }
+            Text("\(statusBadge.label) · \(detail)")
+                .font(DesignTokens.Typography.caption)
+                .foregroundStyle(statusBadge == .online && fillsPrimaryAction ? DesignTokens.Colors.positive : DesignTokens.Colors.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
         }
-        .buttonStyle(.borderedProminent)
-        .buttonBorderShape(.capsule)
-        .controlSize(.regular)
-        .fixedSize()
-        .frame(minWidth: 44, minHeight: 44)
+    }
+
+    private var connectButton: some View {
+        let variant: DesignButtonStyle.Variant = fillsPrimaryAction ? .primary : (showsWakeAsPrimary ? .quiet : .secondary)
+        return Button {
+            if showsWakeAsPrimary, let pin = card.pin {
+                startWake(pin)
+            } else {
+                onConnect(false)
+            }
+        } label: {
+            Group {
+                if showsWakeAsPrimary {
+                    Label("Wake PC", systemImage: "power")
+                } else {
+                    Text(card.primaryActionTitle)
+                }
+            }
+            .fixedSize(horizontal: typeSize < .xLarge, vertical: false)
+        }
+        .buttonStyle(DesignButtonStyle(variant: variant, cornerRadius: DesignTokens.Radius.pill))
+        .dashboardHitArea()
+        .fixedSize(horizontal: typeSize < .xLarge, vertical: false)
         .hoverEffect(.highlight)
-        .disabled(!canChooseHost)
-        .accessibilityLabel(card.actionAccessibilityLabel(status: statusBadge))
+        .disabled(!canChooseHost || (showsWakeAsPrimary && power.busy))
+        .accessibilityLabel(showsWakeAsPrimary
+            ? "\(card.title), \(statusBadge.label), \(card.subtitle.text), Wake PC"
+            : card.actionAccessibilityLabel(status: statusBadge))
     }
 
     private var moreMenu: some View {
@@ -3267,7 +4069,7 @@ private extension View {
         } label: {
             Image(systemName: "ellipsis.circle")
                 .font(.title3)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
                 .hoverEffect(.highlight)
@@ -3277,6 +4079,10 @@ private extension View {
     }
 
     @ViewBuilder private var cardMenuItems: some View {
+        if showsWakeAsPrimary {
+            Button("Connect anyway") { onConnect(false) }
+                .disabled(!canChooseHost)
+        }
         if card.usesResume && card.seen {
             Button("Connect via discovery") { onConnect(true) }
                 .disabled(!canChooseHost)
@@ -3292,13 +4098,13 @@ private extension View {
         }
         Divider()
         if wake.showsSettings, let pin = card.pin {
-            if wake.showsWake {
+            if hostState != .online && !showsWakeAsPrimary {
                 Button { startWake(pin) } label: {
                     Label("Wake PC", systemImage: "power")
                 }
                 .disabled(!canChooseHost || power.busy)
             }
-            Button { editingWake = true } label: {
+            Button { editWake() } label: {
                 Label("Wake settings...", systemImage: "slider.horizontal.3")
             }
             .disabled(!canChooseHost)
@@ -3314,6 +4120,28 @@ private extension View {
         }
     }
 
+    private func refreshWakeReadiness() {
+        guard let pin = card.pin, !pin.isEmpty else {
+            wakePort = nil
+            wakeReady = false
+            return
+        }
+        let store = RemoteWakeStore()
+        wakePort = store.internet(for: pin)?.port
+        guard isCurrent(pin), let credential = TrustedHostCredentialStore().load(fingerprint: pin),
+              let plan = store.plan(for: credential) else {
+            wakeReady = false
+            return
+        }
+        let aliases = card.presenceAddresses
+        let relays: [RemoteWakeTarget] = plan.internet != nil || plan.lanID == nil ? [] : wakeCandidates.compactMap { candidate in
+            guard !aliases.contains(candidate), relayPresence.isRemoteOnline(candidate) else { return nil }
+            return RemoteWakeTarget(candidate)
+        }
+        let delivery = PowerCardModel.delivery(for: plan, pin: pin, relays: relays)
+        wakeReady = delivery.relay != nil || delivery.internet != nil
+    }
+
     private func isCurrent(_ pin: String) -> Bool {
         guard canChooseHost, card.pin == pin, !pin.isEmpty else { return false }
         if let address = RemoteHostAddress.parse(card.host) {
@@ -3327,7 +4155,7 @@ private extension View {
         guard isCurrent(pin) else { return }
         power.wake(pin: pin, aliases: card.presenceAddresses, port: card.mode.port,
                    candidates: wakeCandidates, monitor: presence, relayPresence: relayPresence)
-        if power.state == .failed(reason: .noMac) { editingWake = true }
+        if power.state == .failed(reason: .noMac) { editWake() }
     }
 }
 
@@ -3343,64 +4171,6 @@ private struct PhoneCardAccessibilityActions: ViewModifier {
                 .accessibilityAction(named: "PC info", onShowInfo)
         } else {
             content.accessibilityAction(named: "PC info", onShowInfo)
-        }
-    }
-}
-
-private struct PhoneStatusPill: View {
-    let badge: PhoneStatusBadge
-
-    var body: some View {
-        switch badge {
-        case .online:
-            HStack(spacing: 5) {
-                Circle().fill(Color.green).frame(width: 8, height: 8)
-                Text(badge.label).font(.caption.weight(.medium)).foregroundStyle(.primary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(Color.green.opacity(0.14), in: Capsule())
-        case .offline:
-            HStack(spacing: 5) {
-                Circle().fill(Color.secondary).frame(width: 8, height: 8)
-                Text(badge.label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
-        case .checking:
-            HStack(spacing: 5) {
-                ProgressView().controlSize(.mini)
-                Text(badge.label).font(.caption.weight(.medium)).foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(Color(uiColor: .tertiarySystemFill), in: Capsule())
-        case .notChecked:
-            Text(badge.label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
-}
-
-private struct PhoneCardSubtitleBadge: View {
-    let subtitle: PhonePCCardSubtitle
-
-    var body: some View {
-        switch subtitle {
-        case .lastUsed:
-            Text(subtitle.text)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(Color.accentColor)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Color.accentColor.opacity(0.12), in: Capsule())
-        case .foundOnNetwork, .saved:
-            Text(subtitle.text)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -3489,7 +4259,7 @@ private struct AddPCAction: View {
 
     var body: some View {
         if let parsed {
-            LabeledContent("Destination tab", value: PhonePCRoute.classify(host: parsed.host).title)
+            LabeledContent("Destination tab", value: PhonePCRoute.classify(host: parsed.host).phoneTabTitle)
         }
         Button {
             guard let parsed else { return }
@@ -3504,10 +4274,10 @@ private struct AddPCAction: View {
         .buttonStyle(.borderedProminent)
         .disabled(parsed == nil)
         .accessibilityLabel("\(title) to this PC")
-        .confirmationDialog("Connect using LAN?", isPresented: Binding(
+        .confirmationDialog("Connect using Local?", isPresented: Binding(
             get: { pendingHost != nil }, set: { if !$0 { pendingHost = nil } }),
             titleVisibility: .visible, presenting: pendingHost) { host in
-            Button("Switch to LAN and connect") { submit(host) }
+            Button("Switch to Local and connect") { submit(host) }
             Button("Cancel", role: .cancel) {}
         }
     }
@@ -3531,14 +4301,14 @@ private struct PhoneAddPC: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("IP address or DNS name", text: $address)
+                    TextField("IP address or PC name", text: $address)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .keyboardType(.URL).accessibilityLabel("PC address")
                 } footer: {
                     if origin == .remote {
-                        Text("Use the PC's VPN IPv4 or IPv6 address or its full VPN DNS name. Short names use LAN.")
+                        Text("Use the PC's VPN IPv4 or IPv6 address or its full VPN DNS name. Short names use Local.")
                     }
-                    if !address.isEmpty && parsed == nil { Text("Enter a valid IP address or DNS name.") }
+                    if !address.isEmpty && parsed == nil { Text("Enter a valid IP address or PC name.") }
                 }
                 AddPCAction(parsed: parsed, origin: origin, title: "Connect") { host in
                     connect(.manual(.init(host: host, port: NetworkManager.remoteControlPort)))
@@ -3571,7 +4341,7 @@ struct PhonePrivacyCover: ViewModifier {
 private extension RemoteAdmissionRejection {
     var phoneMessage: String {
         switch self {
-        case .invalidAddress: return "Enter a valid IP address or DNS name."
+        case .invalidAddress: return "Enter a valid IP address or PC name."
         case .wrongPort: return "Remote control uses port 27020."
         case .unresolvedService, .unclassifiedService: return "Could not resolve this PC. Use Add PC."
         case .staleResume: return "The saved pairing has changed. Select the PC again."

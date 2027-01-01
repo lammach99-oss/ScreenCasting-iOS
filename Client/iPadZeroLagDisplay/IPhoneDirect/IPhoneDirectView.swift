@@ -5,40 +5,30 @@ import UniformTypeIdentifiers
 enum IPhoneDirectStyle {
     static let contentMaxWidth: CGFloat = 560
     static let compactCardMaxWidth: CGFloat = 520
-    static let cardCornerRadius: CGFloat = 16
+    static let cardCornerRadius: CGFloat = DesignTokens.Radius.lg
 
     static func horizontalPadding(compact: Bool) -> CGFloat {
-        compact ? 16 : 24
+        DesignTokens.Spacing.screenMargin(compact: compact)
     }
 
     static func borderWidth(increasedContrast: Bool) -> CGFloat {
-        increasedContrast ? 1 : 0.5
+        DesignTokens.borderWidth(increasedContrast: increasedContrast)
     }
 
     static func warningForeground(dark: Bool, increasedContrast: Bool) -> Color {
-        if dark {
-            return increasedContrast ? Color(red: 1.0, green: 0.72, blue: 0.28) : .orange
-        }
-        return increasedContrast
-            ? Color(red: 0.50, green: 0.23, blue: 0.0)
-            : Color(red: 0.66, green: 0.33, blue: 0.0)
+        DesignTokens.Colors.warning(dark: dark, increasedContrast: increasedContrast)
     }
 
     static func errorForeground(dark: Bool, increasedContrast: Bool) -> Color {
-        if dark {
-            return increasedContrast ? Color(red: 1.0, green: 0.56, blue: 0.56) : .red
-        }
-        return increasedContrast
-            ? Color(red: 0.58, green: 0.06, blue: 0.06)
-            : Color(red: 0.78, green: 0.12, blue: 0.12)
+        DesignTokens.Colors.danger(dark: dark, increasedContrast: increasedContrast)
     }
 
     static func warningFill(increasedContrast: Bool) -> Color {
-        Color.orange.opacity(increasedContrast ? 0.18 : 0.12)
+        DesignTokens.Colors.warning.opacity(increasedContrast ? 0.18 : 0.12)
     }
 
     static func errorFill(increasedContrast: Bool) -> Color {
-        Color.red.opacity(increasedContrast ? 0.18 : 0.12)
+        DesignTokens.Colors.danger.opacity(increasedContrast ? 0.18 : 0.12)
     }
 }
 
@@ -367,10 +357,10 @@ enum IPhoneImageStatus: CaseIterable {
         let side = min(boxSize, 48)
         Image(systemName: symbol)
             .font(.system(size: min(symbolSize, 26), weight: .medium))
-            .foregroundStyle(Color.accentColor)
+            .foregroundStyle(DesignTokens.Colors.accent)
             .frame(width: side, height: side)
             .background(
-                Color.accentColor.opacity(0.12),
+                DesignTokens.Colors.accent.opacity(0.12),
                 in: RoundedRectangle(cornerRadius: 10, style: .continuous)
             )
             .accessibilityHidden(true)
@@ -392,10 +382,10 @@ enum IPhoneImageStatus: CaseIterable {
         content()
             .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: shape)
+            .background(DesignTokens.Colors.surface, in: shape)
             .overlay {
                 shape.strokeBorder(
-                    Color(uiColor: .separator),
+                    DesignTokens.Colors.hairline,
                     lineWidth: IPhoneDirectStyle.borderWidth(increasedContrast: contrast == .increased)
                 )
             }
@@ -436,7 +426,7 @@ enum IPhoneImageStatus: CaseIterable {
         switch tone {
         case .error: return IPhoneDirectStyle.errorFill(increasedContrast: high)
         case .warning: return IPhoneDirectStyle.warningFill(increasedContrast: high)
-        case .info: return Color(uiColor: .secondarySystemGroupedBackground)
+        case .info: return DesignTokens.Colors.surface
         }
     }
 
@@ -444,7 +434,7 @@ enum IPhoneImageStatus: CaseIterable {
         let high = contrast == .increased
         switch tone {
         case .error, .warning: return tint.opacity(high ? 0.75 : 0.35)
-        case .info: return Color(uiColor: .separator)
+        case .info: return DesignTokens.Colors.hairline
         }
     }
 
@@ -477,10 +467,11 @@ enum IPhoneImageStatus: CaseIterable {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.colorSchemeContrast) private var contrast
-    @State private var presented = false
+    @Binding var presented: Bool
     @State private var paired = false
 
-    init(network: NetworkManager, rowLayout: AnyLayout, stacked: Bool) {
+    init(network: NetworkManager, rowLayout: AnyLayout, stacked: Bool, presented: Binding<Bool>) {
+        _presented = presented
         self.network = network
         self.rowLayout = rowLayout
         self.stacked = stacked
@@ -509,11 +500,11 @@ enum IPhoneImageStatus: CaseIterable {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: shape)
+        .background(DesignTokens.Colors.surface, in: shape)
         .overlay {
             shape.strokeBorder(
-                Color(uiColor: .separator).opacity(contrast == .increased ? 1 : 0),
-                lineWidth: 1
+                DesignTokens.Colors.hairline,
+                lineWidth: DesignTokens.borderWidth(increasedContrast: contrast == .increased)
             )
         }
         .task(id: RefreshTrigger(active: scenePhase == .active, presented: presented)) {
@@ -523,12 +514,6 @@ enum IPhoneImageStatus: CaseIterable {
                 if !Task.isCancelled { paired = data != nil }
             } catch {}
         }
-        .fullScreenCover(isPresented: $presented, onDismiss: {
-            IPhoneDirectSession.shared.disconnect()
-            IPhoneDirectSession.shared.clearMessage()
-        }) {
-            IPhoneDirectView(network: network)
-        }
     }
 
     private var infoGroup: some View {
@@ -536,47 +521,39 @@ enum IPhoneImageStatus: CaseIterable {
             IPhoneDirectBadge()
             VStack(alignment: .leading, spacing: 3) {
                 Text(copy.title)
-                    .font(.headline)
-                    .foregroundStyle(.primary)
+                    .font(DesignTokens.Typography.cardTitle)
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
                 Text(copy.subtitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(copy.summaryLabel)
     }
 
     @ViewBuilder private var actionButton: some View {
-        let button = Button {
+        let variant: DesignButtonStyle.Variant = copy.buttonProminent ? .secondary : .quiet
+        Button {
             if available { presented = true }
         } label: {
             Text(copy.buttonTitle)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 4)
-                .frame(minWidth: 44, minHeight: 44)
         }
-        .buttonBorderShape(.capsule)
-        .controlSize(.regular)
+        .buttonStyle(DesignButtonStyle(variant: variant, cornerRadius: DesignTokens.Radius.pill))
+        .fixedSize(horizontal: !stacked, vertical: false)
         .hoverEffect(.highlight)
         .accessibilityLabel(copy.buttonLabel)
         .accessibilityHint(copy.buttonHint)
         .disabled(!available)
-
-        if copy.buttonProminent {
-            button.buttonStyle(.borderedProminent)
-        } else {
-            button.buttonStyle(.bordered)
-        }
     }
 }
 
-@MainActor private struct IPhoneDirectView: View {
+@MainActor struct IPhoneDirectView: View {
     @ObservedObject var network: NetworkManager
     @ObservedObject private var pair = PairSession.shared
     @ObservedObject private var session = IPhoneDirectSession.shared
@@ -1135,7 +1112,7 @@ enum IPhoneImageStatus: CaseIterable {
             .padding(.vertical, 16)
             .frame(maxWidth: .infinity)
         }
-        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+        .background(DesignTokens.Colors.canvas.ignoresSafeArea())
         .navigationTitle(IPhoneDirectCopy.navigationTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -1258,7 +1235,7 @@ enum IPhoneImageStatus: CaseIterable {
                 .padding(.vertical, 16)
                 .frame(maxWidth: .infinity)
         }
-        .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+        .background(DesignTokens.Colors.canvas.ignoresSafeArea())
         .navigationTitle(IPhoneDirectCopy.navigationTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

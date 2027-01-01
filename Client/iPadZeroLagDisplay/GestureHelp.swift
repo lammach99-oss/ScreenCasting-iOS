@@ -331,7 +331,11 @@ struct PhoneGestureGuide: View {
                 .safeAreaInset(edge: .bottom) {
                     VStack {
                         Button(action: done) { Text("Got it").frame(minHeight: 44) }.buttonStyle(.borderedProminent)
-                        Button("Don't show again", action: neverAgain).frame(minHeight: 44)
+                        Button(action: neverAgain) {
+                            Text("Don't show again")
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
                     }.padding(8).frame(maxWidth: .infinity).background(.regularMaterial)
                 }
         }

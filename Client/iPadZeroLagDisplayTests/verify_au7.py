@@ -68,7 +68,7 @@ class AU7Checks(unittest.TestCase):
     def test_panel_blocks_hardware_but_keeps_explicit_controls(self):
         text = (APP / 'ContentView.swift').read_text(encoding='utf-8')
         self.assertIn('!isSessionPanelOpen', text.split('private var remoteInputConfiguration:', 1)[1].split('@ViewBuilder', 1)[0])
-        line = next(x for x in text.splitlines() if 'remoteKeyboardActive: owner.streamManager' in x)
+        line = next(x for x in text.splitlines() if x.lstrip().startswith('remoteKeyboardActive:'))
         self.assertIn('!owner.isSessionPanelOpen', line)
         metal = (APP / 'MetalView.swift').read_text(encoding='utf-8')
         self.assertIn('active: sessionInputActive ?? remoteKeyboardActive', metal)

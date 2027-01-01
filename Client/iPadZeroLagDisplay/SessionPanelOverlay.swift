@@ -64,37 +64,25 @@ extension Notification.Name {
     static let showSessionSpecialKeys = Notification.Name("showSessionSpecialKeys")
 }
 
-/// Midnight ink: blue-black surfaces, one signal-blue accent for main actions, and one colour per meaning
-/// (control on, problem, disconnect).
+/// Midnight ink: dark in-session aliases of `DesignTokens`, kept for call sites and contrast tests.
 enum SessionInk {
-    private static func rgb(_ hex: UInt32) -> UIColor {
-        UIColor(red: CGFloat((hex >> 16) & 0xFF) / 255, green: CGFloat((hex >> 8) & 0xFF) / 255,
-                blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
-    }
-    static let canvas = rgb(0x0B1020)
-    static let surface = rgb(0x121A2E)
-    static let raised = rgb(0x1C2640)
-    static let hairline = rgb(0x2C3858)
-    static let text = rgb(0xEEF2FF)
-    static let secondary = rgb(0xA7B1CF)
-    static let accent = rgb(0x7B93FF)
-    static let onAccent = rgb(0x0B1020)
-    static let positive = rgb(0x6EE7A8)
-    static let warning = rgb(0xFFC870)
-    static let danger = rgb(0xFF8F8F)
-    static let dangerFill = rgb(0xF25C5C)
-    static let onDanger = rgb(0x1F0A0A)
+    static let canvas = DesignTokens.DarkUIColors.canvas
+    static let surface = DesignTokens.DarkUIColors.surface
+    static let raised = DesignTokens.DarkUIColors.raised
+    static let hairline = DesignTokens.DarkUIColors.hairline
+    static let text = DesignTokens.DarkUIColors.textPrimary
+    static let secondary = DesignTokens.DarkUIColors.textSecondary
+    static let accent = DesignTokens.DarkUIColors.accent
+    static let onAccent = DesignTokens.DarkUIColors.onAccent
+    static let positive = DesignTokens.DarkUIColors.positive
+    static let warning = DesignTokens.DarkUIColors.warning
+    static let danger = DesignTokens.DarkUIColors.danger
+    static let dangerFill = DesignTokens.DarkUIColors.dangerFill
+    static let onDanger = DesignTokens.DarkUIColors.onDanger
 
     /// WCAG 2 contrast ratio between two opaque colours.
     static func contrast(_ a: UIColor, _ b: UIColor) -> CGFloat {
-        func luminance(_ c: UIColor) -> CGFloat {
-            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, alpha: CGFloat = 0
-            c.getRed(&r, green: &g, blue: &b, alpha: &alpha)
-            let linear = [r, g, b].map { $0 <= 0.03928 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
-            return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
-        }
-        let (x, y) = (luminance(a), luminance(b))
-        return (max(x, y) + 0.05) / (min(x, y) + 0.05)
+        DesignTokens.contrast(a, b)
     }
 }
 
@@ -190,6 +178,67 @@ struct SessionConnectionPresentation {
     }
 }
 
+struct SessionConnectionSummary {
+    let text: String
+    let accessibleText: String
+
+    init?(health: ConnectionHealthPresentation) {
+        let primary = [health.figure(for: .fps), health.figure(for: .delay)].compactMap { $0 }
+        let figures = primary.isEmpty ? Array(health.figures.prefix(2)) : primary
+        guard !figures.isEmpty else { return nil }
+        text = figures.map(\.value).joined(separator: " \u{00B7} ")
+        accessibleText = figures.map(\.accessibleText).joined(separator: ", ")
+    }
+}
+
+extension SessionPillPresentation {
+    static func offset(stored: CGFloat, translation: CGFloat, width: CGFloat) -> CGFloat {
+        let limit = max(0, width / 2 - 240)
+        func clamp(_ x: CGFloat) -> CGFloat { min(max(x, -limit), limit) }
+        return clamp(clamp(stored) + translation)
+    }
+
+    static func hint(isOpen: Bool) -> String {
+        isOpen ? "Close session controls" : "Open session controls"
+    }
+}
+
+struct SessionStopCopy {
+    let action: String
+    let question: String
+
+    static func isDisplayOnly(access: RemoteTargetProtocol.Access?, inputRevoked: Bool) -> Bool {
+        access == .view || inputRevoked
+    }
+
+    init(displayOnly: Bool, pc: String) {
+        action = displayOnly ? "Stop display" : "Disconnect"
+        question = displayOnly ? "Stop display on \(pc)?" : "Disconnect from \(pc)?"
+    }
+}
+
+extension SessionPanelLayout {
+    static let spacing: CGFloat = 14
+
+    static func canPin(available: CGFloat, header: CGFloat, footer: CGFloat) -> Bool {
+        guard header > 0, footer > 0 else { return false }
+        let margins = 2 * (DesignTokens.Spacing.lg + spacing)
+        return header + footer + margins + 2 * DesignTokens.ControlHeight.minTap <= available
+    }
+}
+
+private extension View {
+    func panelHeight(_ height: Binding<CGFloat>) -> some View {
+        background {
+            GeometryReader { proxy in
+                Color.clear.onChange(of: proxy.size.height, initial: true) { _, value in
+                    height.wrappedValue = value
+                }
+            }
+        }
+    }
+}
+
 /// One session shell: current Screen, route and control, then the same ordered panel sections.
 /// Touches on the panel stay on the iPad.
 @MainActor struct SessionPanelOverlay: View {
@@ -209,6 +258,7 @@ struct SessionConnectionPresentation {
     var pairFocus: FocusCoordinator? = nil
     var pairScene: String = ""
     @State private var addingSecondPC = false
+    @State private var healthExpanded = false
     @State private var moreInputExpanded = false
     @State private var inputBarVisible = false
     @State private var specialKeysRequest = 0
@@ -222,7 +272,7 @@ struct SessionConnectionPresentation {
     @State private var failedSelection = false
     @State private var controlPermissionAsked = false
     @State private var lastInteraction = Date()
-    @State private var dragOffset: CGFloat = 0
+    @GestureState private var dragOffset: CGFloat = 0
     @State private var disconnectArming = DisconnectArming()
     @State private var stopCheck: NetworkManager.TransferStopCheck?
     @State private var disconnectTick = 0
@@ -353,6 +403,7 @@ struct SessionConnectionPresentation {
             lastInteraction = Date()
             disconnectArming.reset()
             if open {
+                healthExpanded = false
                 failedSelection = false
                 refreshScreens()
             }
@@ -391,11 +442,26 @@ struct SessionConnectionPresentation {
 
     private func moveAlongTop(maxX: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 8)
-            .onChanged { dragOffset = $0.translation.width; lastInteraction = Date() }
-            .onEnded { value in
-                storedOffset = Double(clamp(CGFloat(storedOffset) + value.translation.width, width: maxX))
-                dragOffset = 0
+            .updating($dragOffset) { value, offset, _ in offset = value.translation.width }
+            .onChanged { _ in
+                // Keep the slim handle while it is dragged: changing to the full pill would end the drag.
+                if Date().timeIntervalSince(lastInteraction) < SessionPillPresentation.idleDelay { lastInteraction = Date() }
             }
+            .onEnded { value in
+                lastInteraction = Date()
+                storedOffset = Double(clampedOffset(width: maxX, translation: value.translation.width))
+            }
+    }
+
+    @ViewBuilder private func pillMoves(maxX: CGFloat) -> some View {
+        Button("Move left") { movePill(to: -maxX, width: maxX) }
+        Button("Move to center") { movePill(to: 0, width: maxX) }
+        Button("Move right") { movePill(to: maxX, width: maxX) }
+    }
+
+    private func movePill(to offset: CGFloat, width: CGFloat) {
+        storedOffset = Double(SessionPillPresentation.offset(stored: 0, translation: offset, width: width))
+        lastInteraction = Date()
     }
 
     private func pillLabel(_ s: SessionPanelSnapshot) -> String {
@@ -639,52 +705,59 @@ struct SessionConnectionPresentation {
         }
     }
 
-    private func clampedOffset(width: CGFloat) -> CGFloat { clamp(CGFloat(storedOffset) + dragOffset, width: width) }
-    private func clamp(_ x: CGFloat, width: CGFloat) -> CGFloat {
-        let limit = max(0, width / 2 - 240)
-        return min(max(x, -limit), limit)
+    private func clampedOffset(width: CGFloat, translation: CGFloat) -> CGFloat {
+        SessionPillPresentation.offset(stored: CGFloat(storedOffset), translation: translation, width: width)
     }
 
     // Concrete boundaries stop Swift metadata from expanding the entire panel at first open.
     // The owner retains all state/focus locations; child views do not re-own that state.
     @MainActor private struct OverlaySurface: View {
         @State private var keyboardSpace = SessionKeyboardSpace()
+        @Environment(\.horizontalSizeClass) private var horizontalSizeClass
         let owner: SessionPanelOverlay
         var body: some View {
             GeometryReader { proxy in
+                let compact = horizontalSizeClass == .compact
+                let margin: CGFloat = compact ? DesignTokens.Spacing.lg : DesignTokens.Spacing.xl
+                let availableWidth = max(44, proxy.size.width - margin * 2)
+                let panelWidth = min(340, availableWidth)
+                let bottomGap = max(12, proxy.safeAreaInsets.bottom) + (owner.inputSession.dragState == .latched ? 80 : 0)
                 ZStack(alignment: .top) {
                     if owner.isOpen {
                         // Tapping outside closes the panel; while it is open nothing reaches the PC.
-                        Color(ink: SessionInk.canvas).opacity(0.001).contentShape(Rectangle()).onTapGesture { owner.close() }
+                        Color(ink: SessionInk.canvas).opacity(0.001).contentShape(Rectangle())
+                            .onTapGesture { owner.close() }
+                            .accessibilityHidden(true)
                     }
-                    VStack(spacing: 10) {
-                        // After a few idle seconds the pill shrinks to a slim handle so the top of the PC stays visible.
-                        TimelineView(.periodic(from: .now, by: 1)) { context in
-                            // VoiceOver keeps the full pill: swapping views every idle cycle would drop its focus.
-                            let mode = SessionPillPresentation.make(isOpen: owner.isOpen || owner.usesVoiceOver,
-                                                                    idleFor: context.date.timeIntervalSince(owner.lastInteraction),
-                                                                    reconnecting: owner.session.reconnecting)
-                            ZStack(alignment: .top) {
-                                if mode == .full || owner.networkManager.clipboardMissedCopyNotice != nil {
-                                    owner.pill(maxX: proxy.size.width).transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .top)))
-                                } else {
-                                    owner.handle(maxX: proxy.size.width).transition(.opacity)
-                                }
+                    // After a few idle seconds the pill shrinks to a slim handle so the top of the PC stays visible.
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        // VoiceOver keeps the full pill: swapping views every idle cycle would drop its focus.
+                        let mode = SessionPillPresentation.make(isOpen: owner.isOpen || owner.usesVoiceOver,
+                                                                idleFor: context.date.timeIntervalSince(owner.lastInteraction),
+                                                                reconnecting: owner.session.reconnecting)
+                        ZStack(alignment: .top) {
+                            if mode == .full || owner.networkManager.clipboardMissedCopyNotice != nil {
+                                owner.pill(maxX: proxy.size.width)
+                                    .transition(owner.reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.9, anchor: .top)))
+                            } else {
+                                owner.handle(maxX: proxy.size.width).transition(.opacity)
                             }
-                            .animation(owner.reduceMotion ? nil : .easeOut(duration: 0.3), value: mode)
                         }
-                        .background(GeometryReader { pillProxy in
-                            Color.clear.preference(key: SessionPillHeightKey.self, value: pillProxy.size.height)
-                        })
-                        if owner.isOpen {
-                            // Sized to its content; only very large text or many screens reach the cap and scroll.
-                            owner.panel(width: min(420, proxy.size.width - 24),
-                                  maxHeight: max(120, proxy.size.height - owner.pillHeight - 34 - (owner.inputSession.dragState == .latched ? 80 : 0)))
-                                .transition(.opacity.combined(with: .move(edge: .top)))
-                        }
+                        .animation(owner.reduceMotion ? nil : .easeOut(duration: 0.3), value: mode)
                     }
-                    .offset(x: owner.clampedOffset(width: proxy.size.width))
+                    .background(GeometryReader { pillProxy in
+                        Color.clear.preference(key: SessionPillHeightKey.self, value: pillProxy.size.height)
+                    })
+                    .offset(x: owner.clampedOffset(width: proxy.size.width, translation: owner.dragOffset))
                     .padding(.top, 12)
+                    if owner.isOpen {
+                        owner.panel(width: panelWidth,
+                                    maxHeight: max(0, proxy.size.height - owner.pillHeight - 22 - bottomGap))
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                            .padding(.trailing, margin)
+                            .padding(.top, owner.pillHeight + 22)
+                            .transition(owner.reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+                    }
                 }
                 .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
                 .overlay(alignment: .bottom) {
@@ -706,38 +779,59 @@ struct SessionConnectionPresentation {
     }
 
     @MainActor private struct PanelContent: View {
+        @Environment(\.colorSchemeContrast) private var contrast
         let owner: SessionPanelOverlay
         let width: CGFloat
         let maxHeight: CGFloat
-        var body: some View {
-            Group {
-                if owner.typeSize.isAccessibilitySize {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 20) {
-                            owner.panelHeader
-                            owner.panelSections
-                            owner.footer(owner.session)
-                        }
-                    }
-                    .scrollBounceBehavior(.basedOnSize)
-                } else {
-                    VStack(alignment: .leading, spacing: 20) {
-                        owner.panelHeader
-                        ViewThatFits(in: .vertical) {
-                            owner.panelSections.fixedSize(horizontal: false, vertical: true)
-                            ScrollView { owner.panelSections }.scrollBounceBehavior(.basedOnSize)
-                        }
-                        owner.footer(owner.session)
-                    }
+        @State private var headerHeight: CGFloat = 0
+        @State private var footerHeight: CGFloat = 0
+        @State private var scrollHeight: CGFloat = .infinity
+
+        private var header: some View {
+            VStack(alignment: .leading, spacing: SessionPanelLayout.spacing) {
+                owner.panelHeader
+                if owner.networkManager.targetSession == nil {
+                    ClassicSections(owner: owner).top
                 }
             }
+            .fixedSize(horizontal: false, vertical: true)
+            .panelHeight($headerHeight)
+        }
+
+        private var panelBottom: some View {
+            owner.footer(owner.session)
+                .fixedSize(horizontal: false, vertical: true)
+                .panelHeight($footerHeight)
+        }
+
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
+            let pinned = SessionPanelLayout.canPin(available: maxHeight, header: headerHeight, footer: footerHeight)
+            VStack(alignment: .leading, spacing: SessionPanelLayout.spacing) {
+                if pinned { header }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: SessionPanelLayout.spacing) {
+                        if !pinned { header }
+                        owner.panelSections
+                        if !pinned { panelBottom }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, pinned ? 0 : DesignTokens.Spacing.lg)
+                    .panelHeight($scrollHeight)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(maxHeight: scrollHeight)
+                if pinned { panelBottom }
+            }
             .foregroundStyle(Color(ink: SessionInk.text))
-            .padding(14)
+            .padding(.horizontal, DesignTokens.Spacing.lg)
+            .padding(.vertical, pinned ? DesignTokens.Spacing.lg : 0)
             .frame(width: width)
-            .background(Color(ink: SessionInk.surface).opacity(0.96), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color(ink: SessionInk.hairline), lineWidth: 0.5))
+            .background(Color(ink: SessionInk.surface).opacity(0.96), in: shape)
+            .overlay(shape.stroke(Color(ink: SessionInk.hairline),
+                                  lineWidth: DesignTokens.borderWidth(increasedContrast: contrast == .increased)))
             .shadow(color: Color(ink: SessionInk.canvas).opacity(0.45), radius: 24, y: 12)
-            .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .contentShape(shape)
             .onTapGesture { owner.lastInteraction = Date() }
             .frame(maxHeight: maxHeight, alignment: .top)
             .accessibilityAddTraits(.isModal)
@@ -748,7 +842,7 @@ struct SessionConnectionPresentation {
     @MainActor private struct PanelSections: View {
         let owner: SessionPanelOverlay
         var body: some View {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 14) {
                 if owner.networkManager.targetSession != nil {
                     Text(owner.targetControlStatus)
                     if owner.networkManager.remoteInputReady { owner.touchSection }
@@ -761,30 +855,62 @@ struct SessionConnectionPresentation {
 
     @MainActor private struct ClassicSections: View {
         let owner: SessionPanelOverlay
-        var body: some View {
-            Group {
+        var top: some View {
+            VStack(alignment: .leading, spacing: 14) {
                 if let notice = owner.networkManager.clipboardMissedCopyNotice {
                     Text(notice)
                         .font(.footnote)
                         .foregroundStyle(Color(ink: SessionInk.secondary))
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                owner.connectionPicker
+                owner.tools
+            }
+        }
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 14) {
+                if owner.healthExpanded { owner.connectionPicker.details }
                 if ScreenPickerSnapshot.shouldShowPicker(remote: owner.networkManager.isRemoteControlSession,
                     mirror: !owner.networkManager.isRemoteControlSession, acceptedFeatures: owner.networkManager.remoteMonitorState.enabled ? 7 : 0,
-                    typedSources: owner.networkManager.captureTargetState.enabled) { owner.screens }
-                owner.connectionPicker
+                    typedSources: owner.networkManager.captureTargetState.enabled) {
+                    owner.separator()
+                    owner.screens
+                }
+                if owner.networkManager.trackpadBlockReason != nil || owner.inputPresentation.showsTouch {
+                    owner.separator()
+                    owner.touchSection
+                }
+                if owner.networkManager.isRemoteControlSession {
+                    owner.separator()
+                    owner.remoteActions
+                }
                 if let focus = owner.pairFocus {
+                    owner.separator()
                     PairSwitcherRow(focus: focus, scene: owner.pairScene)
                 } else if owner.networkManager.isRemoteControlSession {
-                    Button("Add second PC") { owner.addingSecondPC = true }
-                        .frame(minHeight: 44)
-                        .sheet(isPresented: owner.$addingSecondPC) {
-                            SecondPCChooser(primary: owner.networkManager, firstName: owner.hostLabel)
+                    owner.separator()
+                    Button { owner.addingSecondPC = true } label: {
+                        HStack(spacing: 8) {
+                            Text("Add second PC")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color(ink: SessionInk.accent))
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            Image(systemName: "plus")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color(ink: SessionInk.accent))
+                                .accessibilityHidden(true)
                         }
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .sheet(isPresented: owner.$addingSecondPC) {
+                        SecondPCChooser(primary: owner.networkManager, firstName: owner.hostLabel)
+                            .preferredColorScheme(.dark)
+                    }
                 }
-                owner.tools
-                owner.touchSection
-                if owner.networkManager.isRemoteControlSession { owner.remoteActions }
             }
         }
     }
@@ -985,6 +1111,7 @@ struct SessionConnectionPresentation {
                     } label: {
                         Text(action.title).font(.footnote).frame(minWidth: 44, minHeight: 44)
                             .fixedSize(horizontal: false, vertical: true)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.bordered)
                     .accessibilityHint(action == .askPermission ? "Shows an approval pop-up on the PC" : "")
@@ -1029,7 +1156,7 @@ struct SessionConnectionPresentation {
                         Text("Keyboard unavailable while PC input is paused.")
                             .font(.footnote).foregroundStyle(Color(ink: SessionInk.warning))
                     } else if owner.inputPresentation.showsKeyboard {
-                        owner.actionButton("Keyboard", icon: "keyboard", compact: true) {
+                        owner.actionButton("Keyboard", icon: "keyboard") {
                             guard owner.inputSession.canType, !owner.networkManager.captureInputBlocked else { return }
                             owner.close()
                             owner.specialKeysRequest = 0
@@ -1037,8 +1164,8 @@ struct SessionConnectionPresentation {
                             owner.inputSession.showSoftwareKeyboard()
                         }
                     }
-                    owner.actionButton("Files", icon: "arrow.left.arrow.right", compact: true) { owner.close(); owner.onFiles() }
-                    owner.actionButton("Settings", icon: "gearshape", compact: true) { owner.close(); owner.onSettings(nil) }
+                    owner.actionButton("Files", icon: "arrow.left.arrow.right") { owner.close(); owner.onFiles() }
+                    owner.actionButton("Settings", icon: "gearshape") { owner.close(); owner.onSettings(nil) }
                 }
             }
         }
@@ -1071,22 +1198,35 @@ struct SessionConnectionPresentation {
                 Button { owner.moreInputExpanded.toggle() } label: {
                     HStack(spacing: 8) {
                         Text("More input").font(.subheadline.weight(.semibold))
-                        Image(systemName: "chevron.down").rotationEffect(.degrees(owner.moreInputExpanded ? 180 : 0))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(Color(ink: SessionInk.secondary))
+                            .rotationEffect(.degrees(owner.moreInputExpanded ? 90 : 0))
                             .accessibilityHidden(true)
                     }
-                    .frame(minWidth: 44, minHeight: 44)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityValue(owner.moreInputExpanded ? "Expanded" : "Collapsed")
                 .accessibilityIdentifier("session.more-input")
                 if owner.moreInputExpanded {
-                    Toggle("Scroll inertia", isOn: Binding(get: { owner.inputSession.scrollInertiaEnabled },
-                                                           set: { owner.inputSession.setScrollInertia($0) }))
-                        .font(.subheadline).frame(minHeight: 44).disabled(!owner.inputSession.canPoint)
-                    Toggle("Reverse scroll direction", isOn: Binding(get: { owner.inputSession.reverseScrollEnabled },
-                                                                      set: { owner.inputSession.setReverseScroll($0) }))
-                        .font(.subheadline).frame(minHeight: 44).disabled(!owner.inputSession.canPoint)
+                    Toggle(isOn: Binding(get: { owner.inputSession.scrollInertiaEnabled },
+                                         set: { owner.inputSession.setScrollInertia($0) })) {
+                        Text("Scroll inertia")
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .font(.subheadline).disabled(!owner.inputSession.canPoint)
+                    Toggle(isOn: Binding(get: { owner.inputSession.reverseScrollEnabled },
+                                         set: { owner.inputSession.setReverseScroll($0) })) {
+                        Text("Reverse scroll direction")
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .font(.subheadline).disabled(!owner.inputSession.canPoint)
                     Text("Inertia affects finger wheel scrolling. Reverse affects wheel direction. Windows controls native one-finger touch pan.")
                         .font(.footnote).foregroundStyle(Color(ink: SessionInk.secondary))
                         .fixedSize(horizontal: false, vertical: true)
@@ -1104,15 +1244,31 @@ struct SessionConnectionPresentation {
 
         var body: some View {
             let presentation = owner.connectionPresentation
+            VStack(alignment: .leading, spacing: 8) {
+                HealthBlock(networkManager: owner.networkManager, isOpen: owner.isOpen,
+                            typeSize: owner.typeSize, expanded: owner.$healthExpanded)
+                if !owner.healthExpanded && !owner.networkManager.isRemoteControlSession {
+                    if let outcome = presentation.outcome {
+                        Text(outcome).font(.footnote).fixedSize(horizontal: false, vertical: true)
+                            .foregroundStyle(Color(ink: SessionInk.secondary))
+                    }
+                    if let action = presentation.action, isUrgent(action) {
+                        nextAction(action)
+                    }
+                }
+            }
+        }
+
+        @ViewBuilder var details: some View {
+            let presentation = owner.connectionPresentation
             let showsRouteControls = !owner.networkManager.isRemoteControlSession
             VStack(alignment: .leading, spacing: 8) {
-                owner.sectionTitle("Connection")
-                if let route = presentation.activeRoute { activeRow(route) }
-                HealthBlock(networkManager: owner.networkManager, isOpen: owner.isOpen, typeSize: owner.typeSize) { action in
+                HealthDetails(networkManager: owner.networkManager, typeSize: owner.typeSize) { action in
                     owner.lastInteraction = Date()
                     owner.close()
                     owner.onSettings(action)
                 }
+                if let route = presentation.activeRoute { activeRow(route) }
                 if showsRouteControls, let outcome = presentation.outcome {
                     Text(outcome).font(.footnote).fixedSize(horizontal: false, vertical: true)
                         .foregroundStyle(Color(ink: SessionInk.secondary))
@@ -1121,6 +1277,20 @@ struct SessionConnectionPresentation {
                     owner.separator()
                     nextAction(action)
                 }
+                if owner.networkManager.isRemoteControlSession && owner.networkManager.remoteVideo != nil {
+                    owner.separator()
+                    VStack(alignment: .leading, spacing: 6) {
+                        RemoteVideoPicker(network: owner.networkManager)
+                    }
+                    .font(.subheadline)
+                }
+            }
+        }
+
+        private func isUrgent(_ action: SessionConnectionPresentation.Action) -> Bool {
+            switch action {
+            case .waiting, .reconnect: true
+            case .change, .ask, .refresh: false
             }
         }
 
@@ -1128,9 +1298,10 @@ struct SessionConnectionPresentation {
             @ObservedObject var networkManager: NetworkManager
             let isOpen: Bool
             let typeSize: DynamicTypeSize
-            let onOpenSettings: (HealthControlAction) -> Void
+            @Binding var expanded: Bool
             @State private var appeared = false
             @Environment(\.scenePhase) private var scenePhase
+            @Environment(\.colorSchemeContrast) private var contrast
 
             private func toneColor(for tone: HealthTone) -> Color {
                 switch tone {
@@ -1139,6 +1310,42 @@ struct SessionConnectionPresentation {
                 case .warning: Color(ink: SessionInk.warning)
                 }
             }
+
+            var body: some View {
+                let health = ConnectionHealthCopy.present(networkManager.connectionHealth, device: .iPad)
+                let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
+                VStack(alignment: .leading, spacing: 8) {
+                    Button { expanded.toggle() } label: {
+                        HealthSummaryRow(health: health, toneColor: toneColor(for: health.tone),
+                                         summary: SessionConnectionSummary(health: health),
+                                         expanded: expanded, accessibility: typeSize.isAccessibilitySize)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .background(Color(ink: SessionInk.raised), in: shape)
+                            .overlay {
+                                if contrast == .increased { shape.stroke(Color(ink: SessionInk.hairline), lineWidth: 1) }
+                            }
+                            .contentShape(shape)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+                    .accessibilityHint("Shows connection details")
+                }
+                .onAppear { appeared = true }
+                .onDisappear { appeared = false }
+                .onChange(of: health.verdict) { _, newVerdict in
+                    guard isOpen, appeared, scenePhase == .active else { return }
+                    UIAccessibility.post(notification: .announcement,
+                                        argument: ConnectionHealthCopy.status(for: newVerdict, device: .iPad).verdictText)
+                }
+            }
+        }
+
+        @MainActor private struct HealthDetails: View {
+            @ObservedObject var networkManager: NetworkManager
+            let typeSize: DynamicTypeSize
+            let onOpenSettings: (HealthControlAction) -> Void
 
             private func canOpen(_ action: HealthControlAction) -> Bool {
                 switch action {
@@ -1151,24 +1358,13 @@ struct SessionConnectionPresentation {
 
             var body: some View {
                 let health = ConnectionHealthCopy.present(networkManager.connectionHealth, device: .iPad)
-                let advice = health.adviceText
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Image(systemName: health.symbol)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(toneColor(for: health.tone))
-                            .accessibilityHidden(true)
-                        Text(health.verdictText)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Color(ink: SessionInk.text))
+                VStack(alignment: .leading, spacing: 8) {
+                    if let advice = health.adviceText {
+                        Text(advice)
+                            .font(.footnote)
+                            .foregroundStyle(Color(ink: SessionInk.secondary))
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    Text(advice ?? " ")
-                        .font(.footnote)
-                        .foregroundStyle(Color(ink: SessionInk.secondary))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .opacity(advice == nil ? 0 : 1)
-                        .accessibilityHidden(advice == nil)
                     if let action = health.action, let label = health.actionLabel, canOpen(action) {
                         Button {
                             guard canOpen(action) else { return }
@@ -1181,20 +1377,58 @@ struct SessionConnectionPresentation {
                         .buttonStyle(.bordered)
                         .accessibilityHint(action == .quality ? "Opens stream quality settings" : "Opens video transport settings")
                     }
-                    HealthFiguresGrid(health: health, accessibility: typeSize.isAccessibilitySize)
+                    if !health.figures.isEmpty {
+                        HealthFiguresGrid(figures: health.figures, accessibility: typeSize.isAccessibilitySize)
+                    }
                 }
-                .onAppear { appeared = true }
-                .onDisappear { appeared = false }
-                .onChange(of: health.verdict) { _, newVerdict in
-                    guard isOpen, appeared, scenePhase == .active else { return }
-                    UIAccessibility.post(notification: .announcement,
-                                        argument: ConnectionHealthCopy.status(for: newVerdict, device: .iPad).verdictText)
+            }
+        }
+
+        private struct HealthSummaryRow: View {
+            let health: ConnectionHealthPresentation
+            let toneColor: Color
+            let summary: SessionConnectionSummary?
+            let expanded: Bool
+            let accessibility: Bool
+
+            var body: some View {
+                let leading = HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: health.symbol)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(toneColor)
+                        .accessibilityHidden(true)
+                    Text(health.verdictText)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(Color(ink: SessionInk.text))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                let trailing = HStack(spacing: 4) {
+                    if let summary {
+                        Text(summary.text)
+                            .accessibilityLabel(summary.accessibleText)
+                            .font(.footnote.monospacedDigit())
+                            .foregroundStyle(Color(ink: SessionInk.secondary))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color(ink: SessionInk.secondary))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .accessibilityHidden(true)
+                }
+                if accessibility {
+                    VStack(alignment: .leading, spacing: 4) { leading; trailing }
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) { leading; Spacer(minLength: 8); trailing.fixedSize() }
+                        VStack(alignment: .leading, spacing: 4) { leading; trailing }
+                    }
                 }
             }
         }
 
         private struct HealthFiguresGrid: View {
-            let health: ConnectionHealthPresentation
+            let figures: [HealthFigure]
             let accessibility: Bool
 
             private var columns: [GridItem] {
@@ -1205,23 +1439,20 @@ struct SessionConnectionPresentation {
 
             var body: some View {
                 LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
-                    ForEach(HealthFigureSlot.allCases) { slot in
-                        let figure = health.figure(for: slot)
+                    ForEach(figures) { figure in
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(figure?.label ?? slot.label)
+                            Text(figure.label)
                                 .font(.caption)
                                 .foregroundStyle(Color(ink: SessionInk.secondary))
                                 .fixedSize(horizontal: false, vertical: true)
-                            Text(figure?.value ?? " ")
+                            Text(figure.value)
                                 .font(.footnote)
                                 .monospacedDigit()
                                 .foregroundStyle(Color(ink: SessionInk.text))
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .opacity(figure == nil ? 0 : 1)
                         .accessibilityElement(children: .ignore)
-                        .accessibilityLabel(figure?.accessibleText ?? "")
-                        .accessibilityHidden(figure == nil)
+                        .accessibilityLabel(figure.accessibleText)
                     }
                 }
                 .padding(.top, 2)
@@ -1274,6 +1505,7 @@ struct SessionConnectionPresentation {
                     Text(action.title).font(.footnote)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.bordered)
                 .accessibilityHint(switchHint(action))
@@ -1332,6 +1564,7 @@ struct SessionConnectionPresentation {
             let generation: UInt64
             let ticket: SlotTicket?
         }
+        @State private var expanded = false
         @State private var pending: Request?
 
         private var canControl: Bool {
@@ -1340,70 +1573,100 @@ struct SessionConnectionPresentation {
             return focus.manager(lease.ordinal) === network && focus.ownsOutput(lease)
         }
 
+        private var summary: String {
+            owner.networkManager.remoteSecureDesktopCanSas ? "Lock, Restart, Ctrl+Alt+Del" : "Lock, Restart"
+        }
+
         private func request(_ command: RemoteHostCommand) {
             pending = Request(command: command, fingerprint: network.hostFingerprint,
                               generation: network.remoteKeyboardGeneration, ticket: focus?.outputLease)
         }
 
-        var body: some View {
-            RemoteReconnectHint(network: network, feature: RemoteFeatureNegotiation.enhancedInput)
-            if owner.networkManager.remoteVideo != nil {
-                VStack(alignment: .leading, spacing: 6) {
-                    RemoteVideoPicker(network: owner.networkManager)
-                }
-                .font(.subheadline)
-            }
-            RemoteClipboardSection(manager: owner.networkManager, pasteboard: owner.networkManager.remoteClipboardPasteboard)
-            if let status = owner.networkManager.remoteAudioStatus {
-                RemoteAudioToggle(network: network)
-                    .font(.subheadline)
-                    .tint(Color(ink: SessionInk.accent))
-                    .frame(minHeight: 44)
-                if !status.isEmpty {
-                    Text(status)
-                        .font(.footnote)
-                        .foregroundStyle(Color(ink: SessionInk.secondary))
+        private var disclosureRow: some View {
+            Button { expanded.toggle() } label: {
+                let title = Text("PC actions").font(.subheadline.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                let trailing = HStack(spacing: 4) {
+                    Text(summary).font(.footnote).foregroundStyle(Color(ink: SessionInk.secondary))
                         .fixedSize(horizontal: false, vertical: true)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color(ink: SessionInk.secondary))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .accessibilityHidden(true)
                 }
-            }
-            SecureControlToggle(network: owner.networkManager,
-                                captionColor: Color(ink: SessionInk.secondary), close: owner.close)
-            if !owner.session.reconnecting {
-                SessionActionLayout(accessibility: owner.typeSize.isAccessibilitySize) {
-                    if owner.networkManager.remoteSecureDesktopCanSas {
-                        owner.actionButton("Ctrl+Alt+Del", icon: "lock.shield", hint: "Opens the Windows security screen") {
-                            owner.lastInteraction = Date()
-                            owner.networkManager.sendRemoteCommand(.secureAttention)
+                Group {
+                    if owner.typeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 4) { title; trailing }
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 8) { title; Spacer(minLength: 8); trailing.fixedSize() }
+                            VStack(alignment: .leading, spacing: 4) { title; trailing }
                         }
                     }
-                    owner.actionButton("Lock PC", icon: "lock") {
-                        owner.lastInteraction = Date()
-                        owner.networkManager.sendRemoteCommand(.lock)
+                }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+        }
+
+        private func confirm(_ request: Request) {
+            guard network.hostFingerprint == request.fingerprint,
+                  network.remoteKeyboardGeneration == request.generation, canControl else { return }
+            if let focus {
+                guard let ticket = request.ticket, focus.manager(ticket.ordinal) === network else { return }
+                focus.performInput(ticket) { $0.sendRemoteCommand(request.command, confirmed: true) }
+            } else { network.sendRemoteCommand(request.command, confirmed: true) }
+        }
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 8) {
+                RemoteReconnectHint(network: network, feature: RemoteFeatureNegotiation.enhancedInput)
+                disclosureRow
+                if expanded {
+                    if !owner.session.reconnecting {
+                        SessionActionLayout(accessibility: owner.typeSize.isAccessibilitySize) {
+                            if owner.networkManager.remoteSecureDesktopCanSas {
+                                owner.actionButton("Ctrl+Alt+Del", icon: "lock.shield", hint: "Opens the Windows security screen") {
+                                    owner.lastInteraction = Date()
+                                    owner.networkManager.sendRemoteCommand(.secureAttention)
+                                }
+                            }
+                            owner.actionButton("Lock PC", icon: "lock") {
+                                owner.lastInteraction = Date()
+                                owner.networkManager.sendRemoteCommand(.lock)
+                            }
+                            owner.actionButton("Restart PC", icon: "arrow.clockwise") { request(.restart) }
+                                .disabled(!canControl)
+                            if PowerCardModel.showShutdown(live: network.connectionState == .streaming && network.isRemoteControlSession,
+                                                           features: network.remoteInputFeatures) {
+                                owner.actionButton("Shut down PC", icon: "power") { request(.shutdown) }
+                                    .disabled(!canControl)
+                            }
+                        }
                     }
-                    owner.actionButton("Restart PC", icon: "arrow.clockwise") { request(.restart) }
-                        .disabled(!canControl)
-                    if PowerCardModel.showShutdown(live: network.connectionState == .streaming && network.isRemoteControlSession,
-                                                   features: network.remoteInputFeatures) {
-                        owner.actionButton("Shut down PC", icon: "power") { request(.shutdown) }
-                            .disabled(!canControl)
+                    SecureControlToggle(network: owner.networkManager,
+                                        captionColor: Color(ink: SessionInk.secondary), close: owner.close)
+                    RemoteClipboardSection(manager: owner.networkManager, pasteboard: owner.networkManager.remoteClipboardPasteboard)
+                    if let status = owner.networkManager.remoteAudioStatus {
+                        RemoteAudioToggle(network: network).font(.subheadline).tint(Color(ink: SessionInk.accent)).frame(minHeight: 44)
+                        if !status.isEmpty {
+                            Text(status).font(.footnote).foregroundStyle(Color(ink: SessionInk.secondary))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
-                .confirmationDialog(pending?.command == .shutdown ? "Shut down the PC?" : "Restart the PC?",
-                                    isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
-                                    titleVisibility: .visible, presenting: pending) { request in
-                    Button(request.command == .shutdown ? "Shut down" : "Restart", role: .destructive) {
-                        guard network.hostFingerprint == request.fingerprint,
-                              network.remoteKeyboardGeneration == request.generation, canControl else { return }
-                        if let focus {
-                            guard let ticket = request.ticket, focus.manager(ticket.ordinal) === network else { return }
-                            focus.performInput(ticket) { $0.sendRemoteCommand(request.command, confirmed: true) }
-                        } else { network.sendRemoteCommand(request.command, confirmed: true) }
-                    }
-                    Button("Cancel", role: .cancel) {}
-                } message: { request in
-                    if request.command == .shutdown { Text(RemoteHostCommand.shutdownWarning) }
-                    else { Text("Unsaved work on the PC may ask to be saved. The iPad reconnects when the PC is back.") }
-                }
+            }
+            .confirmationDialog(pending?.command == .shutdown ? "Shut down the PC?" : "Restart the PC?",
+                                isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
+                                titleVisibility: .visible, presenting: pending) { request in
+                Button(request.command == .shutdown ? "Shut down" : "Restart", role: .destructive) { confirm(request) }
+                Button("Cancel", role: .cancel) {}
+            } message: { request in
+                if request.command == .shutdown { Text(RemoteHostCommand.shutdownWarning) }
+                else { Text("Unsaved work on the PC may ask to be saved. The iPad reconnects when the PC is back.") }
             }
         }
     }
@@ -1414,39 +1677,56 @@ struct SessionConnectionPresentation {
 
         var body: some View {
             let armed = owner.disconnectTick >= 0 && owner.disconnectArming.isArmed(at: Date())
-            let question = "Disconnect from \(s.hostLabel)?"
+            let copy = SessionStopCopy(displayOnly: owner.displayOnlyTarget, pc: s.hostLabel)
+            let question = copy.question
+            let disconnectButton = Button(role: .destructive) {
+                requestDisconnect(question: question)
+            } label: {
+                Text(armed ? copy.action + " now" : copy.action)
+                    .font(.subheadline.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(Color(ink: armed ? SessionInk.onDanger : SessionInk.danger))
+                    .padding(.horizontal, 14)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .background(armed ? Color(ink: SessionInk.dangerFill) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .confirmationDialog(question, isPresented: Binding(
+                get: { owner.stopCheck != nil }, set: { if !$0 { owner.stopCheck = nil } }),
+                titleVisibility: .visible, presenting: owner.stopCheck) { _ in
+                    Button(copy.action, role: .destructive) { disconnect() }
+                    Button("Cancel", role: .cancel) {}
+                } message: { check in Text(check.message ?? "") }
+            .accessibilityHint(armed ? "Ends the session with \(s.hostLabel)" : "Asks to confirm before ending the session")
+
             VStack(alignment: .trailing, spacing: 8) {
                 owner.separator()
                 if armed {
                     Text(question).font(.footnote)
                         .foregroundStyle(Color(ink: SessionInk.danger))
                         .fixedSize(horizontal: false, vertical: true)
-                }
-                Button(role: .destructive) {
-                    requestDisconnect()
-                } label: {
-                    Text(armed ? "Disconnect now" : (owner.networkManager.targetSession == nil ? "Disconnect" : "Stop display"))
-                        .font(.subheadline.weight(.semibold))
+                    disconnectButton
+                } else {
+                    let hint = Text("Tap twice to confirm").font(.footnote)
+                        .foregroundStyle(Color(ink: SessionInk.secondary))
                         .fixedSize(horizontal: false, vertical: true)
-                        .foregroundStyle(Color(ink: armed ? SessionInk.onDanger : SessionInk.danger))
-                        .padding(.horizontal, 14)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .background(armed ? Color(ink: SessionInk.dangerFill) : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .contentShape(Rectangle())
+                    if owner.typeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 6) { hint; disconnectButton }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 8) { hint; Spacer(minLength: 8); disconnectButton.fixedSize() }
+                            VStack(alignment: .leading, spacing: 6) { hint; disconnectButton }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
                 }
-                .buttonStyle(.plain)
-                .confirmationDialog(question, isPresented: Binding(
-                    get: { owner.stopCheck != nil }, set: { if !$0 { owner.stopCheck = nil } }),
-                    titleVisibility: .visible, presenting: owner.stopCheck) { _ in
-                        Button("Disconnect", role: .destructive) { disconnect() }
-                        Button("Cancel", role: .cancel) {}
-                    } message: { check in Text(check.message ?? "") }
-                .accessibilityHint(armed ? "Ends the session with \(s.hostLabel)" : "Asks to confirm before ending the session")
             }
         }
 
-        private func requestDisconnect() {
+        private func requestDisconnect(question: String) {
             owner.lastInteraction = Date()
             let check = owner.networkManager.transferStopCheck()
             if check.message != nil {
@@ -1457,7 +1737,7 @@ struct SessionConnectionPresentation {
             } else {
                 owner.disconnectTick += 1
                 UIAccessibility.post(notification: .announcement,
-                    argument: "Disconnect from \(s.hostLabel)? Activate again within 4 seconds.")
+                    argument: "\(question) Activate again within 4 seconds.")
                 DispatchQueue.main.asyncAfter(deadline: .now() + DisconnectArming.window + 0.1) {
                     owner.disconnectTick += 1
                 }
@@ -1472,23 +1752,31 @@ struct SessionConnectionPresentation {
     }
 
     @MainActor private struct PanelActionButton: View {
+        @Environment(\.colorSchemeContrast) private var contrast
         let title: String
         let icon: String
         let compact: Bool
         let hint: String?
         let action: () -> Void
         var body: some View {
+            let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
             Button(action: action) {
-                VStack(spacing: 8) {
+                VStack(spacing: compact ? 6 : 5) {
                     Image(systemName: icon).accessibilityHidden(true)
-                        .font(compact ? .subheadline : .title3).foregroundStyle(Color(ink: SessionInk.accent))
-                    Text(title).font(.footnote.weight(.medium)).fixedSize(horizontal: false, vertical: true)
+                        .font(compact ? .subheadline : .body).foregroundStyle(Color(ink: SessionInk.accent))
+                    Text(title).font(.footnote.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
                         .multilineTextAlignment(.center)
                 }
-                .frame(minWidth: 44, maxWidth: .infinity, minHeight: compact ? 44 : 60)
-                .background(compact ? Color.clear : Color(ink: SessionInk.raised),
-                            in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .contentShape(Rectangle())
+                .padding(.horizontal, 6)
+                .padding(.vertical, 6)
+                .frame(minWidth: 44, maxWidth: .infinity, minHeight: compact ? 44 : 58)
+                .background(compact ? Color.clear : Color(ink: SessionInk.raised), in: shape)
+                .overlay {
+                    if !compact && contrast == .increased {
+                        shape.stroke(Color(ink: SessionInk.hairline), lineWidth: 1)
+                    }
+                }
+                .contentShape(shape)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(title)
@@ -1524,16 +1812,23 @@ struct SessionConnectionPresentation {
         }
 
         private var status: some View {
-            Text(owner.headerPresentation.status).font(.footnote)
+            let color = owner.session.reconnecting ? SessionInk.warning
+                : owner.session.control == .on ? SessionInk.positive : SessionInk.secondary
+            return Text(owner.headerPresentation.status).font(.footnote.weight(owner.session.control == .on ? .semibold : .regular))
                 .fixedSize(horizontal: false, vertical: true)
-                .foregroundStyle(Color(ink: owner.session.reconnecting ? SessionInk.warning : SessionInk.secondary))
+                .foregroundStyle(Color(ink: color))
         }
+    }
+
+    private var displayOnlyTarget: Bool {
+        guard let session = networkManager.targetSession else { return false }
+        return SessionStopCopy.isDisplayOnly(access: session.access, inputRevoked: session.inputRevoked)
     }
 
     private var targetControlStatus: String {
         guard let session = networkManager.targetSession else { return self.session.title }
         if session.stopping { return "Stopping display" }
-        if session.access == .view || session.inputRevoked { return "View only" }
+        if displayOnlyTarget { return "View only" }
         return session.active && networkManager.remoteInputReady ? "Control ready" : "Waiting for control"
     }
 
@@ -1554,6 +1849,7 @@ struct SessionConnectionPresentation {
     }
 
     @MainActor private struct SessionPill: View {
+        @Environment(\.colorSchemeContrast) private var contrast
         let owner: SessionPanelOverlay
         let maxX: CGFloat
         var body: some View {
@@ -1588,7 +1884,8 @@ struct SessionConnectionPresentation {
                 .padding(.horizontal, 14).padding(.vertical, 10)
                 .frame(minWidth: 44, minHeight: 44)
                 .background(Color(ink: SessionInk.surface).opacity(0.94), in: Capsule())
-                .overlay(Capsule().stroke(Color(ink: SessionInk.hairline), lineWidth: 0.5))
+                .overlay(Capsule().stroke(Color(ink: SessionInk.hairline),
+                                          lineWidth: DesignTokens.borderWidth(increasedContrast: contrast == .increased)))
                 .shadow(color: Color(ink: SessionInk.canvas).opacity(0.35), radius: 10, y: 4)
                 .contentShape(Capsule())
             }
@@ -1596,7 +1893,8 @@ struct SessionConnectionPresentation {
             .gesture(owner.moveAlongTop(maxX: maxX))
             .accessibilityLabel(owner.pillLabel(s))
             .accessibilityValue(owner.isOpen ? "Expanded" : (missedCopy ?? "Collapsed"))
-            .accessibilityHint("Opens screens, keyboard, files, settings and disconnect")
+            .accessibilityHint(SessionPillPresentation.hint(isOpen: owner.isOpen))
+            .accessibilityActions { owner.pillMoves(maxX: maxX) }
         }
 
         private func pillStatus(_ status: String) -> some View {
@@ -1606,6 +1904,7 @@ struct SessionConnectionPresentation {
     }
 
     @MainActor private struct SessionHandle: View {
+        @Environment(\.colorSchemeContrast) private var contrast
         let owner: SessionPanelOverlay
         let maxX: CGFloat
         var body: some View {
@@ -1617,7 +1916,8 @@ struct SessionConnectionPresentation {
                     .frame(width: 56, height: 5)
                     .frame(width: 66, height: 13)
                     .background(Color(ink: SessionInk.canvas).opacity(0.72), in: Capsule())
-                    .overlay(Capsule().stroke(Color(ink: SessionInk.hairline), lineWidth: 0.5))
+                    .overlay(Capsule().stroke(Color(ink: SessionInk.hairline),
+                                              lineWidth: DesignTokens.borderWidth(increasedContrast: contrast == .increased)))
                     .frame(width: 96, height: 44)
                     .contentShape(Rectangle())
             }
@@ -1626,7 +1926,8 @@ struct SessionConnectionPresentation {
             .gesture(owner.moveAlongTop(maxX: maxX))
             .accessibilityLabel(owner.pillLabel(s))
             .accessibilityValue("Collapsed")
-            .accessibilityHint("Opens screens, keyboard, files, settings and disconnect")
+            .accessibilityHint(SessionPillPresentation.hint(isOpen: owner.isOpen))
+            .accessibilityActions { owner.pillMoves(maxX: maxX) }
         }
     }
 
@@ -1844,11 +2145,9 @@ private struct SessionPillHeightKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
-/// Intentional capture silence: same bare-text language as telemetry, no blocking panel.
 struct CaptureAvailabilityNotice: View {
     let message: String?
     @State private var announcement = CaptureAvailabilityAnnouncement()
-    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         Group {
@@ -1858,10 +2157,8 @@ struct CaptureAvailabilityNotice: View {
                     .foregroundStyle(Color(ink: SessionInk.text))
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
-                    .shadow(color: Color(ink: SessionInk.canvas), radius: 0.5, x: 0, y: 1)
-                    .background {
-                        if contrast == .increased { Color(ink: SessionInk.canvas) }
-                    }
+                    .padding(DesignTokens.Spacing.xs)
+                    .background(Color(ink: SessionInk.canvas), in: RoundedRectangle(cornerRadius: DesignTokens.Radius.sm))
                     .accessibilityIdentifier("session.captureAvailability")
             }
         }
@@ -1999,13 +2296,15 @@ struct PhoneRailLayout {
     let picture: CGRect
     let rail: CGRect
 
-    init(size: CGSize, landscape: Bool, video: CGSize, keyboardInset: CGFloat, collapsed: Bool) {
+    init(size: CGSize, landscape: Bool, video: CGSize, keyboardInset: CGFloat, collapsed: Bool,
+         keyboardAvailable: CGFloat = .infinity) {
         let width = max(0, size.width)
         let height = max(0, size.height - keyboardInset)
         let thickness: CGFloat = landscape && collapsed ? 44 : 52
         if landscape {
             let reserved = min(width, thickness)
-            rail = CGRect(x: width - reserved, y: 0, width: reserved, height: height)
+            let length = min(height, keyboardAvailable)
+            rail = CGRect(x: width - reserved, y: height - length, width: reserved, height: length)
             area = CGRect(x: 0, y: 0, width: rail.minX, height: height)
         } else {
             let reserved = min(height, thickness)
@@ -2020,6 +2319,10 @@ struct PhoneRailLayout {
         // Preserve the original desktop center whenever its right margin holds the controls.
         picture = CGRect(x: min((width - rect.width) / 2, area.maxX - rect.width),
                          y: rect.minY, width: rect.width, height: rect.height)
+    }
+
+    static func handleHeight(available: CGFloat) -> CGFloat {
+        min(52, max(0, available))
     }
 
     static func screenReason(_ tiles: [ScreenPickerTile]) -> String? {
@@ -2186,7 +2489,6 @@ enum PhonePanelSection: String, CaseIterable {
     @State private var zoomLocked = false
     @State private var showQuality = false
     @State private var stopCheck: NetworkManager.TransferStopCheck?
-    @State private var confirmDisconnect = false
     let destination: String
 
     init(network: NetworkManager, host: String, destination: String, foreground: Bool) {
@@ -2202,6 +2504,7 @@ enum PhonePanelSection: String, CaseIterable {
     @State private var panel = false
     @State private var panelPresented = false
     @State private var showingFiles = false
+    @State private var showingMonitors = false
     @State private var frameGeneration: UInt64?
     @State private var afterPanel: PanelAction?
     @State private var guide = false
@@ -2214,6 +2517,8 @@ enum PhonePanelSection: String, CaseIterable {
     @State private var command: PCAction?
     @StateObject private var reconnect = TransferReconnectPresenter()
     @State private var shutdownGeneration: UInt64?
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.colorSchemeContrast) private var contrast
 
     private enum PCAction: String { case lock = "Lock PC", restart = "Restart PC", shutdown = "Shut down PC", disconnect = "Disconnect" }
 
@@ -2263,14 +2568,17 @@ enum PhonePanelSection: String, CaseIterable {
         GeometryReader { proxy in
             let landscape = proxy.size.width > proxy.size.height
             let layout = PhoneRailLayout(size: proxy.size, landscape: landscape, video: sourceSize,
-                                         keyboardInset: keyboardSpace.bottom, collapsed: collapsed)
+                                         keyboardInset: keyboardSpace.bottom, collapsed: collapsed,
+                                         keyboardAvailable: keyboardSpace.available)
             ZStack(alignment: .topLeading) {
                 videoSurface
                     .accessibilityHidden(network.remoteSecureDesktopCovered)
                     .overlay(alignment: .top) {
                         if paused && !network.remoteSecureDesktopCovered {
                             Label("Control paused by the PC", systemImage: "eye")
-                                .font(.subheadline).padding(6).background(.regularMaterial)
+                                .font(.subheadline).foregroundStyle(Color(ink: SessionInk.text))
+                                .padding(6)
+                                .background(Color(ink: SessionInk.canvas), in: RoundedRectangle(cornerRadius: DesignTokens.Radius.sm))
                                 .accessibilityValue("View only").allowsHitTesting(false)
                         }
                     }
@@ -2285,9 +2593,14 @@ enum PhonePanelSection: String, CaseIterable {
                     .frame(width: layout.rail.width, height: layout.rail.height)
                     .background {
                         if !landscape || !collapsed {
-                            RoundedRectangle(cornerRadius: 12).fill(.thinMaterial)
+                            let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
+                            shape.fill(Color(ink: SessionInk.surface).opacity(0.92))
+                                .overlay(shape.stroke(Color(ink: SessionInk.hairline),
+                                                      lineWidth: DesignTokens.borderWidth(increasedContrast: contrast == .increased)))
                         }
                     }
+                    .environment(\.colorScheme, .dark)
+                    .tint(Color(ink: SessionInk.accent))
                     .position(x: layout.rail.midX, y: layout.rail.midY)
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
@@ -2330,60 +2643,40 @@ enum PhonePanelSection: String, CaseIterable {
             .sheet(isPresented: $panel, onDismiss: {
                 reconnect.invalidate()
                 panelPresented = false
+                showingMonitors = false
                 performPanelAction()
             }) {
-                sessionPanel.presentationDetents([.medium, .large]).modifier(PhonePrivacyCover())
+                sessionPanel.preferredColorScheme(.dark).tint(Color(ink: SessionInk.accent))
+                    .presentationDetents([.medium, .large]).modifier(PhonePrivacyCover())
                     .onAppear { panelPresented = true }
                     .transferReconnectAlert(reconnect, network: network, enabled: panel && foreground)
                     .modifier(CommandFailureAlert(network: network, enabled: panel && reconnect.prompt == nil))
             }
             .sheet(isPresented: $guide) {
-                PhoneGestureGuide(zoomLocked: zoomLocked) {
-                    guide = false
-                } neverAgain: {
-                    hideGuide = true
-                    guide = false
-                }.presentationDetents([.large]).modifier(PhonePrivacyCover())
+                PhoneGestureGuide(zoomLocked: zoomLocked) { guide = false } neverAgain: {
+                    hideGuide = true; guide = false
+                }.preferredColorScheme(.dark).presentationDetents([.large]).modifier(PhonePrivacyCover())
             }
             .onChange(of: inputReady, initial: true) { _, ready in
                 if !ready { keyboard.dismiss() }
-                if ready && !offeredGuide && !hideGuide {
-                    offeredGuide = true
-                    guide = true
-                }
+                if ready && !offeredGuide && !hideGuide { offeredGuide = true; guide = true }
             }
             .onChange(of: configuration, initial: true) { old, new in
-                if new.requiresRetirement(comparedTo: old) {
-                    keyboard.dismiss()
-                    input.releaseAll()
-                }
-                remote.bind(network)
-                remote.configure(new)
+                if new.requiresRetirement(comparedTo: old) { keyboard.dismiss(); input.releaseAll() }
+                remote.bind(network); remote.configure(new)
             }
             .preference(key: IdlePicturePreference.self, value: frameGeneration == configuration.generation)
-            .onChange(of: foreground) { _, active in
-                if !active {
-                    frameGeneration = nil
-                    afterPanel = nil
-                    guide = false
-                    showQuality = false
-                    confirmDisconnect = false
-                    actionRevision = nil
-                    showingFiles = false
-                    panel = false
-                    keyboard.dismiss()
-                    command = nil
-                    input.releaseAll()
-                    remote.suspend(reason: 0)
-                }
-            }
-            .onDisappear {
-                keyboard.dismiss()
-                input.releaseAll()
-                remote.suspend(reason: 2)
-            }
+            .onChange(of: foreground) { _, active in if !active { resetForBackground() } }
+            .onDisappear { keyboard.dismiss(); input.releaseAll(); remote.suspend(reason: 2) }
     }
 
+    private func resetForBackground() {
+        frameGeneration = nil; afterPanel = nil; guide = false; showQuality = false; showingMonitors = false
+        actionRevision = nil; showingFiles = false; panel = false; keyboard.dismiss(); command = nil
+        input.releaseAll(); remote.suspend(reason: 0)
+    }
+
+    private var pcName: String { host.isEmpty ? "Connected PC" : host }
     private var pcIdentity: String { network.hostFingerprint ?? destination }
 
     private var screenPicker: ScreenPickerSnapshot {
@@ -2392,38 +2685,63 @@ enum PhonePanelSection: String, CaseIterable {
         return .make(remote: state, inputReady: network.remoteInputReady, controlEnabled: enabled)
     }
 
-    private func icon(_ symbol: String, _ title: String) -> some View {
-        Image(systemName: symbol)
-            .font(.body.weight(.medium))
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Rectangle())
-            .accessibilityLabel(title)
+    private func railItem(_ symbol: String, caption: String, label: String, landscape: Bool, active: Bool = false) -> some View {
+        let stretchX = !landscape && !typeSize.isAccessibilitySize
+        let stretchY = landscape && !typeSize.isAccessibilitySize
+        return VStack(spacing: 2) {
+            Image(systemName: symbol)
+                .font(landscape ? .body.weight(.medium) : .subheadline.weight(.medium))
+                .accessibilityHidden(true)
+            if !landscape && !typeSize.isAccessibilitySize {
+                Text(caption).font(.caption2.weight(.semibold)).lineLimit(1)
+            }
+        }
+        .foregroundStyle(Color(ink: active ? SessionInk.accent : SessionInk.text))
+        .frame(minWidth: 44, maxWidth: stretchX ? .infinity : nil,
+               minHeight: 44, maxHeight: stretchY ? .infinity : nil)
+        .background(active ? Color(ink: SessionInk.accent).opacity(0.18) : .clear,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
     }
 
-    private var disconnectButton: some View {
-        Button(role: .destructive) {
-            stopCheck = network.transferStopCheck()
-            confirmDisconnect = true
+    @ViewBuilder private func railItems(landscape: Bool) -> some View {
+        PhoneRailHealthControl(network: network, landscape: landscape,
+                               accessibility: typeSize.isAccessibilitySize,
+                               showQuality: $showQuality, stream: stream, pcName: pcName) { setCollapsed(true) }
+        Button {
+            if keyboard.requested { keyboard.dismiss() }
+            else if actions.keyboard { keyboard.toggle() }
         } label: {
-            icon("power", "Disconnect").foregroundStyle(.red)
+            railItem("keyboard", caption: "Keys", label: "Keyboard", landscape: landscape, active: keyboard.requested)
         }
-        .confirmationDialog("Disconnect from this PC?", isPresented: $confirmDisconnect,
-                            titleVisibility: .visible) {
-            Button("Disconnect", role: .destructive) { if foreground { network.stop() } }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            if let message = stopCheck?.message { Text(message) }
+        .disabled(!actions.keyboard && !keyboard.requested)
+        .accessibilityValue(keyboard.requested ? "On" : "Off")
+        .accessibilityAddTraits(keyboard.requested ? .isSelected : [])
+        Button {
+            viewport.isZoomMode = false
+            perform(.rightClick)
+        } label: {
+            railItem("computermouse", caption: "R-Click", label: "Right click", landscape: landscape)
+        }
+        .disabled(!actions.pointer)
+        screenMenu(landscape: landscape)
+        Button(action: openPanel) {
+            railItem("ellipsis", caption: "Controls", label: "Controls", landscape: landscape, active: panel)
         }
     }
 
     @ViewBuilder private func controls(landscape: Bool, length: CGFloat) -> some View {
         if landscape && collapsed {
+            let handleHeight = PhoneRailLayout.handleHeight(available: length)
             Button { setCollapsed(false) } label: {
                 Image(systemName: "chevron.left")
                     .font(.caption.weight(.semibold))
-                    .frame(width: 18, height: 52)
-                    .background(.thinMaterial, in: Capsule())
-                    .frame(width: 44, height: 52)
+                    .foregroundStyle(Color(ink: SessionInk.text))
+                    .frame(width: 18, height: handleHeight)
+                    .background(Color(ink: SessionInk.surface).opacity(0.92), in: Capsule())
+                    .frame(width: 44, height: handleHeight)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -2431,46 +2749,8 @@ enum PhonePanelSection: String, CaseIterable {
         } else {
             let stack = landscape ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
             ScrollView(landscape ? .vertical : .horizontal) {
-                stack {
-                    PhoneRailHealthControl(network: network, landscape: landscape) { setCollapsed(true) }
-                    Button {
-                        if keyboard.requested {
-                            keyboard.dismiss()
-                        } else if actions.keyboard { keyboard.toggle() }
-                    } label: {
-                        icon("keyboard", "Keyboard")
-                            .background(keyboard.requested ? Color.accentColor.opacity(0.25) : .clear,
-                                        in: RoundedRectangle(cornerRadius: 8))
-                    }
-                    .disabled(!actions.keyboard && !keyboard.requested)
-                    .accessibilityValue(keyboard.requested ? "On" : "Off")
-                    .accessibilityAddTraits(keyboard.requested ? .isSelected : [])
-                    screenMenu
-                    Button { showQuality = true } label: { icon("slider.horizontal.3", "Quality") }
-                        .popover(isPresented: $showQuality) {
-                            PhoneRailQuality(network: network, stream: stream)
-                                .presentationCompactAdaptation(.popover)
-                        }
-                    Button {
-                        viewport.isZoomMode = false
-                        perform(.rightClick)
-                    } label: { icon("computermouse", "Right click") }
-                    .disabled(!actions.pointer)
-                    Button {
-                        zoomLocked.toggle()
-                        PhonePCPreferences.setZoomLocked(zoomLocked, for: pcIdentity)
-                    } label: {
-                        icon(zoomLocked ? "lock.fill" : "lock.open", "Zoom lock")
-                            .background(zoomLocked ? Color.accentColor.opacity(0.25) : .clear,
-                                        in: RoundedRectangle(cornerRadius: 8))
-                    }
-                    .accessibilityValue(zoomLocked ? "On" : "Off")
-                    .accessibilityAddTraits(zoomLocked ? .isSelected : [])
-                    Spacer(minLength: 0)
-                    Button(action: openPanel) { icon("gearshape", "Settings") }
-                    disconnectButton
-                }
-                .frame(minWidth: landscape ? nil : length, minHeight: landscape ? length : nil)
+                stack { railItems(landscape: landscape) }
+                    .frame(minWidth: landscape ? nil : length, minHeight: landscape ? length : nil)
             }
             .scrollBounceBehavior(.basedOnSize)
             .buttonStyle(.plain)
@@ -2485,43 +2765,67 @@ enum PhonePanelSection: String, CaseIterable {
     @MainActor private struct PhoneRailHealthControl: View {
         @ObservedObject var network: NetworkManager
         let landscape: Bool
+        let accessibility: Bool
+        @Binding var showQuality: Bool
+        let stream: StreamManager
+        let pcName: String
         let onCollapse: () -> Void
 
         var body: some View {
             let status = ConnectionHealthCopy.phoneStatus(for: network.connectionHealth.verdict)
-            let color: Color = status.tone == .waiting ? .secondary : status.tone == .good ? .green : .orange
-            let badge = VStack(spacing: 2) {
-                Image(systemName: status.symbol)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(color)
-                    .accessibilityHidden(true)
-                Text(status.word).font(.caption2)
-            }
-            .frame(minWidth: 44, minHeight: 36)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Connection quality")
-            .accessibilityValue(status.word)
-            Group {
-                if landscape {
-                    Button(action: onCollapse) {
-                        VStack(spacing: 0) {
-                            badge
-                            Image(systemName: "chevron.right").font(.caption2)
-                        }.frame(minWidth: 44, minHeight: 44)
+            let color = Color(ink: status.tone == .waiting ? SessionInk.secondary
+                              : status.tone == .good ? SessionInk.positive : SessionInk.warning)
+            let stretchX = !landscape && !accessibility
+            let stretchY = landscape && !accessibility
+            if landscape {
+                Button(action: onCollapse) {
+                    VStack(spacing: 2) {
+                        Image(systemName: status.symbol)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(color)
+                            .accessibilityHidden(true)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundStyle(Color(ink: SessionInk.secondary))
+                            .accessibilityHidden(true)
                     }
-                    .accessibilityLabel("Collapse session controls")
-                    .accessibilityValue(status.word)
-                } else {
-                    badge
+                    .frame(minWidth: 44, minHeight: 44, maxHeight: stretchY ? .infinity : nil)
+                    .contentShape(Rectangle())
                 }
+                .accessibilityLabel("Collapse session controls")
+                .accessibilityValue(status.word)
+            } else {
+                Button { showQuality = true } label: {
+                    VStack(spacing: 2) {
+                        Image(systemName: status.symbol)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(color)
+                            .accessibilityHidden(true)
+                        if !accessibility {
+                            Text(status.word).font(.caption2.weight(.semibold)).lineLimit(1)
+                                .foregroundStyle(Color(ink: SessionInk.text))
+                        }
+                    }
+                    .frame(minWidth: 44, maxWidth: stretchX ? .infinity : nil, minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .popover(isPresented: $showQuality) {
+                    PhoneRailQuality(network: network, stream: stream, pcName: pcName)
+                        .preferredColorScheme(.dark)
+                        .presentationCompactAdaptation(.popover)
+                }
+                .accessibilityLabel("Connection quality")
+                .accessibilityValue(status.word)
+                .accessibilityHint("Opens stream quality controls")
             }
         }
     }
 
-    private var screenMenu: some View {
+    private func screenMenu(landscape: Bool) -> some View {
         let catalogue = network.remoteMonitorState.catalogue
         let picker = screenPicker
         let reason = PhoneRailLayout.screenReason(picker.tiles)
+        let caption = picker.tiles.count == 1 ? "1 screen" : "Screen"
         return Menu {
             ForEach(picker.tiles) { tile in
                 Button {
@@ -2532,12 +2836,7 @@ enum PhonePanelSection: String, CaseIterable {
                 }.disabled(!tile.canSelect)
             }
         } label: {
-            VStack(spacing: 0) {
-                Image(systemName: "display.2").font(.body)
-                if picker.tiles.count == 1 { Text("1 screen").font(.caption2) }
-            }
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Rectangle())
+            railItem("display.2", caption: caption, label: "Switch screen", landscape: landscape)
         }
         .disabled(reason != nil)
         .accessibilityLabel("Switch screen")
@@ -2611,49 +2910,9 @@ enum PhonePanelSection: String, CaseIterable {
         }
     }
 
-    @ViewBuilder private func panelSection(_ section: PhonePanelSection) -> some View {
-        switch section {
-        case .input:
-            Section(section.rawValue) {
-                Button { request(.keyboard) } label: { Label("Keyboard", systemImage: "keyboard") }
-                    .disabled(!actions.keyboard)
-                Button { request(.rightClick) } label: { Label("Right click", systemImage: "computermouse") }
-                    .disabled(!actions.pointer)
-                Button("Middle click") { request(.middleClick) }
-                    .disabled(!actions.pointer || network.remoteInputFeatures & 2 == 0)
-                Button(viewport.isZoomMode || viewport.scale > 1 ? "Fit desktop" : "Zoom desktop") {
-                    if viewport.isZoomMode || viewport.scale > 1 { viewport.fit() }
-                    else { input.releaseAll(); viewport.beginZoom(locked: zoomLocked) }
-                    panel = false
-                }
-                if viewport.isZoomMode {
-                    Button("Use trackpad at this zoom") { viewport.isZoomMode = false; panel = false }
-                }
-                NavigationLink("Help with trackpad gestures") { PhoneGestureInstructions(zoomLocked: zoomLocked) }
-            }
-        case .monitors:
-            NavigationLink("PC monitors") { List { monitorSection }.navigationTitle("PC monitors") }
-        case .clipboard:
-            Section(section.rawValue) {
-                NavigationLink {
-                    List {
-                        SessionPanelOverlay.RemoteClipboardSection(manager: network, pasteboard: network.remoteClipboardPasteboard)
-                    }.navigationTitle("Clipboard")
-                } label: {
-                    PhoneClipboardStatus(pasteboard: network.remoteClipboardPasteboard, enabled: network.remoteClipboardEnabled)
-                }.disabled(!network.remoteClipboardPasteboard.supported)
-            }
-        case .audio:
-            if let status = network.remoteAudioStatus {
-                Section(section.rawValue) {
-                    RemoteAudioToggle(network: network)
-                    if !status.isEmpty {
-                        Text(status).font(.footnote).foregroundStyle(.secondary)
-                    }
-                }
-            }
-        case .actions:
-            Section(section.rawValue) {
+    private var phonePCActionsView: some View {
+        List {
+            Section {
                 RemoteReconnectHint(network: network, feature: RemoteFeatureNegotiation.enhancedInput)
                 SecureControlToggle(network: network, captionColor: .secondary) { panel = false }
                 if actions.secureAttention {
@@ -2668,88 +2927,246 @@ enum PhonePanelSection: String, CaseIterable {
                         command = .shutdown
                     }.disabled(paused)
                 }
-                if network.isRemoteControlSession && network.remoteInputFeatures & RemoteFeatureNegotiation.remoteFileFeature != 0 {
-                    Button("Files") { showingFiles = true }
-                    TransferSpeedLabel(state: network.transferSnapshot)
-                }
-                NavigationLink("Settings") { SettingsView(networkManager: network) }
-                Button("Disconnect", role: .destructive) {
-                    stopCheck = network.transferStopCheck()
-                    command = .disconnect
+            }
+        }
+        .navigationTitle("PC actions")
+    }
+
+    private var phoneTrackpadView: some View {
+        List {
+            Section {
+                Button("Middle click") { request(.middleClick) }
+                    .disabled(!actions.pointer || network.remoteInputFeatures & 2 == 0)
+                Toggle("Zoom lock", isOn: Binding(get: { zoomLocked }, set: {
+                    zoomLocked = $0
+                    PhonePCPreferences.setZoomLocked($0, for: pcIdentity)
+                }))
+                NavigationLink("Help with trackpad gestures") { PhoneGestureInstructions(zoomLocked: zoomLocked) }
+            }
+        }
+        .navigationTitle("Trackpad & middle click")
+    }
+
+    @ViewBuilder private var phoneSheetRows: some View {
+        Section {
+            NavigationLink {
+                List {
+                    SessionPanelOverlay.RemoteClipboardSection(manager: network, pasteboard: network.remoteClipboardPasteboard)
+                }.navigationTitle("Clipboard")
+            } label: {
+                PhoneClipboardStatus(pasteboard: network.remoteClipboardPasteboard, enabled: network.remoteClipboardEnabled)
+            }
+            .disabled(!network.remoteClipboardPasteboard.supported)
+            if let status = network.remoteAudioStatus {
+                RemoteAudioToggle(network: network)
+                if !status.isEmpty { Text(status).font(.footnote).foregroundStyle(.secondary) }
+            }
+            if network.isRemoteControlSession && network.remoteInputFeatures & RemoteFeatureNegotiation.remoteFileFeature != 0 {
+                Button { showingFiles = true } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("Files", systemImage: "arrow.left.arrow.right")
+                        TransferSpeedLabel(state: network.transferSnapshot)
+                    }
                 }
             }
+            NavigationLink { phonePCActionsView } label: {
+                LabeledContent("PC actions", value: actions.secureAttention ? "Lock, Restart, CAD" : "Lock, Restart")
+            }
+            NavigationLink("Trackpad & middle click") { phoneTrackpadView }
+            NavigationLink("Settings") { SettingsView(networkManager: network, inSession: true) }
+        }
+        Section {
+            Button(role: .destructive) {
+                stopCheck = network.transferStopCheck()
+                command = .disconnect
+            } label: {
+                Text("Disconnect").font(DesignTokens.Typography.control).frame(maxWidth: .infinity, minHeight: 44)
+            }
+            .listRowBackground(Color(ink: SessionInk.danger).opacity(0.14))
+        }
+    }
+
+    private func execute(_ action: PCAction) {
+        guard foreground, !paused || action == .disconnect else { return }
+        switch action {
+        case .lock: network.sendRemoteCommand(.lock)
+        case .shutdown:
+            guard network.remoteKeyboardGeneration == shutdownGeneration else { return }
+            network.sendRemoteCommand(.shutdown, confirmed: true)
+        case .restart: network.sendRemoteCommand(.restart, confirmed: true)
+        case .disconnect: network.stop()
         }
     }
 
     private var sessionPanel: some View {
         NavigationStack {
             List {
-                Section {
-                    Label(host.isEmpty ? "Connected PC" : host, systemImage: "desktopcomputer")
-                    if paused && !network.remoteSecureDesktopCovered {
-                        Text("Control paused by the PC").accessibilityValue("View only")
+                if paused && !network.remoteSecureDesktopCovered {
+                    Section {
+                        Label("Control paused by the PC", systemImage: "eye")
+                            .foregroundStyle(Color(ink: SessionInk.warning))
+                            .accessibilityValue("View only")
                     }
                 }
-                Section("Connection") {
-                    ConnectionHealthRows(network: network, isVisible: panel && foreground && !showingFiles && command == nil)
+                Section {
+                    PhoneConnectionRow(network: network, stream: stream, pcName: pcName,
+                                       isVisible: panel && foreground && !showingFiles && command == nil)
                 }
-                ForEach(PhonePanelSection.allCases, id: \.self) { section in
-                    panelSection(section)
+                Section {
+                    PhoneSheetQuickGrid(
+                        canKeyboard: actions.keyboard, canPointer: actions.pointer,
+                        isZoomed: viewport.isZoomMode || viewport.scale > 1, isZoomMode: viewport.isZoomMode,
+                        onKeyboard: { request(.keyboard) }, onRightClick: { request(.rightClick) },
+                        onZoom: {
+                            if viewport.isZoomMode || viewport.scale > 1 { viewport.fit() }
+                            else { input.releaseAll(); viewport.beginZoom(locked: zoomLocked) }
+                            panel = false
+                        },
+                        onTrackpadHere: { viewport.isZoomMode = false; panel = false },
+                        onMonitors: { showingMonitors = true }
+                    )
                 }
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+                phoneSheetRows
             }
             .environment(\.defaultMinListRowHeight, 44)
-            .sheet(isPresented: $showingFiles) {
-                TransferCenterSheet(networkManager: network).modifier(PhonePrivacyCover())
+            .navigationDestination(isPresented: $showingMonitors) {
+                List { monitorSection }.navigationTitle("PC monitors")
             }
-            .navigationTitle("Session")
+            .sheet(isPresented: $showingFiles) {
+                TransferCenterSheet(networkManager: network, inSession: true).modifier(PhonePrivacyCover())
+            }
+            .navigationTitle(pcName)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Done") { panel = false } }
-            .confirmationDialog(command == .shutdown ? "Shut down the PC?" : (command?.rawValue ?? ""), isPresented: Binding(
-                get: { command != nil }, set: { if !$0 { command = nil } }), titleVisibility: .visible,
-                presenting: command) { action in
-                    Button(action == .shutdown ? "Shut down" : action.rawValue, role: .destructive) {
-                        guard foreground, !paused || action == .disconnect else { return }
-                        switch action {
-                        case .lock: network.sendRemoteCommand(.lock)
-                        case .shutdown:
-                            guard network.remoteKeyboardGeneration == shutdownGeneration else { return }
-                            network.sendRemoteCommand(.shutdown, confirmed: true)
-                        case .restart: network.sendRemoteCommand(.restart, confirmed: true)
-                        case .disconnect: network.stop()
-                        }
-                    }
-                    Button("Cancel", role: .cancel) {}
-                } message: { action in
-                    if action == .shutdown { Text(RemoteHostCommand.shutdownWarning) }
-                    if action == .disconnect, let message = stopCheck?.message { Text(message) }
+        }
+        .confirmationDialog(command == .shutdown ? "Shut down the PC?" : (command?.rawValue ?? ""), isPresented: Binding(
+            get: { command != nil }, set: { if !$0 { command = nil } }), titleVisibility: .visible,
+            presenting: command) { action in
+                Button(action == .shutdown ? "Shut down" : action.rawValue, role: .destructive) { execute(action) }
+                Button("Cancel", role: .cancel) {}
+            } message: { action in
+                if action == .shutdown { Text(RemoteHostCommand.shutdownWarning) }
+                if action == .disconnect, let message = stopCheck?.message { Text(message) }
+            }
+    }
+
+    @MainActor private struct PhoneSheetQuickGrid: View {
+        let canKeyboard: Bool
+        let canPointer: Bool
+        let isZoomed: Bool
+        let isZoomMode: Bool
+        let onKeyboard: () -> Void
+        let onRightClick: () -> Void
+        let onZoom: () -> Void
+        let onTrackpadHere: () -> Void
+        let onMonitors: () -> Void
+        @Environment(\.dynamicTypeSize) private var typeSize
+        @Environment(\.colorSchemeContrast) private var contrast
+
+        private var columns: [GridItem] {
+            typeSize.isAccessibilitySize
+                ? [GridItem(.flexible())]
+                : [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
+        }
+
+        private func tile(_ title: String, symbol: String, disabled: Bool = false, action: @escaping () -> Void) -> some View {
+            let shape = RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
+            return Button(action: action) {
+                HStack(spacing: 10) {
+                    Image(systemName: symbol)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(ink: SessionInk.accent))
+                        .accessibilityHidden(true)
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Color(ink: SessionInk.text))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .multilineTextAlignment(.leading)
+                    Spacer(minLength: 0)
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .background(Color(ink: SessionInk.surface), in: shape)
+                .overlay(shape.stroke(Color(ink: SessionInk.hairline),
+                                      lineWidth: DesignTokens.borderWidth(increasedContrast: contrast == .increased)))
+                .contentShape(shape)
+            }
+            .buttonStyle(.plain)
+            .disabled(disabled)
+            .opacity(disabled ? 0.45 : 1)
+        }
+
+        var body: some View {
+            VStack(spacing: 8) {
+                LazyVGrid(columns: columns, spacing: 8) {
+                    tile("Keyboard", symbol: "keyboard", disabled: !canKeyboard, action: onKeyboard)
+                    tile("Right click", symbol: "computermouse", disabled: !canPointer, action: onRightClick)
+                    tile(isZoomed ? "Fit desktop" : "Zoom desktop", symbol: "plus.magnifyingglass", action: onZoom)
+                    tile("PC monitors", symbol: "display", action: onMonitors)
+                }
+                if isZoomMode {
+                    tile("Use trackpad at this zoom", symbol: "hand.point.up.left", action: onTrackpadHere)
+                }
+            }
         }
     }
 
-    @MainActor private struct ConnectionHealthRows: View {
+    @MainActor private struct PhoneConnectionRow: View {
         @ObservedObject var network: NetworkManager
+        let stream: StreamManager
+        let pcName: String
         let isVisible: Bool
         @State private var appeared = false
         @Environment(\.scenePhase) private var scenePhase
+        @Environment(\.dynamicTypeSize) private var typeSize
 
         private func toneColor(for tone: HealthTone) -> Color {
             switch tone {
-            case .waiting: .secondary
-            case .good: .green
-            case .warning: .orange
+            case .waiting: Color(ink: SessionInk.secondary)
+            case .good: Color(ink: SessionInk.positive)
+            case .warning: Color(ink: SessionInk.warning)
             }
         }
 
         var body: some View {
             let health = ConnectionHealthCopy.present(network.connectionHealth, device: .iPhone)
-            let advice = health.adviceText
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+            let summaryLabel = SessionConnectionSummary(health: health).map { summary in
+                Text(summary.text).font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                    .accessibilityLabel(summary.accessibleText)
+            }
+            let leading = HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Image(systemName: health.symbol)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(toneColor(for: health.tone))
                     .accessibilityHidden(true)
                 Text(health.verdictText)
                     .font(.subheadline.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            NavigationLink {
+                PhoneConnectionDetail(network: network, stream: stream, pcName: pcName)
+            } label: {
+                if typeSize.isAccessibilitySize {
+                    VStack(alignment: .leading, spacing: 4) {
+                        leading
+                        if let summaryLabel { summaryLabel }
+                    }
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) {
+                            leading
+                            Spacer(minLength: 8)
+                            if let summaryLabel { summaryLabel.fixedSize() }
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            leading
+                            if let summaryLabel { summaryLabel }
+                        }
+                    }
+                }
             }
             .onAppear { appeared = true }
             .onDisappear { appeared = false }
@@ -2758,40 +3175,77 @@ enum PhonePanelSection: String, CaseIterable {
                 UIAccessibility.post(notification: .announcement,
                                     argument: ConnectionHealthCopy.status(for: newVerdict, device: .iPhone).verdictText)
             }
-            Text(advice ?? " ")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .opacity(advice == nil ? 0 : 1)
-                .accessibilityHidden(advice == nil)
-            if let action = health.action, let label = health.actionLabel {
-                switch action {
-                case .quality:
-                    NavigationLink(label) { PhoneQualityDetail(network: network) }
-                case .transport:
-                    NavigationLink(label) { PhoneTransportDetail() }
+        }
+    }
+
+    @MainActor private struct PhoneConnectionDetail: View {
+        @ObservedObject var network: NetworkManager
+        let stream: StreamManager
+        let pcName: String
+
+        private func toneColor(for tone: HealthTone) -> Color {
+            switch tone {
+            case .waiting: Color(ink: SessionInk.secondary)
+            case .good: Color(ink: SessionInk.positive)
+            case .warning: Color(ink: SessionInk.warning)
+            }
+        }
+
+        var body: some View {
+            let health = ConnectionHealthCopy.present(network.connectionHealth, device: .iPhone)
+            List {
+                Section {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: health.symbol)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(toneColor(for: health.tone))
+                            .accessibilityHidden(true)
+                        Text(health.verdictText).font(.subheadline.weight(.semibold))
+                    }
+                    if let advice = health.adviceText {
+                        Text(advice).font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if let action = health.action, let label = health.actionLabel {
+                        switch action {
+                        case .quality:
+                            NavigationLink(label) { PhoneQualityDetail(network: network, stream: stream, pcName: pcName) }
+                        case .transport:
+                            NavigationLink(label) { PhoneTransportDetail() }
+                        }
+                    }
+                    if health.action != .quality {
+                        NavigationLink("Quality") { PhoneQualityDetail(network: network, stream: stream, pcName: pcName) }
+                    }
+                }
+                if !health.figures.isEmpty {
+                    Section("Details") {
+                        ForEach(health.figures) { figure in
+                            LabeledContent(figure.label) {
+                                Text(figure.value).monospacedDigit()
+                            }
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel(figure.accessibleText)
+                        }
+                    }
                 }
             }
-            ForEach(HealthFigureSlot.allCases) { slot in
-                let figure = health.figure(for: slot)
-                LabeledContent(figure?.label ?? slot.label) {
-                    Text(figure?.value ?? " ").monospacedDigit()
-                }
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .opacity(figure == nil ? 0 : 1)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(figure?.accessibleText ?? "")
-                .accessibilityHidden(figure == nil)
-            }
+            .navigationTitle("Connection")
         }
     }
 
     @MainActor private struct PhoneQualityDetail: View {
         @ObservedObject var network: NetworkManager
+        let stream: StreamManager
+        let pcName: String
 
         var body: some View {
             Form {
-                Section("Quality") { PhoneRailQuality.Controls(network: network) }
+                Section("Quality") {
+                    PhoneRailQuality.Controls(network: network, pcName: pcName)
+                    PhoneRailQuality.Readout(network: network, stream: stream)
+                }
             }
             .navigationTitle("Quality")
         }
@@ -2816,9 +3270,11 @@ enum PhonePanelSection: String, CaseIterable {
     /// Shared by the rail popover and the connection panel.
     @MainActor struct Controls: View {
         @ObservedObject var network: NetworkManager
+        let pcName: String
 
         var body: some View {
             Group {
+                Text(pcName).font(.subheadline).fixedSize(horizontal: false, vertical: true)
                 Toggle("Automatic quality", isOn: Binding(get: { network.autoQualityEnabled },
                                                           set: { network.setAutoQualityEnabled($0) }))
                     .frame(minHeight: 44)
@@ -2831,20 +3287,32 @@ enum PhonePanelSection: String, CaseIterable {
         }
     }
 
-    @ObservedObject var network: NetworkManager
-    @ObservedObject var stream: StreamManager
+    @MainActor struct Readout: View {
+        @ObservedObject var network: NetworkManager
+        @ObservedObject var stream: StreamManager
 
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Quality").font(.headline)
-                Controls(network: network)
-                Divider()
+        var body: some View {
+            Group {
                 LabeledContent("Rendered", value: String(format: "%.0f FPS", stream.currentFPS))
                 if !network.fixedRemoteBitrate {
                     LabeledContent("Bitrate in use", value: network.remoteBitrateUnconfirmed ? "Not confirmed" :
                         String(format: "%.1f Mbps", network.effectiveBitrateMbps))
                 }
+            }
+        }
+    }
+
+    let network: NetworkManager
+    let stream: StreamManager
+    let pcName: String
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Quality").font(.headline)
+                Controls(network: network, pcName: pcName)
+                Divider()
+                Readout(network: network, stream: stream)
             }.padding()
         }
         .frame(width: 280)
