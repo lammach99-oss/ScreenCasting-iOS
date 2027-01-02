@@ -1463,6 +1463,9 @@ final class AdaptiveMediaProtocolTests: XCTestCase {
     }
 
     @MainActor func testHEVCReadRetryWaitsForStandardDesktopPresentation() async throws {
+        // The first renderer can take seconds on a cold simulator, longer than the first-picture deadline below.
+        let view = MTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
+        guard let renderer = Renderer(metalView: view) else { throw XCTSkip("Metal unavailable") }
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -1502,8 +1505,6 @@ final class AdaptiveMediaProtocolTests: XCTestCase {
         await drainCastingQuality(network)
         XCTAssertTrue(network.remoteSecureDesktopCovered)
         XCTAssertEqual(reads().count, 1)
-        let view = MTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
-        guard let renderer = Renderer(metalView: view) else { throw XCTSkip("Metal unavailable") }
         renderer.bindSecurePresentation(to: network, view: view, focus: nil)
         renderer.secureSurfaceEligible = { true }
         defer { withExtendedLifetime(renderer) {} }
