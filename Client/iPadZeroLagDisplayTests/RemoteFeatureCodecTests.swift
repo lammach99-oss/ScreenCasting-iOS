@@ -123,6 +123,61 @@ final class RemoteFeatureCodecTests: XCTestCase {
         XCTAssertEqual(settings.display.refreshRate, .hz120)
     }
 
+    func testPhoneDisplaySizesAndForeignPreferences() throws {
+        let panel = try XCTUnwrap(RemoteDisplayPanel(width: 1179, height: 2556, maximumFPS: 60, phone: true))
+        XCTAssertEqual(panel.sizes.map(\.choice), [.fullHD, .largerText, .largestText])
+        XCTAssertEqual(panel.sizes.map(\.width), [1920, 1600, 1366])
+        XCTAssertEqual(panel.sizes.map(\.height), [1080, 900, 768])
+        XCTAssertEqual(panel.sizes.map(panel.sizeOptionTitle),
+                       ["Best fit (1920 x 1080)", "Larger text (1600 x 900)", "Largest text (1366 x 768)"])
+        XCTAssertEqual(panel.refreshRates, [.hz60])
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let id = Data([1])
+        func phone(_ id: Data) -> RemoteDisplaySettings {
+            RemoteDisplaySettings.load(hostID: id, defaults: defaults, phone: true)
+        }
+        XCTAssertEqual(phone(id), .init(size: .fullHD))
+        RemoteDisplaySettings.save(size: .match, hostID: id, defaults: defaults)
+        XCTAssertEqual(phone(id).size, .fullHD)
+        RemoteDisplaySettings.save(size: .largestText, refreshRate: .hz120, hostID: id, defaults: defaults)
+        XCTAssertEqual(phone(id), .init(size: .largestText, refreshRate: .hz120))
+        XCTAssertEqual(phone(Data([2])), .init(size: .fullHD))
+        XCTAssertEqual(RemoteDisplaySettings.load(hostID: id, defaults: defaults).size, .match)
+    }
+
+    func testPhoneDisplayRequestBytesAndLegacyDeadline() throws {
+        let panel = try XCTUnwrap(RemoteDisplayPanel(width: 2556, height: 1179, maximumFPS: 120, phone: true))
+        let cases: [(RemoteDisplaySettings.Size, [UInt8])] = [
+            (.fullHD, [0x80, 7, 0x38, 4]), (.largerText, [0x40, 6, 0x84, 3]), (.largestText, [0x56, 5, 0, 3])
+        ]
+        for (size, dimensions) in cases {
+            for flags: UInt16 in [0x4000, 0x4004, 0x4008, 0x400c] {
+                var f = RemoteFeatureNegotiation()
+                XCTAssertTrue(f.begin(now: 0, panel: panel))
+                let ping = Data(count: 16)
+                XCTAssertEqual(f.recordProbe(ping, clipboard: false), 0x400c)
+                XCTAssertEqual(f.consumeProbeReply(ping), false)
+                let request = try XCTUnwrap(f.pong(flags: flags, now: 1, display: .init(size: size, refreshRate: .hz120)))
+                let sized = flags & 4 != 0
+                let reply = RemoteFeaturesMessage(features: sized ? (1 << 34) | 3 : 3).encode()
+                var expected = reply
+                if sized { expected.append(contentsOf: dimensions) }
+                if flags == 0x400c { expected.append(contentsOf: [120, 0, 0, 0]) }
+                XCTAssertEqual(request, expected)
+                XCTAssertEqual(f.waitingForDisplay, sized)
+                XCTAssertEqual(f.nextPongDeadline, sized ? 9 : 6)
+                XCTAssertFalse(f.supportsDisplaySize)
+                XCTAssertTrue(f.result(flags: 0, payload: reply))
+                XCTAssertEqual(f.supportsDisplaySize, sized)
+                XCTAssertEqual(f.requestedRefreshRate, flags == 0x400c)
+                XCTAssertEqual(f.allowRemote120, flags == 0x400c)
+                XCTAssertFalse(f.waitingForDisplay)
+            }
+        }
+    }
+
     func testRemoteDisplayChoicesUseLandscapePixelsAndPanelLimit() throws {
         let wide = try XCTUnwrap(RemoteDisplayPanel(width: 1668, height: 2388, maximumFPS: 120))
         let tall = try XCTUnwrap(RemoteDisplayPanel(width: 2732, height: 2048, maximumFPS: 60))

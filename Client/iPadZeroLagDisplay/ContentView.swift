@@ -771,8 +771,6 @@ private struct SettingsRequest: Identifiable {
     @State private var presentationGeometry: PresentationSurfaceGeometry?
     @State private var lastGeometrySnapshotLine = ""
     @State private var settingsRequest: SettingsRequest?
-    @State private var targetDial: DashboardDial?
-    @State private var choosingRemoteFlow = false
     @State private var isTransferPresented = false
     @State private var isSessionPanelOpen = false
     @State private var sessionPillHeight: CGFloat = 44
@@ -1007,6 +1005,11 @@ private struct SettingsRequest: Identifiable {
                             Text("Choose a display").font(.title).bold()
                             section(.existing, title: "Control existing screen", status: session.physical)
                             section(.extend, title: "Extend and control", status: session.extended)
+                            if session.canConnectToPCScreen {
+                                Button("Connect to the PC's screen") { network.connectToPCScreen(session) }
+                                    .buttonStyle(.borderedProminent)
+                                Text("You can change the screen during the session.").font(.callout)
+                            }
                             cancel
                         }
                         .frame(maxWidth: 540, alignment: .leading)
@@ -1116,18 +1119,9 @@ private struct SettingsRequest: Identifiable {
 
     private var dashboardTab: DashboardTab { DashboardTab(remoteControl: remoteControlMode) }
 
-    private func dispatchPad(_ action: DashboardDial) {
-        guard dashboardTab == .remoteControl, NetworkManager.targetPickerEnabled, focus == nil else {
-            action.dispatch(using: networkManager)
-            return
-        }
-        targetDial = action
-        choosingRemoteFlow = true
-    }
-
     private func reconnectPC() {
         guard let peer = networkManager.dashboardSavedPeer else { return }
-        dispatchPad(.resume(peer))
+        DashboardDial.resume(peer).dispatch(using: networkManager)
     }
 
     private func reloadPadSavedPCState() {
@@ -1136,7 +1130,7 @@ private struct SettingsRequest: Identifiable {
         pairedVPNHosts = TailnetCastingDirectory.pairedHosts()
     }
 
-    private func connectPadCard(_ card: PhonePCCard, explicitLive: Bool) {
+    private func connectPadCard(_ card: PhonePCCard, explicitLive: Bool, picker: Bool = false) {
         guard !isConnectBusy, dashboardTab == card.mode, selectedRoute == card.route,
               let action = card.dial(explicitLive: explicitLive,
                                      rows: discoveryManager.status == .browsing ? discoveryManager.remoteRows : [],
@@ -1159,7 +1153,7 @@ private struct SettingsRequest: Identifiable {
             lastWifiHostLabel = card.host
             recentRemoteHosts = RecentRemoteHostStore.record(host: card.host, remoteControl: card.mode.remoteControlMode)
         }
-        dispatchPad(action)
+        action.dispatch(using: networkManager, picker: picker)
     }
 
     private func connectPadManual(host: String) {
@@ -1172,7 +1166,7 @@ private struct SettingsRequest: Identifiable {
         lastWifiHostLabel = host
         recentRemoteHosts = RecentRemoteHostStore.record(host: host, remoteControl: remoteControlMode)
         if dashboardTab == .remoteControl {
-            dispatchPad(.remote(.manual(.init(host: host, port: dashboardTab.port))))
+            DashboardDial.remote(.manual(.init(host: host, port: dashboardTab.port))).dispatch(using: networkManager)
         } else {
             networkManager.connect(to: host, port: dashboardTab.port)
         }
@@ -1572,7 +1566,7 @@ private struct SettingsRequest: Identifiable {
     }
 
 
-    /// Target chooser, Remote flow choice and host notices. Kept out of `body` so the
+    /// Target chooser and host notices. Kept out of `body` so the
     /// type checker handles the modifier chain in reasonable time.
     @MainActor private struct TargetFlow: ViewModifier {
         let owner: SessionScreen
@@ -1583,10 +1577,6 @@ private struct SettingsRequest: Identifiable {
                     if let session = network.targetSession, !session.active {
                         TargetChooser(session: session, network: network)
                     }
-                }
-                .confirmationDialog("Remote connection", isPresented: owner.$choosingRemoteFlow, titleVisibility: .visible) {
-                    Button("Check available screens") { owner.targetDial?.dispatch(using: network, picker: true) }
-                    Button("Classic existing screen") { owner.targetDial?.dispatch(using: network, picker: false) }
                 }
                 .alert("Remote display", isPresented: Binding(
                     get: { network.targetNotice != nil },
@@ -2052,6 +2042,8 @@ private struct SettingsRequest: Identifiable {
                     isSearching: searching, presence: activePresence, canChooseHost: !owner.isConnectBusy,
                     wakeCandidates: wakeCandidates, relayPresence: remotePresence,
                     onConnect: { owner.connectPadCard($0, explicitLive: $1) },
+                    onChooseScreen: owner.focus == nil && NetworkManager.targetPickerEnabled
+                        ? { owner.connectPadCard($0, explicitLive: false, picker: true) } : nil,
                     onRename: { owner.beginRename(pin: $0.pin, currentTitle: $0.title) },
                     onShowInfo: { owner.padInfoCard = $0 },
                     onForget: { pendingForgetCard = $0 },
@@ -2518,6 +2510,7 @@ enum DashboardLayout {
     let wakeCandidates: [RemoteHostAddress]
     let relayPresence: HostPresenceMonitor
     let onConnect: (PhonePCCard, Bool) -> Void
+    let onChooseScreen: ((PhonePCCard) -> Void)?
     let onRename: (PhonePCCard) -> Void
     let onShowInfo: (PhonePCCard) -> Void
     let onForget: (PhonePCCard) -> Void
@@ -2551,6 +2544,7 @@ enum DashboardLayout {
             canChooseHost: canChooseHost,
             wakeCandidates: wakeCandidates,
             relayPresence: relayPresence,
+            onChooseScreen: onChooseScreen,
             fillsPrimaryAction: card.isLastUsed,
             promotesWake: true,
             grouped: !card.isLastUsed,
@@ -2603,12 +2597,7 @@ private struct PadOptionsRequest: Identifiable {
         if let settings = savedSettings {
             var parts = [settings.codec == .compatibility ? "H.264" : "HEVC", settings.usesUDP ? "UDP" : "TCP"]
             if let panel = networkManager.remoteDisplayPanel {
-                let size: String = switch settings.display.size {
-                case .match: "Match iPad"
-                case .largerText: "Larger text"
-                case .fullHD: "1920 × 1080"
-                }
-                parts.append(size)
+                parts.append(settings.display.size == .match ? "Match iPad" : panel.sizeName(settings.display.size))
                 if panel.refreshRates.contains(.hz120) {
                     parts.append(settings.refreshRateRow().value == .hz120 ? "120 Hz" : "60 Hz")
                 }
@@ -3256,6 +3245,7 @@ private extension PhonePCRoute {
     let route: PhonePCRoute
     let isSelected: Bool
     @State private var wakeSheet: WakeSheetRequest?
+    @State private var screenOptions: PhonePCCard?
     let cards: [PhonePCCard]
     let discoveryStatus: DiscoveryManager.Status
     @ObservedObject var presence: HostPresenceMonitor
@@ -3327,6 +3317,23 @@ private extension PhonePCRoute {
             }
             .background(DesignTokens.Colors.canvas)
             .sheet(item: $wakeSheet) { $0.content }
+            .sheet(item: $screenOptions) { card in
+                NavigationStack {
+                    Form {
+                        Section(card.title) {
+                            SavedRemoteVideoPicker(network: network,
+                                target: .hostPort(host: card.host, port: card.mode.port), expectedPin: card.pin)
+                        }
+                    }
+                    .navigationTitle("Screen settings")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) { Button("Done") { screenOptions = nil } }
+                    }
+                }
+                .modifier(PhonePrivacyCover())
+            }
+            .onChange(of: canChooseHost) { _, allowed in if !allowed { screenOptions = nil } }
             .navigationTitle(route.phoneTabTitle)
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
@@ -3356,6 +3363,7 @@ private extension PhonePCRoute {
             canChooseHost: canChooseHost,
             wakeCandidates: wakeCandidates,
             relayPresence: presence,
+            onScreenSettings: { screenOptions = card },
             fillsPrimaryAction: card.isLastUsed,
             promotesWake: true,
             grouped: !card.isLastUsed,
@@ -3407,13 +3415,16 @@ private extension PhonePCRoute {
             return (nil, DesignTokens.Colors.accent, "Connecting to \(shownName)…", true, "Cancel", onCancel)
         case .disconnected(let reason) where !reason.isEmpty && reason != "Connection cancelled.":
             let hostEnded = reason == ConnectScreenStatus.hostEndedMessage
+            let needsSelection = reason == RemoteAccessRefusal.phoneSelectionRequired
+            let retry = needsSelection ? nil : onRetry
             return (
                 hostEnded ? "info.circle.fill" : "exclamationmark.triangle.fill",
                 hostEnded ? DesignTokens.Colors.textSecondary : DesignTokens.Colors.danger,
-                hostEnded ? reason : "Couldn't connect to \(shownName). Check that the PC is available and try again.",
+                hostEnded || needsSelection ? reason :
+                    "Couldn't connect to \(shownName). Check that the PC is available and try again.",
                 false,
-                onRetry != nil ? "Retry" : nil,
-                onRetry
+                retry != nil ? "Retry" : nil,
+                retry
             )
         default:
             return nil
@@ -3642,6 +3653,8 @@ private struct WakeSheetRequest: Identifiable {
     let canChooseHost: Bool
     let wakeCandidates: [RemoteHostAddress]
     @ObservedObject var relayPresence: HostPresenceMonitor
+    var onChooseScreen: ((PhonePCCard) -> Void)? = nil
+    var onScreenSettings: (() -> Void)? = nil
     var fillsPrimaryAction: Bool = true
     var promotesWake: Bool = true
     var grouped: Bool = false
@@ -4081,6 +4094,14 @@ private struct WakeSheetRequest: Identifiable {
     @ViewBuilder private var cardMenuItems: some View {
         if showsWakeAsPrimary {
             Button("Connect anyway") { onConnect(false) }
+                .disabled(!canChooseHost)
+        }
+        if card.pin != nil, let onScreenSettings {
+            Button("Screen settings", action: onScreenSettings)
+                .disabled(!canChooseHost)
+        }
+        if card.mode == .remoteControl, let onChooseScreen {
+            Button("Choose a screen first") { onChooseScreen(card) }
                 .disabled(!canChooseHost)
         }
         if card.usesResume && card.seen {

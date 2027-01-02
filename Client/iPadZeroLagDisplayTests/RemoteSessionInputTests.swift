@@ -19,6 +19,21 @@ final class RemoteSessionInputTests: XCTestCase {
                rows: [.init(target: 9, kind: .extend, accessMask: 3, ordinal: 1, modes: [mode])])
     }
 
+    func testPCScreenFallbackOnlyWhenNoActionIsAvailable() {
+        var session = RemoteTargetSession(generation: 1)
+        XCTAssertFalse(session.canConnectToPCScreen)
+        let features = Target.targetIntentV1 | 1
+        XCTAssertTrue(session.receive(.offer(session: nonce, revision: 1, ttlMs: 1000,
+            physical: .denied, extend: .unsupported, rows: []), features: features, now: 1))
+        XCTAssertTrue(session.canConnectToPCScreen)
+        for mask: UInt8 in [2, 1] {
+            let row = Target.Row(target: 9, kind: .existing, accessMask: mask, ordinal: 1, modes: [mode])
+            XCTAssertTrue(session.receive(.offer(session: nonce, revision: UInt64(4 - mask), ttlMs: 1000,
+                physical: .available, extend: .unsupported, rows: [row]), features: features, now: 1))
+            XCTAssertEqual(session.canConnectToPCScreen, mask == 2)
+        }
+    }
+
     func testExtendRequiresNegotiationAndExplicitMode() throws {
         var session = RemoteTargetSession(generation: 1)
         XCTAssertEqual(RemoteTargetSession.requestedFeatures, 0x0180000b)

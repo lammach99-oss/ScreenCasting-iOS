@@ -213,6 +213,10 @@ enum SettingsLayout {
                         let defaultTitle = PhonePCCard.name(host: host.host, advertised: PhonePCPreferences.names[host.host])
                         let title = PhonePCNameStore.title(defaultTitle: defaultTitle, pin: pin, names: phoneCustomNames)
                         DisclosureGroup {
+                            if canChooseHost, let pin {
+                                SavedRemoteVideoPicker(network: networkManager,
+                                    target: .hostPort(host: host.host, port: host.port), expectedPin: pin).id(pin)
+                            }
                             if let endpoint = DashboardPeer.endpoint(host.host, port: host.port),
                                let request = DashboardForget.phoneSettings(
                                    peer: .init(endpoint: endpoint, pin: pin), saved: networkManager.dashboardSavedPeer) {
@@ -224,9 +228,7 @@ enum SettingsLayout {
                         } label: {
                             VStack(alignment: .leading) {
                                 Text(title)
-                                if title != host.host {
-                                    Text(host.host).font(.subheadline).foregroundStyle(.secondary)
-                                }
+                                if title != host.host { Text(host.host).font(.subheadline).foregroundStyle(.secondary) }
                             }
                         }
                         if let pin {
@@ -250,9 +252,7 @@ enum SettingsLayout {
                     if networkManager.isConnected {
                         Button("Forget this PC", role: .destructive) { confirmCurrentPC() }
                             .confirmationDialog("Forget this PC?", isPresented: $showForgetConfirmation) {
-                                Button("Forget PC", role: .destructive) {
-                                    forgetCurrentPC()
-                                }
+                                Button("Forget PC", role: .destructive, action: forgetCurrentPC)
                             } message: { Text(forgetMessage) }
                     }
                 }
@@ -600,7 +600,7 @@ enum SettingsLayout {
             let automaticBitrate = !owner.phone && owner.draftAdaptiveBitrateEnabled && owner.supportsAudioAndAuto
                 && !owner.networkManager.legacyAutomaticBitrateUnavailable
             Section {
-                RemoteVideoPicker(network: owner.networkManager)
+                if !owner.phone { RemoteVideoPicker(network: owner.networkManager) }
                 AdaptiveQualityControls(network: owner.networkManager, switchTint: owner.switchTint)
                 BitrateControl(network: owner.networkManager, audioEnabled: owner.draftAudioEnabled,
                                secondary: owner.secondary, showsLimits: true)
@@ -1150,7 +1150,7 @@ private extension Notification.Name {
 }
 
 @MainActor private struct PhoneConnectionSection: View {
-    let network: NetworkManager
+    @ObservedObject var network: NetworkManager
 
     var body: some View {
         Section("Connection") {
@@ -1159,6 +1159,10 @@ private extension Notification.Name {
             SecurityScreenPreference(network: network)
         }
         .listRowBackground(DesignTokens.Colors.surface)
+        if network.isRemoteControlSession, network.remoteVideo != nil {
+            Section("Display") { RemoteVideoPicker(network: network) }
+                .listRowBackground(DesignTokens.Colors.surface)
+        }
     }
 }
 
@@ -1313,6 +1317,7 @@ extension View {
     let panel: RemoteDisplayPanel?
     let live: Bool
     var offeredAVC: Bool? = nil
+    var supportsRefresh = true
     let transportHint: String?
     let setCodec: (RemoteVideoPreference) -> Void
     let setUDP: (Bool) -> Void
@@ -1357,21 +1362,6 @@ extension View {
             .multilineTextAlignment(.leading)
     }
 
-    private func sizeName(_ size: RemoteDisplaySettings.Size) -> String {
-        switch size {
-        case .match: "Match this iPad"
-        case .largerText: "Larger text"
-        case .fullHD: "1920 × 1080"
-        }
-    }
-
-    private func sizeOptionTitle(_ option: RemoteDisplayPanel.SizeOption) -> String {
-        switch option.choice {
-        case .match, .largerText: "\(sizeName(option.choice)) (\(option.width) × \(option.height))"
-        case .fullHD: sizeName(.fullHD)
-        }
-    }
-
     private func rateName(_ rate: RemoteDisplaySettings.RefreshRate) -> String {
         switch rate {
         case .hz60: "60 Hz"
@@ -1380,6 +1370,11 @@ extension View {
     }
 
     var body: some View {
+        if panel?.phone != true { videoRows }
+        if let panel { displayRows(panel) }
+    }
+
+    @ViewBuilder private var videoRows: some View {
         let nextConnection = "Applies the next time you connect to this PC."
         let avc = settings.codec == .compatibility
         let codec = avc ? "H.264" : "HEVC (recommended)"
@@ -1411,20 +1406,16 @@ extension View {
         .accessibilityLabel("Video transport")
         .accessibilityValue(Text(transport))
         .accessibilityHint(Text(transportHint ?? nextConnection))
-
-        if let panel {
-            displayRows(panel)
-        }
     }
 
     @ViewBuilder private func displayRows(_ panel: RemoteDisplayPanel) -> some View {
         let displayHint = RemoteDisplaySettings.hint(live: live)
-        let sizeValue = sizeName(settings.display.size)
-        if !live { Divider() }
+        let sizeValue = panel.sizeName(settings.display.size)
+        if !live && !panel.phone { Divider() }
         Menu {
             Picker("Screen size", selection: Binding(get: { settings.display.size }, set: setSize)) {
                 ForEach(panel.sizes, id: \.choice) { option in
-                    Text(sizeOptionTitle(option)).tag(option.choice)
+                    Text(panel.sizeOptionTitle(option)).tag(option.choice)
                 }
             }
             .pickerStyle(.inline)
@@ -1435,7 +1426,7 @@ extension View {
         .accessibilityValue(Text(sizeValue))
         .accessibilityHint(Text(displayHint))
 
-        if panel.refreshRates.contains(.hz120) {
+        if supportsRefresh && panel.refreshRates.contains(.hz120) {
             let row = settings.refreshRateRow(offeredAVC: offeredAVC)
             let refreshValue = rateName(row.value)
             if !live { Divider() }
@@ -1471,12 +1462,13 @@ extension View {
 @MainActor struct SavedRemoteVideoPicker: View {
     @ObservedObject var network: NetworkManager
     let target: WifiReconnectTarget
+    var expectedPin: String? = nil
     @State private var settings: RemoteVideoSettings?
     @State private var loading = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let settings {
+            if let settings, network.capabilities.family == .pad || network.remoteDisplayPanel != nil {
                 RemoteVideoMenu(settings: settings, panel: network.remoteDisplayPanel, live: false, transportHint: nil,
                                 setCodec: { update(codec: $0) }, setUDP: { update(udp: $0) },
                                 setSize: { update(size: $0) }, setRefreshRate: { update(refreshRate: $0) })
@@ -1495,7 +1487,8 @@ extension View {
                         size: RemoteDisplaySettings.Size? = nil,
                         refreshRate: RemoteDisplaySettings.RefreshRate? = nil) {
         guard let endpoint = target.endpoint else { loading = false; return }
-        network.savedRemoteVideo(for: endpoint, setting: codec, udp: udp, size: size, refreshRate: refreshRate) {
+        network.savedRemoteVideo(for: endpoint, setting: codec, udp: udp, size: size, refreshRate: refreshRate,
+                                 expectedPin: expectedPin) {
             loading = false
             settings = $0
         }
@@ -1507,18 +1500,58 @@ extension View {
     @ObservedObject var network: NetworkManager
 
     var body: some View {
-        if let video = network.remoteVideo, network.isRemoteControlSession {
+        if let video = network.remoteVideo, network.isRemoteControlSession,
+           network.capabilities.family == .pad || network.remoteDisplayPanel != nil {
             RemoteVideoMenu(settings: video.settings, panel: network.remoteDisplayPanel, live: true,
-                            offeredAVC: video.offeredAVC, transportHint: video.transportHint,
+                            offeredAVC: video.offeredAVC, supportsRefresh: video.supportsRefresh, transportHint: video.transportHint,
                             setCodec: { network.setRemoteVideoPreference($0, generation: video.generation, confirm: confirm) },
                             setUDP: { network.setRemoteUDP($0, generation: video.generation) },
                             setSize: { network.setRemoteDisplaySize($0, generation: video.generation, confirm: confirm) },
                             setRefreshRate: { network.setRemoteRefreshRate($0, generation: video.generation, confirm: confirm) })
-            Text(video.status)
-                .font(.footnote)
-                .foregroundStyle(DesignTokens.Colors.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityHidden(video.status == video.transportHint)
+            if network.capabilities.family == .pad {
+                Text(video.status)
+                    .font(.footnote)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityHidden(video.status == video.transportHint)
+            }
+        }
+    }
+}
+
+@MainActor struct PhoneScreenSizeItems: View {
+    @ObservedObject var network: NetworkManager
+    @Environment(\.confirmTransferReconnect) private var confirm
+
+    var body: some View {
+        if network.isRemoteControlSession, let panel = network.remoteDisplayPanel, panel.phone,
+           let video = network.remoteVideo {
+            Section("Screen size") {
+                Picker("Screen size", selection: Binding(
+                    get: { video.settings.display.size },
+                    set: { network.setRemoteDisplaySize($0, generation: video.generation, confirm: confirm) }
+                )) {
+                    ForEach(panel.sizes, id: \.choice) { option in
+                        Text(panel.sizeOptionTitle(option)).tag(option.choice)
+                    }
+                }
+                .pickerStyle(.inline)
+            }
+            if video.supportsRefresh && panel.refreshRates.contains(.hz120) {
+                let row = video.settings.refreshRateRow(offeredAVC: video.offeredAVC)
+                Section("Refresh rate") {
+                    Picker("Refresh rate", selection: Binding(
+                        get: { row.value },
+                        set: { network.setRemoteRefreshRate($0, generation: video.generation, confirm: confirm) }
+                    )) {
+                        ForEach(panel.refreshRates, id: \.self) { rate in
+                            Text("\(rate.rawValue) Hz").tag(rate)
+                        }
+                    }
+                    .pickerStyle(.inline)
+                    .disabled(row.disabled)
+                }
+            }
         }
     }
 }

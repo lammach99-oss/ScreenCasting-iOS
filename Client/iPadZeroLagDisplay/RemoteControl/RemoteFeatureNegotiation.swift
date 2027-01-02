@@ -216,7 +216,9 @@ struct RemoteFeatureNegotiation {
     private var panel: RemoteDisplayPanel?
     private var matchedProbe = false
     private var requested120 = false
-    var allowRemote120: Bool { requested120 && accepted & Self.sizeFeature != 0 }
+    private(set) var requestedRefreshRate = false
+    var supportsDisplaySize: Bool { accepted & Self.sizeFeature != 0 }
+    var allowRemote120: Bool { requested120 && supportsDisplaySize }
     private var probeChallenges: [Data: Bool] = [:]
     private var avcUdpChallenge: Data?
     private(set) var avcUdpProbed = false
@@ -293,6 +295,14 @@ struct RemoteFeatureNegotiation {
         retried = true
         return true
     }
+
+    // Once settings start, even a late first pong must stay unsized.
+    mutating func endPhoneDisplayProbe() -> Bool {
+        guard phase == .pong, panel?.phone == true else { return false }
+        panel = nil
+        return true
+    }
+
     mutating func pong(flags: UInt16, now: TimeInterval, requestRemoteFiles: Bool = false,
                        requestSecureDesktop: Bool = false, requestRemoteAudio: Bool = false, requestWake: Bool = false, requestClipboard: Bool = false,
                        requestRealtimeVideo: Bool = false, requestShutdown: Bool = false,
@@ -328,7 +338,8 @@ struct RemoteFeatureNegotiation {
             deadline = now + (requestRemoteFiles ? 5 : 2)
         }
         phase = .result
-        guard matchedProbe, let panel, flags & (Self.sizeProbe | Self.refreshProbe) != 0 else {
+        guard matchedProbe, let panel,
+              flags & Self.sizeProbe != 0 || (!panel.phone && flags & Self.refreshProbe != 0) else {
             return RemoteFeaturesMessage(features: requestedFeatures).encode()
         }
         resultDeadline = now + 8
@@ -341,6 +352,7 @@ struct RemoteFeatureNegotiation {
         request.storeLittleEndian(pixels.width, at: 16)
         request.storeLittleEndian(pixels.height, at: 18)
         if withRate {
+            requestedRefreshRate = true
             requested120 = !offeringAVC && display.refreshRate == .hz120 && panel.refreshRates.contains(.hz120)
             request.storeLittleEndian(UInt16(requested120 ? 120 : 60), at: 20)
         }

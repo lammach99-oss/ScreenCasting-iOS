@@ -2330,6 +2330,11 @@ struct PhoneRailLayout {
         if tiles.count == 1 { return "Only one screen is available." }
         return tiles.contains(where: { $0.canSelect }) ? nil : "Screen selection is unavailable."
     }
+
+    static func screenMenuDisabled(_ tiles: [ScreenPickerTile]) -> Bool {
+        // One screen still opens the menu: it shows the current screen and the size choices.
+        screenReason(tiles) != nil && tiles.count != 1
+    }
 }
 
 @MainActor final class PhoneRailKeyboard: ObservableObject {
@@ -2489,6 +2494,7 @@ enum PhonePanelSection: String, CaseIterable {
     @State private var zoomLocked = false
     @State private var showQuality = false
     @State private var stopCheck: NetworkManager.TransferStopCheck?
+    @State private var confirmDisconnect = false
     let destination: String
 
     init(network: NetworkManager, host: String, destination: String, foreground: Bool) {
@@ -2516,6 +2522,7 @@ enum PhonePanelSection: String, CaseIterable {
     @State private var keyboardSpace = SessionKeyboardSpace()
     @State private var command: PCAction?
     @StateObject private var reconnect = TransferReconnectPresenter()
+    @StateObject private var barReconnect = TransferReconnectPresenter()
     @State private var shutdownGeneration: UInt64?
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.colorSchemeContrast) private var contrast
@@ -2628,6 +2635,7 @@ enum PhonePanelSection: String, CaseIterable {
 
     var body: some View {
         sessionSurface
+            .transferReconnectAlert(barReconnect, network: network, enabled: foreground && !panel && !panelPresented)
             .background(SessionKeyboardFrameReader(space: $keyboardSpace).allowsHitTesting(false))
             .ignoresSafeArea(.keyboard)
             .onChange(of: keyboard.requested) { _, requested in
@@ -2639,7 +2647,7 @@ enum PhonePanelSection: String, CaseIterable {
                 collapsed = PhonePCPreferences.railCollapsed(for: pc)
                 zoomLocked = PhonePCPreferences.zoomLocked(for: pc)
             }
-            .modifier(CommandFailureAlert(network: network, enabled: !panel && !panelPresented))
+            .modifier(CommandFailureAlert(network: network, enabled: !panel && !panelPresented && barReconnect.prompt == nil))
             .sheet(isPresented: $panel, onDismiss: {
                 reconnect.invalidate()
                 panelPresented = false
@@ -2672,6 +2680,7 @@ enum PhonePanelSection: String, CaseIterable {
 
     private func resetForBackground() {
         frameGeneration = nil; afterPanel = nil; guide = false; showQuality = false; showingMonitors = false
+        confirmDisconnect = false; stopCheck = nil
         actionRevision = nil; showingFiles = false; panel = false; keyboard.dismiss(); command = nil
         input.releaseAll(); remote.suspend(reason: 0)
     }
@@ -2685,51 +2694,97 @@ enum PhonePanelSection: String, CaseIterable {
         return .make(remote: state, inputReady: network.remoteInputReady, controlEnabled: enabled)
     }
 
-    private func railItem(_ symbol: String, caption: String, label: String, landscape: Bool, active: Bool = false) -> some View {
-        let stretchX = !landscape && !typeSize.isAccessibilitySize
-        let stretchY = landscape && !typeSize.isAccessibilitySize
-        return VStack(spacing: 2) {
-            Image(systemName: symbol)
-                .font(landscape ? .body.weight(.medium) : .subheadline.weight(.medium))
-                .accessibilityHidden(true)
-            if !landscape && !typeSize.isAccessibilitySize {
-                Text(caption).font(.caption2.weight(.semibold)).lineLimit(1)
+    private func railIcon(_ symbol: String, _ title: String, active: Bool = false, disabled: Bool = false,
+                          color: Color? = nil) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return Image(systemName: symbol)
+            .font(.body.weight(.medium))
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .foregroundStyle(color ?? Color(ink: active ? SessionInk.accent : SessionInk.text))
+            .frame(minWidth: 44, minHeight: 44)
+            .background(active ? Color(ink: SessionInk.accent).opacity(0.18) : .clear, in: shape)
+            .overlay {
+                if active && contrast == .increased {
+                    shape.stroke(Color(ink: SessionInk.accent),
+                                 lineWidth: DesignTokens.borderWidth(increasedContrast: true))
+                }
             }
+            .opacity(disabled ? 0.45 : 1)
+            .contentShape(Rectangle())
+            .accessibilityLabel(title)
+    }
+
+    private func requestDisconnect(fromPanel: Bool) {
+        stopCheck = network.transferStopCheck()
+        if fromPanel {
+            confirmDisconnect = false
+            command = .disconnect
+        } else {
+            guard !panel, !panelPresented, command == nil else { return }
+            showQuality = false
+            confirmDisconnect = true
         }
-        .foregroundStyle(Color(ink: active ? SessionInk.accent : SessionInk.text))
-        .frame(minWidth: 44, maxWidth: stretchX ? .infinity : nil,
-               minHeight: 44, maxHeight: stretchY ? .infinity : nil)
-        .background(active ? Color(ink: SessionInk.accent).opacity(0.18) : .clear,
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(label)
+    }
+
+    private var disconnectButton: some View {
+        Button(role: .destructive) {
+            requestDisconnect(fromPanel: false)
+        } label: {
+            railIcon("power", "Disconnect", color: Color(ink: SessionInk.danger))
+        }
+        .confirmationDialog("Disconnect from \(pcName)?", isPresented: Binding(
+            get: { confirmDisconnect && !panel && command == nil },
+            set: { if !$0 { confirmDisconnect = false; stopCheck = nil } }
+        ), titleVisibility: .visible) {
+            Button("Disconnect", role: .destructive) { execute(.disconnect) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            if let message = stopCheck?.message { Text(message) }
+        }
     }
 
     @ViewBuilder private func railItems(landscape: Bool) -> some View {
-        PhoneRailHealthControl(network: network, landscape: landscape,
-                               accessibility: typeSize.isAccessibilitySize,
-                               showQuality: $showQuality, stream: stream, pcName: pcName) { setCollapsed(true) }
+        let keyboardDisabled = !actions.keyboard && !keyboard.requested
+        PhoneRailHealthControl(network: network, landscape: landscape) { setCollapsed(true) }
         Button {
             if keyboard.requested { keyboard.dismiss() }
             else if actions.keyboard { keyboard.toggle() }
         } label: {
-            railItem("keyboard", caption: "Keys", label: "Keyboard", landscape: landscape, active: keyboard.requested)
+            railIcon("keyboard", "Keyboard", active: keyboard.requested, disabled: keyboardDisabled)
         }
-        .disabled(!actions.keyboard && !keyboard.requested)
+        .disabled(keyboardDisabled)
         .accessibilityValue(keyboard.requested ? "On" : "Off")
         .accessibilityAddTraits(keyboard.requested ? .isSelected : [])
+        screenMenu
+        Button { showQuality = true } label: {
+            railIcon("slider.horizontal.3", "Quality")
+        }
+        .popover(isPresented: $showQuality) {
+            PhoneRailQuality(network: network, stream: stream, pcName: pcName)
+                .preferredColorScheme(.dark)
+                .presentationCompactAdaptation(.popover)
+        }
+        .accessibilityHint("Opens stream quality controls")
         Button {
             viewport.isZoomMode = false
             perform(.rightClick)
         } label: {
-            railItem("computermouse", caption: "R-Click", label: "Right click", landscape: landscape)
+            railIcon("computermouse", "Right click", disabled: !actions.pointer)
         }
         .disabled(!actions.pointer)
-        screenMenu(landscape: landscape)
-        Button(action: openPanel) {
-            railItem("ellipsis", caption: "Controls", label: "Controls", landscape: landscape, active: panel)
+        Button {
+            zoomLocked.toggle()
+            PhonePCPreferences.setZoomLocked(zoomLocked, for: pcIdentity)
+        } label: {
+            railIcon(zoomLocked ? "lock.fill" : "lock.open", "Zoom lock", active: zoomLocked)
         }
+        .accessibilityValue(zoomLocked ? "On" : "Off")
+        .accessibilityAddTraits(zoomLocked ? .isSelected : [])
+        Spacer(minLength: 0)
+        Button(action: openPanel) {
+            railIcon("gearshape", "Settings")
+        }
+        disconnectButton
     }
 
     @ViewBuilder private func controls(landscape: Bool, length: CGFloat) -> some View {
@@ -2738,9 +2793,14 @@ enum PhonePanelSection: String, CaseIterable {
             Button { setCollapsed(false) } label: {
                 Image(systemName: "chevron.left")
                     .font(.caption.weight(.semibold))
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                     .foregroundStyle(Color(ink: SessionInk.text))
                     .frame(width: 18, height: handleHeight)
                     .background(Color(ink: SessionInk.surface).opacity(0.92), in: Capsule())
+                    .overlay {
+                        Capsule().stroke(Color(ink: SessionInk.hairline),
+                                         lineWidth: DesignTokens.borderWidth(increasedContrast: contrast == .increased))
+                    }
                     .frame(width: 44, height: handleHeight)
                     .contentShape(Rectangle())
             }
@@ -2758,6 +2818,7 @@ enum PhonePanelSection: String, CaseIterable {
     }
 
     private func setCollapsed(_ value: Bool) {
+        if value { showQuality = false; confirmDisconnect = false }
         collapsed = value
         PhonePCPreferences.setRailCollapsed(value, for: pcIdentity)
     }
@@ -2765,67 +2826,57 @@ enum PhonePanelSection: String, CaseIterable {
     @MainActor private struct PhoneRailHealthControl: View {
         @ObservedObject var network: NetworkManager
         let landscape: Bool
-        let accessibility: Bool
-        @Binding var showQuality: Bool
-        let stream: StreamManager
-        let pcName: String
         let onCollapse: () -> Void
+        @Environment(\.dynamicTypeSize) private var typeSize
 
         var body: some View {
             let status = ConnectionHealthCopy.phoneStatus(for: network.connectionHealth.verdict)
             let color = Color(ink: status.tone == .waiting ? SessionInk.secondary
                               : status.tone == .good ? SessionInk.positive : SessionInk.warning)
-            let stretchX = !landscape && !accessibility
-            let stretchY = landscape && !accessibility
+            let badge = VStack(spacing: 2) {
+                Image(systemName: status.symbol)
+                    .font((typeSize.isAccessibilitySize ? Font.subheadline : Font.caption2).weight(.semibold))
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    .foregroundStyle(color)
+                    .accessibilityHidden(true)
+                if !typeSize.isAccessibilitySize {
+                    Text(status.word)
+                        .font(.caption2)
+                        .lineLimit(1)
+                        .dynamicTypeSize(...DynamicTypeSize.xLarge)
+                        .foregroundStyle(Color(ink: SessionInk.text))
+                }
+            }
+            .frame(minWidth: 44, minHeight: landscape ? 36 : 44)
             if landscape {
                 Button(action: onCollapse) {
-                    VStack(spacing: 2) {
-                        Image(systemName: status.symbol)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(color)
-                            .accessibilityHidden(true)
+                    VStack(spacing: 0) {
+                        badge
                         Image(systemName: "chevron.right")
                             .font(.caption2)
+                            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
                             .foregroundStyle(Color(ink: SessionInk.secondary))
-                            .accessibilityHidden(true)
                     }
-                    .frame(minWidth: 44, minHeight: 44, maxHeight: stretchY ? .infinity : nil)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
+                    .accessibilityElement(children: .ignore)
                 }
                 .accessibilityLabel("Collapse session controls")
                 .accessibilityValue(status.word)
             } else {
-                Button { showQuality = true } label: {
-                    VStack(spacing: 2) {
-                        Image(systemName: status.symbol)
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(color)
-                            .accessibilityHidden(true)
-                        if !accessibility {
-                            Text(status.word).font(.caption2.weight(.semibold)).lineLimit(1)
-                                .foregroundStyle(Color(ink: SessionInk.text))
-                        }
-                    }
-                    .frame(minWidth: 44, maxWidth: stretchX ? .infinity : nil, minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .popover(isPresented: $showQuality) {
-                    PhoneRailQuality(network: network, stream: stream, pcName: pcName)
-                        .preferredColorScheme(.dark)
-                        .presentationCompactAdaptation(.popover)
-                }
-                .accessibilityLabel("Connection quality")
-                .accessibilityValue(status.word)
-                .accessibilityHint("Opens stream quality controls")
+                badge
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Connection quality")
+                    .accessibilityValue(status.word)
             }
         }
     }
 
-    private func screenMenu(landscape: Bool) -> some View {
+    private var screenMenu: some View {
         let catalogue = network.remoteMonitorState.catalogue
         let picker = screenPicker
         let reason = PhoneRailLayout.screenReason(picker.tiles)
-        let caption = picker.tiles.count == 1 ? "1 screen" : "Screen"
+        let disabled = PhoneRailLayout.screenMenuDisabled(picker.tiles) && network.remoteVideo == nil
         return Menu {
             ForEach(picker.tiles) { tile in
                 Button {
@@ -2835,10 +2886,27 @@ enum PhonePanelSection: String, CaseIterable {
                     else { Text(tile.label) }
                 }.disabled(!tile.canSelect)
             }
+            PhoneScreenSizeItems(network: network)
         } label: {
-            railItem("display.2", caption: caption, label: "Switch screen", landscape: landscape)
+            VStack(spacing: 0) {
+                Image(systemName: "display.2")
+                    .font(.body.weight(.medium))
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    .accessibilityHidden(true)
+                if picker.tiles.count == 1 && !typeSize.isAccessibilitySize {
+                    Text("1 screen")
+                        .font(.caption2)
+                        .lineLimit(1)
+                        .dynamicTypeSize(...DynamicTypeSize.xLarge)
+                }
+            }
+            .foregroundStyle(Color(ink: SessionInk.text))
+            .frame(minWidth: 44, minHeight: 44)
+            .opacity(disabled ? 0.45 : 1)
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .ignore)
         }
-        .disabled(reason != nil)
+        .disabled(disabled)
         .accessibilityLabel("Switch screen")
         .accessibilityValue(reason ?? picker.currentLabel ?? "Choose a screen")
     }
@@ -2852,6 +2920,8 @@ enum PhonePanelSection: String, CaseIterable {
 
     private func openPanel() {
         guard foreground, !guide else { return }
+        showQuality = false
+        confirmDisconnect = false
         input.releaseAll()
         keyboard.dismiss()
         panel = true
@@ -2865,7 +2935,7 @@ enum PhonePanelSection: String, CaseIterable {
     }
 
     private func performPanelAction() {
-        defer { afterPanel = nil; actionRevision = nil; command = nil }
+        defer { afterPanel = nil; actionRevision = nil; command = nil; stopCheck = nil }
         guard let action = afterPanel, actionRevision == network.remoteInputRevision else { return }
         perform(action)
     }
@@ -2977,8 +3047,7 @@ enum PhonePanelSection: String, CaseIterable {
         }
         Section {
             Button(role: .destructive) {
-                stopCheck = network.transferStopCheck()
-                command = .disconnect
+                requestDisconnect(fromPanel: true)
             } label: {
                 Text("Disconnect").font(DesignTokens.Typography.control).frame(maxWidth: .infinity, minHeight: 44)
             }
@@ -3042,7 +3111,7 @@ enum PhonePanelSection: String, CaseIterable {
             .toolbar { Button("Done") { panel = false } }
         }
         .confirmationDialog(command == .shutdown ? "Shut down the PC?" : (command?.rawValue ?? ""), isPresented: Binding(
-            get: { command != nil }, set: { if !$0 { command = nil } }), titleVisibility: .visible,
+            get: { command != nil }, set: { if !$0 { command = nil; stopCheck = nil } }), titleVisibility: .visible,
             presenting: command) { action in
                 Button(action == .shutdown ? "Shut down" : action.rawValue, role: .destructive) { execute(action) }
                 Button("Cancel", role: .cancel) {}

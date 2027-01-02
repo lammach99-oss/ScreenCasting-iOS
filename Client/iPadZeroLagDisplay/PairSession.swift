@@ -122,6 +122,8 @@ import SwiftUI
             if let expected = focus.model[slot].peer,
                let observed = manager.hostFingerprint.flatMap(TrustedPeerReference.init), observed != expected {
                 focus.drop(focus.model[slot].ticket, error: .identityMismatch)
+            } else if reason == RemoteAccessRefusal.selectionRequired.message {
+                focus.drop(focus.model[slot].ticket, error: .selectionRequired)
             } else if reason == NWError.posix(.ECONNREFUSED).localizedDescription {
                 focus.drop(focus.model[slot].ticket, error: .refused)
             } else if phase != .offline {

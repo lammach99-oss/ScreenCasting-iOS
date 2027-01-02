@@ -202,7 +202,8 @@ class DashboardActions(unittest.TestCase):
         self.assertIn("network.reconnectLastPC(ifCurrent: peer)", dispatch)
         saved = body(NETWORK, "func reconnectSavedPeer(")
         self.assertLess(saved.index("!self.matchesDashboardPeer(peer)"), saved.index("self.connectSavedWifiOnQueue(explicit: true)"))
-        self.assertIn("action.dispatch(using: networkManager)", body(VIEW, "func dispatchPad("))
+        self.assertIn("DashboardDial.resume(peer).dispatch(using: networkManager)", body(VIEW, "func reconnectPC("))
+        self.assertIn(".dispatch(using: networkManager)", body(VIEW, "func connectPadManual("))
 
     def test_live_selection_keeps_link_through_picker(self):
         self.assertIn("$0.target.discoveryLink === link", body(MODEL, "func available(_ intent:"))
@@ -211,12 +212,57 @@ class DashboardActions(unittest.TestCase):
         self.assertIn("network.chooseRemoteTarget(intent, ifCurrent: nil)", dispatch)
         self.assertIn("return .remote(intent)", body(MODEL, "func dial(explicitLive:"))
         pad = body(VIEW, "func connectPadCard(")
-        self.assertIn("dispatchPad(action)", pad)
+        self.assertIn("picker: Bool = false", pad)
+        self.assertIn("action.dispatch(using: networkManager, picker: picker)", pad)
         self.assertIn("card.dial(explicitLive: explicitLive", pad)
-        picker = body(VIEW, "struct TargetFlow:")
-        self.assertIn("owner.targetDial?.dispatch(using: network, picker: true)", picker)
-        self.assertIn("owner.targetDial?.dispatch(using: network, picker: false)", picker)
-        self.assertNotIn("dialRemote(nil)", picker)
+        self.assertNotIn("choosingRemoteFlow", VIEW)
+        self.assertIn('Button("Choose a screen first")', body(VIEW, "var cardMenuItems:"))
+        self.assertIn("NetworkManager.targetPickerEnabled", VIEW)
+        self.assertIn("explicitLive: false, picker: true", VIEW)
+
+    def test_selection_refusal_stops_retries_without_opening_a_picker(self):
+        refusal = NETWORK.split("wifiAuthentication.canReceiveAccessRefusal(", 1)[1].split("guard hostIdentityConfirmed", 1)[0]
+        self.assertNotIn("retireForTargetRedial", refusal)
+        self.assertIn("refusal == .selectionRequired ||", refusal)
+        self.assertIn("reconnectEnabled = false", refusal)
+        self.assertIn("handleStreamError(", refusal)
+        self.assertEqual(NETWORK.count("beginDialOnQueue(endpoint, intent: intent, targetPin: pin)"), 1)
+        self.assertNotIn("intent: nil, targetPin: pin", NETWORK)
+
+    def test_pair_restore_delivers_selection_refusal_to_either_slot(self):
+        pair = (APP / "PairSession.swift").read_text(encoding="utf-8")
+        update = body(pair, "func update(_ slot:")
+        self.assertIn("reason == RemoteAccessRefusal.selectionRequired.message", update)
+        self.assertIn("focus.drop(focus.model[slot].ticket, error: .selectionRequired)", update)
+        self.assertIn("self.focusConnectionEnded?(endedTransport, .selectionRequired)", body(NETWORK, "func setState(_ newState:"))
+        panel = (APP / "PairPanelModel.swift").read_text(encoding="utf-8")
+        self.assertIn("Remove the second PC", panel)
+
+    def test_selection_refusal_guidance_matches_device(self):
+        copy = (APP / "TrustedHostSettings.swift").read_text(encoding="utf-8")
+        self.assertIn(r'\"...\" menu and tap \"Choose a screen first\"', copy)
+        self.assertIn("allow one for this iPad", copy)
+        banner = body(VIEW, "struct PhoneConnectionBanner:")
+        self.assertIn("reason == RemoteAccessRefusal.phoneSelectionRequired", banner)
+        self.assertIn("needsSelection ? nil : onRetry", banner)
+        status = (APP / "ConnectScreenModel.swift").read_text(encoding="utf-8")
+        self.assertIn("canRetry && !needsSelection ? .retry : .none", status)
+
+    def test_empty_offer_redials_standard_only_after_retirement(self):
+        self.assertIn("session.canConnectToPCScreen", body(VIEW, "struct TargetChooser:"))
+        self.assertIn("network.connectToPCScreen(session)", VIEW)
+        self.assertIn("self.targetOnQueue?.revision == selection.revision", body(NETWORK, "func connectToPCScreen("))
+        self.assertIn("case .cancelled", body(NETWORK, "func setupStateHandler("))
+        self.assertIn("self.completeTargetRedial(", body(NETWORK, "func setupStateHandler("))
+        self.assertIn("targetRedial = nil", body(NETWORK, "func advanceConnectionGeneration("))
+
+    def test_standard_redial_checks_verified_pin_and_reports_lost_trust(self):
+        redial = body(NETWORK, "func completeTargetRedial(")
+        self.assertIn("pending.pin", redial)
+        self.assertIn("cleanupOwner(endpoint: endpoint) ?? pin", redial)
+        self.assertIn("trustedCredentialStore.load(fingerprint: pin)", redial)
+        self.assertIn("targetNotice =", redial)
+        self.assertIn("connectOnQueue(to: endpoint, expectedFingerprint: pin)", redial)
 
     def test_connecting_keeps_cancel_and_blocks_settings_mutations(self):
         phone = body(VIEW, "struct PhoneRootView:")

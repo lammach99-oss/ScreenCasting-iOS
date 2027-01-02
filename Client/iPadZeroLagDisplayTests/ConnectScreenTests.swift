@@ -409,6 +409,14 @@ final class ConnectScreenTests: XCTestCase {
         XCTAssertEqual(status(.streaming, pc: nil).text, "Connected to your PC")
     }
 
+    func testSelectionRefusalExplainsItselfWithoutRetry() {
+        let message = RemoteAccessRefusal.selectionRequired.message
+        let s = ConnectScreenStatus.make(state: .disconnected(reason: message), pcName: "office-pc",
+                                         discoveredCount: 0, reconnectAttempt: 0, tailnetTarget: true)
+        XCTAssertEqual(s, ConnectScreenStatus(text: "Couldn't connect to office-pc.", detail: message,
+                                             tone: .danger, action: .none))
+    }
+
     func testVPNFailureAppendsNeutralHintToReason() {
         let s = ConnectScreenStatus.make(state: .disconnected(reason: "Host unreachable"), pcName: "office-pc",
                                          discoveredCount: 0, reconnectAttempt: 0, tailnetTarget: true)
@@ -1057,6 +1065,7 @@ final class PadConnectDashboardTests: DashboardFixtureTests {
             XCTAssertNil(card.dial(explicitLive: true, rows: [replacement]))
             let action = try XCTUnwrap(card.dial(explicitLive: true, rows: [replacement, row]))
             action.dispatch(using: spy)
+            XCTAssertTrue(spy.picked.isEmpty)
             action.dispatch(using: spy, picker: true)
             XCTAssertEqual(spy.remote.count, 1)
             XCTAssertEqual(spy.picked.count, 1)

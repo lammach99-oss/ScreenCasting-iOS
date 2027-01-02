@@ -25,7 +25,7 @@ struct TrustedPeerReference: Equatable {
 enum SlotRoute { case wifi, tailscale }
 enum SlotPhase { case idle, connecting, authenticated, parked, resuming, active, offline, refused }
 enum SlotPreview: Equatable { case none, placeholder, thumbnail(revision: UInt64) }
-enum SlotFailure { case transport, busy, refused, forgotten, identityMismatch, duplicatePeer }
+enum SlotFailure { case transport, busy, refused, selectionRequired, forgotten, identityMismatch, duplicatePeer }
 
 struct SlotTicket: Equatable {
     let ordinal: SlotOrdinal

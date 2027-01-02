@@ -31,6 +31,12 @@ struct RemoteTargetSession {
 
     init(generation: UInt64) { self.generation = generation }
 
+    var canConnectToPCScreen: Bool {
+        status == .available && access == nil && !stopping && !rows.contains { row in
+            !row.modes.isEmpty && (row.accessMask & 1 != 0 || (controlAvailable && row.accessMask & 2 != 0))
+        }
+    }
+
     var awaitingIDR: Bool { status == .presenting && decoder == nil && !stopping }
     var showsPicture: Bool { !stopping && (status == .presenting || status == .active) }
     var active: Bool { status == .active && !stopping }
@@ -1489,8 +1495,11 @@ public struct ConnectScreenStatus: Equatable {
             if reconnecting { return Self(text: reconnectText, detail: detail, tone: .warning, action: .stop) }
             if reason.isEmpty { return nil }
             if usb { return Self(text: "The USB-C connection ended.", detail: detail, tone: .danger, action: .restartUSB) }
-            let failureDetail = tailnetTarget ? reason + " Check that the VPN is connected on this iPad and on the PC." : reason
-            return Self(text: "Couldn't connect to \(pc).", detail: failureDetail, tone: .danger, action: canRetry ? .retry : .none)
+            // A retry gets the same refusal, or dials the saved PC when this route has no pin yet.
+            let needsSelection = reason == RemoteAccessRefusal.selectionRequired.message
+            let failureDetail = tailnetTarget && !needsSelection ? reason + " Check that the VPN is connected on this iPad and on the PC." : reason
+            return Self(text: "Couldn't connect to \(pc).", detail: failureDetail, tone: .danger,
+                        action: canRetry && !needsSelection ? .retry : .none)
         }
     }
 

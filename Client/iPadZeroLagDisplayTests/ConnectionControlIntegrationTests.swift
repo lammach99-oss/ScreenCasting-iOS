@@ -509,9 +509,15 @@ final class ConnectionControlIntegrationTests: XCTestCase {
         }
     }
 
-    @MainActor private func openTargetChooser(_ network: NetworkManager, _ writes: Writes, allowExtend: Bool = false) async throws -> UInt64 {
+    @MainActor private func openTargetChooser(_ network: NetworkManager, _ writes: Writes, allowExtend: Bool = false,
+                                               endpoint: NWEndpoint? = nil) async throws -> UInt64 {
         typealias T = RemoteTargetProtocol
-        let generation = await beginRemoteAuthentication(network, writes, target: true)
+        let generation: UInt64
+        if let endpoint {
+            generation = await beginRemoteAuthentication(network, writes, target: true, pins: savedPins(endpoint), endpoint: endpoint)
+        } else {
+            generation = await beginRemoteAuthentication(network, writes, target: true)
+        }
         network.receiveIdentityWireForTesting(type: .trustedDeviceChallenge,
             payload: ConnectionControlProtocolTests.usbChallenge)
         await drain(network)
@@ -537,6 +543,180 @@ final class ConnectionControlIntegrationTests: XCTestCase {
                                      accessMask: 3, ordinal: 1, modes: [mode])]))
         await drain(network)
         return generation
+    }
+
+    @MainActor func testSilentPhoneProbeReleasesSettingsOnFirstTimeoutAndRetriesUnsized() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let phone = NetworkManager(userDefaults: defaults, capabilities: .init(family: .phone))
+        defer { phone.stopForTesting() }
+        let writes = Writes()
+        phone.controlSendForAudioTesting = { data, done in writes.append(data); done(nil) }
+        phone.transferReceiveForTesting = { _, _ in }
+        let panel = try XCTUnwrap(RemoteDisplayPanel(width: 2556, height: 1179, maximumFPS: 120, phone: true))
+        var now: TimeInterval = 0
+        phone.connectionControlNowForTesting = { now }
+        let owner = phone.beginSlotProbeForTesting(panel: panel)
+        phone.networkQueueForTesting.sync { now = 2 }
+        phone.expireRemoteFeaturesForTesting(generation: owner.generation)
+        await drain(phone)
+        let pings = writes.snapshot.filter { $0[5] == WireMessageType.ping.rawValue }
+        XCTAssertTrue(pings.contains { $0.loadLittleEndian(UInt16.self, at: 6) == AdaptiveMediaProtocol.probeFlag })
+        XCTAssertTrue(pings.contains { $0.loadLittleEndian(UInt16.self, at: 6) == RemoteFeatureNegotiation.supportedFlag })
+        XCTAssertEqual(writes.snapshot.filter { $0[5] == WireMessageType.settingsGet.rawValue }.count, 1)
+        let original = try XCTUnwrap(pings.first)
+        phone.receiveIdentityWireForTesting(type: .pong, payload: Data(original.suffix(16)), flags: 0x400c)
+        await drain(phone)
+        let request = try XCTUnwrap(writes.snapshot.first { $0[5] == WireMessageType.remoteFeaturesRequest.rawValue })
+        XCTAssertEqual(request.count, WireProtocol.headerSize + 16)
+    }
+
+    @MainActor func testUnsizedPhoneProbesQualityBeforeSlowFileSetup() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let phone = NetworkManager(userDefaults: defaults, capabilities: .init(family: .phone))
+        defer { phone.stopForTesting() }
+        let pc = ConnectionControlProtocolTests.usbCredential
+        ClientStreamSettingsStore.saveRemoteAudio(true, hostID: pc.hostID, defaults: defaults)
+        var now: TimeInterval = 1
+        phone.connectionControlNowForTesting = { now }
+        phone.adaptiveMediaClockForTesting = { now }
+        let writes = Writes()
+        _ = await beginRemoteAuthentication(phone, writes, target: false, proof: true)
+        phone.receiveIdentityWireForTesting(type: .authResult, payload: Data([1]))
+        phone.receiveIdentityWireForTesting(type: .trustedAuthResult, payload: Data([1]))
+        await drain(phone)
+        let probe = try XCTUnwrap(writes.snapshot.first { $0[5] == WireMessageType.ping.rawValue &&
+            $0.loadLittleEndian(UInt16.self, at: 6) & RemoteFeatureNegotiation.supportedFlag != 0 })
+        phone.receiveIdentityWireForTesting(type: .pong, payload: Data(probe.suffix(16)),
+                                            flags: RemoteFeatureNegotiation.supportedFlag)
+        await drain(phone)
+        let packets = writes.snapshot
+        let ping = try XCTUnwrap(packets.firstIndex { $0[5] == WireMessageType.ping.rawValue &&
+            $0.loadLittleEndian(UInt16.self, at: 6) == AdaptiveMediaProtocol.probeFlag })
+        let request = try XCTUnwrap(packets.firstIndex { $0[5] == WireMessageType.remoteFeaturesRequest.rawValue })
+        let settings = try XCTUnwrap(packets.firstIndex { $0[5] == WireMessageType.settingsGet.rawValue })
+        XCTAssertLessThan(settings, ping)
+        XCTAssertLessThan(ping, request)
+        let mask = RemoteFeatureNegotiation.remoteAudioFeature | RemoteFeatureNegotiation.remoteFileFeature
+        let offer = try XCTUnwrap(RemoteFeaturesMessage.decode(Data(packets[request].dropFirst(16))))
+        XCTAssertEqual(offer.features & mask, mask)
+        for index in [ping, request].sorted() {
+            if index == request {
+                phone.networkQueueForTesting.sync { now += 2.5 }
+                phone.receiveIdentityWireForTesting(type: .remoteFeaturesResult,
+                    payload: RemoteFeaturesMessage(features: 3 | mask).encode())
+            } else {
+                phone.receiveIdentityWireForTesting(type: .pong, payload: Data(packets[ping].suffix(16)),
+                                                    flags: AdaptiveMediaProtocol.probeFlag)
+            }
+        }
+        await drain(phone)
+        XCTAssertEqual(phone.acceptedRemoteFeaturesForTesting, 3 | mask)
+        XCTAssertEqual(writes.snapshot.filter { $0[5] == WireMessageType.qualityHello.rawValue }.count, 1)
+        XCTAssertTrue(writes.snapshot.contains { $0[5] == WireMessageType.remoteAudioSet.rawValue })
+    }
+
+    @MainActor func testEmptyChooserWaitsForCancellationAndDialsStandardOnceUnlessCancelled() async throws {
+        enum Route { case saved, missing, changed, forgotten, cancelled }
+        for route in [Route.saved, .missing, .changed, .forgotten, .cancelled] {
+            let suite = UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let endpoint = try saveRemoteEndpoint(defaults)
+            let network = NetworkManager(userDefaults: defaults, capabilities: .init(family: .pad))
+            defer { network.stopForTesting() }
+            let generation = try await openTargetChooser(network, Writes(), endpoint: endpoint)
+            let empty = RemoteTargetProtocol.Packet.offer(session: Data(repeating: 4, count: 16),
+                revision: 4, ttlMs: 10000, physical: .denied, extend: .unsupported, rows: [])
+            network.receiveTargetWireForTesting(type: .targetOffer, payload: try XCTUnwrap(RemoteTargetProtocol.encode(empty)),
+                                                generation: generation)
+            await drain(network)
+            let selection = try XCTUnwrap(network.targetSession)
+            let socket = try XCTUnwrap(network.wifiSessionSnapshotForTesting().connection)
+            let retired = try XCTUnwrap(socket.stateUpdateHandler)
+            socket.stateUpdateHandler = nil
+            var dials: [NWEndpoint] = []
+            network.dialForTesting = { target, pin in
+                XCTAssertEqual(pin, ConnectionControlProtocolTests.usbCredential.fingerprint)
+                dials.append(target)
+            }
+            network.connectToPCScreen(selection)
+            network.connectToPCScreen(selection)
+            network.cancelTarget(generation &- 1)
+            if route == .cancelled { network.cancelTarget(generation) }
+            await drain(network)
+            let credentials = TargetBacking(), pins = TargetBacking()
+            let pc = ConnectionControlProtocolTests.usbCredential
+            if route != .forgotten { XCTAssertTrue(TrustedHostCredentialStore(backing: credentials).save(pc)) }
+            if route != .missing {
+                let pin = route == .changed ? UUID().uuidString : pc.fingerprint
+                XCTAssertTrue(TrustedHostFingerprintStore(backing: pins).save(pin, endpoint: endpoint, hostID: pc.hostID))
+            }
+            network.installTrustedHostStoresForTesting(credentials: credentials, pins: pins)
+            XCTAssertTrue(dials.isEmpty)
+            XCTAssertNil(network.targetSession)
+            network.networkQueueForTesting.sync {
+                retired(.cancelled)
+                retired(.cancelled)
+            }
+            await drain(network)
+            XCTAssertEqual(dials, route == .saved || route == .missing ? [endpoint] : [])
+            XCTAssertEqual(network.targetNotice != nil, route == .changed || route == .forgotten)
+            XCTAssertNil(network.targetSession)
+        }
+    }
+
+    @MainActor func testSelectionRefusalNeverSendsTargetHelloOrRetries() async throws {
+        let cases: [(ClientDeviceCapabilities.Family, RemoteSlotRole)] = [
+            (.pad, .primary), (.pad, .secondaryRemote), (.phone, .primary)
+        ]
+        for (family, role) in cases {
+            let suite = UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let endpoint = try saveRemoteEndpoint(defaults)
+            let network = NetworkManager(userDefaults: defaults, role: role, capabilities: .init(family: family))
+            defer { network.stopForTesting() }
+            let writes = Writes()
+            if family == .pad {
+                network.dialForTesting = { _, _ in }
+                network.connect(to: endpoint)
+            }
+            var failure: SlotFailure?
+            network.focusConnectionEnded = { _, error in failure = error }
+            network.reconnectAttemptForTesting = 1
+            _ = await beginRemoteAuthentication(network, writes, target: false, pins: savedPins(endpoint),
+                                                endpoint: endpoint, proof: true)
+            let socket = try XCTUnwrap(network.wifiSessionSnapshotForTesting().connection)
+            let retired = try XCTUnwrap(socket.stateUpdateHandler)
+            socket.stateUpdateHandler = nil
+            network.dialForTesting = { _, _ in XCTFail("Unexpected redial") }
+            network.scheduleConnectionWorkForTesting = { _, _ in XCTFail("Unexpected retry") }
+            network.receiveIdentityWireForTesting(type: .authResult,
+                payload: Data([0]) + Data("Target selection required.".utf8))
+            network.networkQueueForTesting.sync { retired(.cancelled) }
+            network.applicationDidBecomeActive()
+            await drain(network)
+            XCTAssertFalse(writes.snapshot.contains { $0[5] == WireMessageType.targetHello.rawValue })
+            XCTAssertNil(network.targetSession)
+            XCTAssertEqual(network.reconnectAttemptForTesting, 0)
+            guard case let .disconnected(reason) = network.connectionState else { return XCTFail() }
+            XCTAssertEqual(reason.contains("Choose a screen first"), family == .pad)
+            XCTAssertTrue(reason.contains(family == .pad ? "allow one for this iPad" : "iPhone"))
+            if family == .pad {
+                XCTAssertEqual(failure, .selectionRequired)
+                let slots = SessionSwitcher(pair: .init(first: nil, second: nil, selected: .two))
+                let slot: SlotOrdinal = role == .primary ? .one : .two
+                let ticket = try XCTUnwrap(slots.connect(slot, route: .wifi))
+                slots.drop(ticket, error: try XCTUnwrap(failure))
+                XCTAssertEqual(slots[slot].phase, .refused)
+                XCTAssertFalse(slots[slot].retryRequested)
+                XCTAssertTrue(PairPanelModel.reason(slots[slot].lastError).contains("Remove the second PC"))
+            }
+        }
     }
 
     @MainActor func testExtendHostEndUsesTheSessionEndedState() async throws {

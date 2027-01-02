@@ -298,6 +298,8 @@ enum RemoteAccessRefusal: String {
     case selectionRequired = "Target selection required."
     case pairingNotSaved = "Pairing could not be saved. Check the trusted-device store on the host."
 
+    static let phoneSelectionRequired = "This PC requires screen selection, which isn't available on iPhone. Ask the PC owner to allow standard remote control."
+
     var retry: Bool { self == .screenBusy }
 
     var message: String {
@@ -306,7 +308,8 @@ enum RemoteAccessRefusal: String {
         case .screenBusy: return "The PC's screen is busy. Try again shortly."
         case .remoteDisabled: return "Remote control is off. Turn it on at the PC, then try again."
         case .pairingClosed: return "Pairing is closed on this PC. Open pairing on the PC, then try again."
-        case .selectionRequired: return "Choose a screen on this PC to control it."
+        case .selectionRequired:
+            return "This PC needs you to choose a screen. Open this PC's \"...\" menu and tap \"Choose a screen first\". If no screen is listed, the PC owner must allow one for this iPad."
         case .pairingNotSaved: return "The PC could not save the pairing. Check the PC, then try again."
         }
     }
@@ -677,7 +680,19 @@ private func hostSettingKey(_ setting: String, hostID: Data, remote: Bool = fals
 }
 
 struct RemoteDisplaySettings: Equatable {
-    enum Size: String, CaseIterable { case match, largerText, fullHD }
+    enum Size: String {
+        case match, largerText, fullHD, largestText
+
+        static func choices(phone: Bool) -> [Self] {
+            phone ? [.fullHD, .largerText, .largestText] : [.match, .largerText, .fullHD]
+        }
+
+        func forDevice(phone: Bool) -> Self {
+            if phone && self == .match { return .fullHD }
+            if !phone && self == .largestText { return .match }
+            return self
+        }
+    }
     enum RefreshRate: Int { case hz60 = 60, hz120 = 120 }
 
     var size: Size = .match
@@ -691,10 +706,11 @@ struct RemoteDisplaySettings: Equatable {
         live ? "Changing the display reconnects to this PC." : "Applies the next time you connect to this PC."
     }
 
-    static func load(hostID: Data, defaults: UserDefaults) -> Self {
+    static func load(hostID: Data, defaults: UserDefaults, phone: Bool = false) -> Self {
         let size = defaults.string(forKey: hostSettingKey("DisplaySize", hostID: hostID, remote: true))
         let hz = defaults.integer(forKey: hostSettingKey("DisplayHz", hostID: hostID, remote: true))
-        return Self(size: size.flatMap(Size.init(rawValue:)) ?? .match, refreshRate: RefreshRate(rawValue: hz) ?? .hz60)
+        let choice = (size.flatMap(Size.init(rawValue:)) ?? .match).forDevice(phone: phone)
+        return Self(size: choice, refreshRate: RefreshRate(rawValue: hz) ?? .hz60)
     }
 
     static func save(size: Size? = nil, refreshRate: RefreshRate? = nil, hostID: Data, defaults: UserDefaults) {
@@ -714,24 +730,45 @@ struct RemoteDisplayPanel {
     private let width: UInt16, height: UInt16
     private let maximumFPS: Int
 
-    init?(width: Int, height: Int, maximumFPS: Int) {
+    let phone: Bool
+
+    init?(width: Int, height: Int, maximumFPS: Int, phone: Bool = false) {
         guard (1...16384).contains(width), (1...16384).contains(height), maximumFPS > 0 else { return nil }
         self.width = UInt16(max(width, height))
         self.height = UInt16(min(width, height))
         self.maximumFPS = maximumFPS
+        self.phone = phone
     }
 
-    func pixels(for choice: RemoteDisplaySettings.Size) -> SizeOption {
+    func pixels(for requested: RemoteDisplaySettings.Size) -> SizeOption {
+        let choice = requested.forDevice(phone: phone)
         switch choice {
         case .match: return (choice, width, height)
+        case .largestText: return (choice, 1366, 768)
         case .largerText:
+            if phone { return (choice, 1600, 900) }
             let aspect = Double(width) / Double(height)
             return (choice, 1600, abs(aspect - 1600.0 / 1200) <= abs(aspect - 1600.0 / 1120) ? 1200 : 1120)
         case .fullHD: return (choice, 1920, 1080)
         }
     }
 
-    var sizes: [SizeOption] { RemoteDisplaySettings.Size.allCases.map(pixels(for:)) }
+    func sizeName(_ choice: RemoteDisplaySettings.Size) -> String {
+        switch choice {
+        case .match: "Match this iPad"
+        case .largerText: "Larger text"
+        case .largestText: "Largest text"
+        case .fullHD: phone ? "Best fit" : "1920 \u{00D7} 1080"
+        }
+    }
+
+    func sizeOptionTitle(_ option: SizeOption) -> String {
+        let name = sizeName(option.choice)
+        if phone { return "\(name) (\(option.width) x \(option.height))" }
+        return option.choice == .fullHD ? name : "\(name) (\(option.width) \u{00D7} \(option.height))"
+    }
+
+    var sizes: [SizeOption] { RemoteDisplaySettings.Size.choices(phone: phone).map(pixels(for:)) }
     var refreshRates: [RemoteDisplaySettings.RefreshRate] { maximumFPS >= 120 ? [.hz60, .hz120] : [.hz60] }
 }
 
@@ -748,11 +785,11 @@ struct RemoteVideoSettings {
 }
 
 enum ClientStreamSettingsStore {
-    static func remoteVideoSettings(hostID: Data, defaults: UserDefaults = .standard) -> RemoteVideoSettings {
+    static func remoteVideoSettings(hostID: Data, defaults: UserDefaults = .standard, phone: Bool = false) -> RemoteVideoSettings {
         let key = hostSettingKey("VideoUDP", hostID: hostID, remote: true)
         let udp = defaults.object(forKey: key) as? Bool ?? RemoteUdpLane.preferred(in: defaults)
-        return RemoteVideoSettings(display: .load(hostID: hostID, defaults: defaults),
-                                   codec: remoteVideo(hostID: hostID, defaults: defaults), prefersUDP: udp)
+        return RemoteVideoSettings(display: .load(hostID: hostID, defaults: defaults, phone: phone),
+                                   codec: phone ? .automatic : remoteVideo(hostID: hostID, defaults: defaults), prefersUDP: udp)
     }
 
     static func saveRemoteUDP(_ enabled: Bool, hostID: Data, defaults: UserDefaults = .standard) {

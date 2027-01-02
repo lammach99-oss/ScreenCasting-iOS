@@ -10,6 +10,51 @@ def read(name):
     return (APP / name).read_text(encoding='utf-8')
 
 class RemoteSettingsChecks(unittest.TestCase):
+    def test_phone_sizes_use_the_panel_and_sized_result(self):
+        store = read("TrustedHostSettings.swift")
+        self.assertIn("[.fullHD, .largerText, .largestText]", store)
+        self.assertIn("1366, 768", store)
+        self.assertIn("1600, 900", store)
+        network = read("NetworkManager.swift")
+        self.assertIn("maximumFPS: screen.maximumFramesPerSecond, phone: capabilities.family == .phone", network)
+        self.assertIn("panel: classicRemote && !skipSizing ? remotePanelOnQueue : nil", network)
+        self.assertIn("waitingForPairingProbe = classicRemote", network)
+        self.assertIn("remoteFeatures.supportsDisplaySize", network)
+        self.assertIn("remoteFeatures.allowRemote120", network.split("let remoteFPS: UInt16?", 1)[1].split("let manualFallback", 1)[0])
+        self.assertIn("CADisableMinimumFrameDurationOnPhone", read("Info.plist"))
+
+    def test_unsized_phone_probes_before_file_setup(self):
+        network = read("NetworkManager.swift")
+        pong = network.split("if let request = remoteFeatures.pong(", 1)[1]
+        before = pong.split("sendWireMessage(type: .remoteFeaturesRequest", 1)[0]
+        self.assertIn("capabilities.family == .phone", before.split("display: display) {", 1)[1])
+        self.assertIn("!waitingForDisplay", before)
+        self.assertIn("resumeDisplaySettings(generation)", before)
+
+    def test_phone_timeout_keeps_the_retry_without_another_display_wait(self):
+        network = read("NetworkManager.swift")
+        features = read("RemoteControl/RemoteFeatureNegotiation.swift")
+        self.assertIn("guard phase == .pong, panel?.phone == true", features)
+        self.assertIn("remoteFeatures.endPhoneDisplayProbe()", network.split("private func beginRemoteFeaturesAfterAuthentication", 1)[1]
+                      .split("private func beginRemoteFeaturesOnQueue", 1)[0])
+        retry = network.split("if remoteFeatures.expire(now: now) {", 1)[1].split("if targetOnQueue", 1)[0]
+        self.assertIn("resumeDisplaySettings(generation)", retry)
+        self.assertIn("let repairingKnownPC = capabilities.family == .pad", network)
+        self.assertIn("pairingTimedOut && capabilities.family == .phone", network)
+
+    def test_phone_screen_choices_use_live_generation_and_confirmation(self):
+        view = read("SettingsView.swift")
+        self.assertIn("struct PhoneScreenSizeItems: View", view)
+        menu = view.split("struct PhoneScreenSizeItems: View", 1)[1].split("\n}", 1)[0]
+        self.assertIn("confirmTransferReconnect", menu)
+        for method in ("setRemoteDisplaySize", "setRemoteRefreshRate"):
+            self.assertIn(method + "($0, generation: video.generation, confirm: confirm)", menu)
+        self.assertIn('Section("Screen size")', menu)
+        self.assertIn('Section("Refresh rate")', menu)
+        self.assertIn("SavedRemoteVideoPicker(", read("ContentView.swift").split("struct PhoneRootView:", 1)[1])
+        self.assertIn("PhoneConnectionSection(network: networkManager)", view)
+        self.assertIn("RemoteVideoPicker(", view.split("struct PhoneConnectionSection:", 1)[1].split("\n}", 1)[0])
+
     def test_live_settings_preserve_session_and_captured_origin(self):
         view = read("ContentView.swift")
         self.assertIn("@State private var settingsRequest: SettingsRequest?", view)
@@ -188,6 +233,14 @@ class RemoteSettingsChecks(unittest.TestCase):
         self.assertIn('ClientStreamSettingsPreference.remoteUnsupportedReason', view)
         self.assertIn('if !owner.supportsAudioAndAuto { return }', view)
         self.assertIn('guard owner.supportsAudioAndAuto, !manualFallback else { return }', view)
+
+    def test_phone_bar_offers_screen_size_and_asks_about_transfers(self):
+        session = read('SessionPanelOverlay.swift').split('struct PhoneSessionView: View', 1)[1]
+        menu = session.split('private var screenMenu: some View', 1)[1].split('private func selectMonitor', 1)[0]
+        self.assertIn('PhoneScreenSizeItems(network: network)', menu)
+        self.assertIn('screenMenuDisabled(picker.tiles) && network.remoteVideo == nil', menu)
+        self.assertIn('.transferReconnectAlert(barReconnect, network: network, '
+                      'enabled: foreground && !panel && !panelPresented)', session)
 
 if __name__ == '__main__':
     unittest.main()

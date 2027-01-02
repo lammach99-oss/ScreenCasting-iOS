@@ -703,11 +703,13 @@ final class PairingReconnectRegressionTests: XCTestCase {
             let body = Data(bytes.dropFirst(WireProtocol.headerSize))
             if bytes[5] == WireMessageType.ping.rawValue,
                bytes.loadLittleEndian(UInt16.self, at: 6) & RemoteFeatureNegotiation.supportedFlag != 0 {
-                if phone { XCTAssertEqual(bytes.loadLittleEndian(UInt16.self, at: 6) & 12, 0) }
+                if phone { XCTAssertEqual(bytes.loadLittleEndian(UInt16.self, at: 6) & 12, 12) }
                 challenge = body
                 ping.fulfill()
             } else if bytes[5] == WireMessageType.remoteFeaturesRequest.rawValue {
-                let features = RemoteFeaturesMessage.decode(body)?.features ?? 0
+                let features = RemoteFeaturesMessage.decode(Data(body.prefix(16)))?.features ?? 0
+                XCTAssertEqual(body.count, phone ? 24 : 16)
+                if phone { XCTAssertEqual(Array(body.suffix(8)), [0x80, 7, 0x38, 4, 60, 0, 0, 0]) }
                 XCTAssertNotEqual(features & RemoteFeatureNegotiation.remoteAudioFeature, 0)
                 if phone {
                     XCTAssertEqual(features & 0x1f, RemoteFeatureNegotiation.trackpadFeatures)
@@ -716,7 +718,7 @@ final class PairingReconnectRegressionTests: XCTestCase {
                 request.fulfill()
             }
         }
-        let panel = RemoteDisplayPanel(width: 2388, height: 1668, maximumFPS: 120)
+        let panel = RemoteDisplayPanel(width: 2556, height: 1179, maximumFPS: 120, phone: true)
         _ = network.beginSlotProbeForTesting(panel: phone ? panel : nil)
         network.setPairedHostForTesting(endpoint: endpoint, credential: pc)
         await fulfillment(of: [ping], timeout: 2)
@@ -768,6 +770,45 @@ final class PairingReconnectRegressionTests: XCTestCase {
         XCTAssertEqual(dials, 2)
     }
 
+    @MainActor func testPhoneDisplayChangesRequireCurrentSizedSessionAndResumeVerifiedPC() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let phone = NetworkManager(userDefaults: defaults, capabilities: .init(family: .phone))
+        defer { phone.stopForTesting() }
+        phone.installTrustedHostStoresForTesting(credentials: Backing(), pins: Backing())
+        let name = UUID().uuidString.lowercased()
+        let endpoint = try XCTUnwrap(DashboardPeer.endpoint(name, port: NetworkManager.remoteControlPort))
+        let pc = TrustedHostCredential(fingerprint: String(repeating: "A", count: 64), hostID: Data(count: 16),
+                                       deviceID: Data(), secret: Data(), sessionID: Data())
+        defaults.set(["host": name, "fingerprint": pc.fingerprint], forKey: "ScreenCasting.phone.remoteResume.v1")
+        ClientStreamSettingsStore.saveRemoteAudio(true, hostID: pc.hostID, defaults: defaults)
+        try await requestAudio(phone, endpoint: endpoint, pc: pc)
+        XCTAssertNil(phone.remoteVideo)
+        phone.receiveIdentityWireForTesting(type: .remoteFeaturesResult,
+            payload: RemoteFeaturesMessage(features: (1 << 34) | 3).encode())
+        await drainMainQueue()
+        let live = try XCTUnwrap(phone.remoteVideo)
+        XCTAssertEqual(live.settings.display, .init(size: .fullHD))
+        XCTAssertTrue(live.supportsRefresh)
+        var dials: [NWEndpoint] = []
+        phone.dialForTesting = { target, pin in
+            XCTAssertEqual(pin, pc.fingerprint)
+            dials.append(target)
+        }
+        phone.setRemoteDisplaySize(.largerText, generation: live.generation &+ 1)
+        phone.setRemoteDisplaySize(.fullHD, generation: live.generation)
+        phone.setRemoteVideoPreference(.compatibility, generation: live.generation)
+        phone.networkQueueForTesting.sync {}
+        XCTAssertTrue(dials.isEmpty)
+        phone.setRemoteDisplaySize(.largestText, generation: live.generation)
+        phone.setRemoteRefreshRate(.hz120, generation: live.generation)
+        phone.networkQueueForTesting.sync {}
+        XCTAssertEqual(dials, [endpoint])
+        XCTAssertEqual(RemoteDisplaySettings.load(hostID: pc.hostID, defaults: defaults, phone: true),
+                       .init(size: .largestText, refreshRate: .hz60))
+    }
+
     @MainActor func testDeniedPhoneAudioRequiresCurrentSavedResumeAndNeverEnablesCasting() async throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -782,6 +823,8 @@ final class PairingReconnectRegressionTests: XCTestCase {
         ClientStreamSettingsStore.saveRemoteAudio(true, hostID: pc.hostID, defaults: defaults)
         try await requestAudio(phone, endpoint: endpoint, pc: pc)
         phone.receiveIdentityWireForTesting(type: .remoteFeaturesResult, payload: RemoteFeaturesMessage(features: 3).encode())
+        await drainMainQueue()
+        XCTAssertNil(phone.remoteVideo)
         let generation = phone.remoteKeyboardGeneration
         phone.dialForTesting = { _, _ in XCTFail("Missing saved resume") }
         phone.setRemoteVideoPreference(.compatibility)

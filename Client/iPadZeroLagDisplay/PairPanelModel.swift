@@ -39,6 +39,8 @@ enum PairPanelModel {
         case .busy: return "This PC is busy."
         case .forgotten: return "This PC is no longer trusted."
         case .refused: return "This PC refused the connection."
+        case .selectionRequired:
+            return "This PC needs you to choose a screen. Remove the second PC, then tap \"Choose a screen first\" in the \"...\" menu of this PC."
         case .transport, nil: return "Reconnecting..."
         }
     }

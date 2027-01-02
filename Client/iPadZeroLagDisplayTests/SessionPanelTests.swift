@@ -21,7 +21,19 @@ final class SessionPanelTests: XCTestCase {
             XCTAssertFalse(source.contains(".accessibilityHint(status)"))
             XCTAssertFalse(source.contains("Text(status).font(.footnote).foregroundStyle(.secondary).accessibilityHidden(true)"))
         }
-        XCTAssertEqual(panel.components(separatedBy: ".transferReconnectAlert(").count - 1, 2)
+        let surfaces = panel.components(separatedBy: "struct PhoneSessionView: View")
+        let phoneSurfaces = try XCTUnwrap(surfaces.last).components(separatedBy: ".sheet(isPresented: $panel,")
+        let padPanel = try XCTUnwrap(surfaces.first)
+        let bar = try XCTUnwrap(phoneSurfaces.first)
+        let sheet = try XCTUnwrap(phoneSurfaces.last)
+        for surface in [padPanel, bar, sheet] {
+            XCTAssertEqual(surface.components(separatedBy: ".transferReconnectAlert(").count - 1, 1)
+        }
+        XCTAssertTrue(padPanel.contains(".transferReconnectAlert(reconnect, network: networkManager, enabled: isOpen && !addingSecondPC)"))
+        XCTAssertTrue(bar.contains(".transferReconnectAlert(barReconnect, network: network, enabled: foreground && !panel && !panelPresented)"))
+        XCTAssertTrue(sheet.contains(".transferReconnectAlert(reconnect, network: network, enabled: panel && foreground)"))
+        XCTAssertTrue(sheet.contains(".onAppear { panelPresented = true }"))
+        XCTAssertTrue(sheet.contains("panelPresented = false"))
         XCTAssertEqual(settings.components(separatedBy: ".transferReconnectAlert(").count - 1, 1)
         XCTAssertEqual(dashboard.components(separatedBy: ".transferReconnectAlert(").count - 1, 1)
         XCTAssertFalse(settings.contains("id(confirmation.wrappedValue"))
@@ -46,10 +58,23 @@ final class SessionPanelTests: XCTestCase {
         let rail = try XCTUnwrap(source.components(separatedBy: "func railItems(").last?
             .components(separatedBy: "func controls(").first)
         let items = rail.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { $0.hasPrefix("PhoneRailHealthControl(") || $0.hasPrefix("railItem(") || $0.hasPrefix("screenMenu(") }
-        XCTAssertEqual(items.count, 5)
-        for (line, prefix) in zip(items, ["PhoneRailHealthControl(", "railItem(\"keyboard\"", "railItem(\"computermouse\"",
-                                         "screenMenu(", "railItem(\"ellipsis\""]) {
+            .filter {
+                $0.hasPrefix("PhoneRailHealthControl(") || $0.hasPrefix("railIcon(") ||
+                $0 == "screenMenu" || $0 == "Spacer(minLength: 0)" || $0 == "disconnectButton"
+            }
+        let expected = [
+            "PhoneRailHealthControl(",
+            "railIcon(\"keyboard\"",
+            "screenMenu",
+            "railIcon(\"slider.horizontal.3\"",
+            "railIcon(\"computermouse\"",
+            "railIcon(zoomLocked ? \"lock.fill\" : \"lock.open\"",
+            "Spacer(minLength: 0)",
+            "railIcon(\"gearshape\"",
+            "disconnectButton",
+        ]
+        XCTAssertEqual(items.count, expected.count)
+        for (line, prefix) in zip(items, expected) {
             XCTAssertTrue(line.hasPrefix(prefix), line)
         }
     }
@@ -192,10 +217,14 @@ final class SessionPanelTests: XCTestCase {
         let here = ScreenPickerTile(id: 1, label: "First", isBuiltIn: false, status: .showing)
         let next = ScreenPickerTile(id: 2, label: "Second", isBuiltIn: false, status: .available)
         XCTAssertEqual(PhoneRailLayout.screenReason([here]), "Only one screen is available.")
+        XCTAssertFalse(PhoneRailLayout.screenMenuDisabled([here]))
         XCTAssertNotNil(PhoneRailLayout.screenReason([]))
+        XCTAssertTrue(PhoneRailLayout.screenMenuDisabled([]))
         let locked = ScreenPickerTile(id: 2, label: "Second", isBuiltIn: false, status: .locked)
         XCTAssertNotNil(PhoneRailLayout.screenReason([here, locked]))
+        XCTAssertTrue(PhoneRailLayout.screenMenuDisabled([here, locked]))
         XCTAssertNil(PhoneRailLayout.screenReason([here, next]))
+        XCTAssertFalse(PhoneRailLayout.screenMenuDisabled([here, next]))
     }
 
     func testZoomLockRoundTripsPerPC() throws {
